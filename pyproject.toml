@@ -32,9 +32,13 @@ seaborn = ">=0.11"
 h5py = ">=3.0"
 
 [tool.poetry.group.dev.dependencies]
-cython = "^3.0"
 pytest = ">=7,<10"
 pytest-cov = "^4.0"
+
+[tool.poetry.group.notebooks]
+optional = true
+
+[tool.poetry.group.notebooks.dependencies]
 jupyter = "^1.1.1"
 nbconvert = "^7.17.0"
 
@@ -48,10 +52,6 @@ python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
 addopts = "-v --tb=short"
-filterwarnings = [
-    "ignore::DeprecationWarning",
-    "ignore::PendingDeprecationWarning",
-]
 markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "integration: marks tests as integration tests",

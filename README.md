@@ -73,12 +73,12 @@ Have a look at ["examples"](https://github.com/biogeochemistry/PorousMediaLab/tr
 # Development installation using Poetry
 
 - Install Python version 3.10 or higher ([click](https://www.python.org/downloads/));
-- Install Poetry ([click](https://python-poetry.org/docs/#installation));
+- Install Poetry 2.x ([click](https://python-poetry.org/docs/#installation));
 - Clone this repository: ```git clone https://github.com/biogeochemistry/PorousMediaLab```
 - Navigate to the project folder: ```cd PorousMediaLab```
-- Install dependencies: ```poetry install```
+- Install dependencies: ```poetry install``` (add ```--with notebooks``` to run example Jupyter notebooks)
 - Run tests: ```poetry run pytest```
-- Activate the virtual environment: ```poetry shell```
+- Activate the virtual environment: ```eval $(poetry env activate)``` (or run ```poetry env activate``` to print the activation command for your shell)
 
 ## Development Commands (Makefile)
 
