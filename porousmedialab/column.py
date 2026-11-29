@@ -204,6 +204,24 @@ class Column(ColumnPlottingMixin, Lab):
 
         self.species[element]['concentration'][:, i] = self.profiles[element]
 
+    def _update_transport_rhs(self, element):
+        """Rebuild the transport right-hand side without changing concentrations."""
+        species = self.species[element]
+        # Dirichlet conditions pin the input in place. Copy the profile to
+        # preserve speciation and avoid adding mass on mixed-BC re-runs.
+        _, species['B'] = desolver.update_matrices_due_to_bc(
+            species['AR'], self.profiles[element].copy(), species['theta'],
+            species['D'], species['w'], species['bc_top_type'],
+            species['bc_top_value'], species['bc_bot_type'],
+            species['bc_bot_value'], self.dt, self.dx, self.N)
+
+    def reset(self):
+        """Restore the initial profiles and rebuild the transport right-hand sides."""
+        super().reset()
+        for element, species in self.species.items():
+            if species.get('int_transport'):
+                self._update_transport_rhs(element)
+
     def add_time_variable(self):
         # for now we just added it in the batch system. Not sure if we
         # need it here.

@@ -709,3 +709,118 @@ class TestColumnTier4Followups:
                         bc_bot_value=0, bc_bot_type='flux',
                         int_transport=False, allow_negative=True)
         assert col.species['charge']['allow_negative'] is True
+
+
+class TestColumnTransportRhsSync:
+    @pytest.mark.parametrize('bcs', [
+        ('dirichlet', 1.0, 'dirichlet', 0.0),
+        ('flux', 0.3, 'dirichlet', 0.0),
+        ('dirichlet', 1.0, 'neumann', 0.0),
+        ('flux', 0.2, 'flux', 0.0),
+    ])
+    @pytest.mark.parametrize('ode_method', [
+        None, 'scipy', 'scipy_sequential', 'rk4', 'butcher5',
+    ])
+    def test_repeated_solve_bit_identical(self, bcs, ode_method):
+        top_type, top_value, bot_type, bot_value = bcs
+        col = Column(length=10, dx=0.5, tend=1.0, dt=0.05, w=0.2,
+                     ode_method=ode_method)
+        col.add_species(theta=0.8, name='A', D=1.0, init_conc=0.4,
+                        bc_top_value=top_value, bc_top_type=top_type,
+                        bc_bot_value=bot_value, bc_bot_type=bot_type)
+        col.add_species(theta=1, name='P', D=0, init_conc=0.1,
+                        bc_top_value=0, bc_top_type='flux',
+                        bc_bot_value=0, bc_bot_type='flux', int_transport=False)
+        if ode_method is not None:
+            col.constants['k'] = 0.7
+            col.rates['R'] = 'k * A'
+            col.dcdt['A'] = '-R'
+            col.dcdt['P'] = 'R'
+
+        initial_rhs = col.species['A']['B'].copy()
+        col.reset()
+        np.testing.assert_array_equal(col.species['A']['B'], initial_rhs)
+        col.solve(verbose=False)
+        first = {name: sp['concentration'].copy() for name, sp in col.species.items()}
+        col.solve(verbose=False)
+        for name, expected in first.items():
+            np.testing.assert_array_equal(col.species[name]['concentration'], expected)
+
+        col.reset()
+        np.testing.assert_array_equal(col.species['A']['B'], initial_rhs)
+        for name, expected in first.items():
+            np.testing.assert_array_equal(col.profiles[name], expected[:, 0])
+        assert 'B' not in col.species['P']
+
+    @staticmethod
+    def _carbonate_column(mixed_bc=False):
+        col = Column(length=10, dx=0.5, tend=0.2, dt=0.02, ode_method='rk4')
+        initial = np.where(col.x <= 5, 0.01, 0.0)
+        for name, diffusion, concentration in [
+            ('H2CO3', 1.0, initial),
+            ('HCO3', 0.3, 0.0),
+            ('CO3', 0.3, 0.0),
+            ('Na', 1.0, initial),
+        ]:
+            top_dirichlet = mixed_bc and name == 'HCO3'
+            col.add_species(theta=1, name=name, D=diffusion, init_conc=concentration,
+                            bc_top_value=0.001 if top_dirichlet else 0.0,
+                            bc_top_type='dirichlet' if top_dirichlet else 'flux',
+                            bc_bot_value=0, bc_bot_type='flux')
+        col.add_acid(['H2CO3', 'HCO3', 'CO3'], pKa=[6.35, 10.33], charge=0)
+        col.add_ion('Na', charge=1)
+        return col
+
+    def test_acid_base_equilibrium_refreshes_initial_rhs(self):
+        col = self._carbonate_column()
+        col.create_acid_base_system()
+        col.acid_base_equilibrium_solve(0)
+
+        bicarbonate = col.species['HCO3']
+        np.testing.assert_array_equal(bicarbonate['B'],
+                                      bicarbonate['AR'] @ col.profiles['HCO3'])
+
+    def test_rate_free_acid_base_transport_matches_zero_rate(self):
+        rate_free = self._carbonate_column()
+        reference = self._carbonate_column()
+        reference.rates['R'] = '0 * H2CO3'
+        reference.dcdt['H2CO3'] = '-R'
+        rate_free.solve(verbose=False)
+        reference.solve(verbose=False)
+
+        for name in ('H2CO3', 'HCO3', 'CO3'):
+            assert_allclose(rate_free.species[name]['concentration'],
+                            reference.species[name]['concentration'], rtol=0, atol=1e-12)
+
+    def test_mixed_bc_acid_base_rerun_preserves_speciation(self):
+        col = self._carbonate_column(mixed_bc=True)
+        col.solve(verbose=False)
+        first = {name: sp['concentration'].copy() for name, sp in col.species.items()}
+        col.solve(verbose=False)
+
+        # Re-speciating the stored t=0 concentrations can introduce roundoff.
+        for name, expected in first.items():
+            assert_allclose(col.species[name]['concentration'], expected,
+                            rtol=1e-12, atol=1e-15)
+
+    def test_dirichlet_kinetics_use_speciated_boundary_concentration(self):
+        col = Column(length=2, dx=1, tend=0.01, dt=0.01, ode_method='rk4')
+        for name, initial in [('HAc', 0.08), ('Ac', 0.02), ('Na', 0.05)]:
+            col.add_species(theta=1, name=name, D=0.01, init_conc=initial,
+                            bc_top_value=initial, bc_top_type='dirichlet',
+                            bc_bot_value=initial, bc_bot_type='dirichlet')
+        col.add_species(theta=1, name='P', D=0, init_conc=0,
+                        bc_top_value=0, bc_top_type='flux',
+                        bc_bot_value=0, bc_bot_type='flux', int_transport=False)
+        col.add_acid(['HAc', 'Ac'], pKa=[4.76], charge=0)
+        col.add_ion('Na', charge=1)
+        col.rates['R'] = 'HAc'
+        col.dcdt['HAc'] = '-R'
+        col.dcdt['P'] = 'R'
+        col.solve(verbose=False)
+
+        pH = col.species['pH']['concentration'][[0, -1], 1]
+        speciated_acid = 0.1 / (1 + 10 ** (pH - 4.76))
+        expected_product = speciated_acid * -np.expm1(-col.dt)
+        assert_allclose(col.species['P']['concentration'][[0, -1], 1],
+                        expected_product, rtol=1e-9, atol=0)
