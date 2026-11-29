@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   re-solves with the optimizer's returned parameters before reporting.
 - Black-box search handles zero objective values, small sample sizes, and
   singular fits. It bounds optimizer retries and reuses the batch executor.
+- Column simulations preserve the initial pH profile at the first time step.
+- `phcalc` accepts NumPy scalars and zero-dimensional arrays as scalar inputs.
+- The pH solver accounts for trace charged species in solutions dominated by
+  neutral species, such as concentrated weak bases and zwitterions.
+- The pH solver respects coarse absolute tolerances without stopping early on
+  a small Newton step far from charge balance.
 
 ### Changed
 - **Breaking (SemVer major).** Metric formulas, species registration rules,
@@ -50,6 +56,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attributes issue a warning. Use `model.species[name]` to access those
   species. Batch expressions can still use the solver's `TIME` variable.
   Acid-base setup manages its own `pH` species.
+- `System.pHsolve` now defaults to `method=None` and `tol=None`. This selects
+  a bracketed charge-balance root solver with an absolute pH tolerance of
+  `1e-12`. Column simulations solve pH across all nodes together. Stored pH
+  values can change as a result.
+- `Lab.add_acid` raises `ValueError` for invalid or descending pKa values, a
+  pKa array with more than one dimension, or a species list that does not have
+  one name per protonation state.
+- `Acid.Ka` and `Acid.pKa` are read-only arrays. Reassign either property to
+  update the dissociation constants and refresh the speciation cache.
+- `Acid.charge` is a read-only float array of species charges, from most to
+  least protonated. Set the charge when creating the `Acid`. Reassigning it
+  raises `AttributeError`.
+- `Acid` raises `ValueError` when the charge is not a finite scalar, when Ka
+  values are not finite and positive, or when pKa values do not convert to
+  finite, positive Ka values.
+- The default `System.pHsolve` raises `ValueError` for non-finite species
+  concentrations, negative acid concentrations, a `tol` that is not positive
+  and finite, or total solute charge bounds that overflow or are not finite.
+  Simulations raise `NumericalInstabilityError` with the time index for
+  non-finite totals or charge bounds, and warn when a negative acid total is
+  treated as zero in the pH charge balance.
+- An unsuccessful SciPy minimizer selected with `method=` reports its failure
+  message, previously printed, as a `RuntimeWarning`.
+- After `Batch.solve` or `Column.solve`, `acid_base_system.pHsolution` holds
+  the final time step's result for the last node. Its `x` and `fun` are that
+  node's pH and absolute charge imbalance, while `nit` and `success` describe
+  the solve across all nodes. Earlier time steps do not update it.
+  `acid_base_system.pH` and the species `conc` values hold the last node's pH
+  and totals after every time step.
+- The changes to numerical output and error behavior warrant a major release
+  under the project's versioning practice.
+
+### Deprecated
+- Explicit `method=` in `System.pHsolve` still selects a SciPy minimizer.
+  `guess_est=True` has no effect with the default root finder.
 
 ## [3.0.0] - 2026-06-15
 

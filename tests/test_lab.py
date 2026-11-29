@@ -149,6 +149,47 @@ class TestLabAcidBase:
         )
         assert len(lab.acid_base_components) == 1
 
+    @pytest.mark.parametrize("species", [["HA"], ["HA", "A", "extra"]])
+    def test_add_acid_rejects_length_mismatch(self, species):
+        lab = Lab(tend=1.0, dt=0.1)
+        with pytest.raises(ValueError, match="one name per protonation state"):
+            lab.add_acid(species, pKa=[4.76])
+        assert not lab.acid_base_components
+
+    @pytest.mark.parametrize("species", ["HA", b"HA"])
+    def test_add_acid_rejects_string_species(self, species):
+        lab = Lab(tend=1.0, dt=0.1)
+        with pytest.raises(ValueError, match="one name per protonation state"):
+            lab.add_acid(species, pKa=[4.76])
+
+    def test_add_acid_rejects_descending_pka(self):
+        lab = Lab(tend=1.0, dt=0.1)
+        with pytest.raises(ValueError, match="pKa must be in ascending order"):
+            lab.add_acid(["HA", "A", "A2"], pKa=[8, 4])
+
+    @pytest.mark.parametrize("pka", [np.nan, -np.inf, np.inf])
+    def test_add_acid_rejects_nonfinite_pka(self, pka):
+        lab = Lab(tend=1.0, dt=0.1)
+        with pytest.raises(ValueError, match="pKa values must be finite"):
+            lab.add_acid(["HA", "A"], pKa=pka)
+
+    def test_add_acid_rejects_multidimensional_pka(self):
+        lab = Lab(tend=1.0, dt=0.1)
+        with pytest.raises(ValueError, match="pKa must be a scalar or one-dimensional sequence"):
+            lab.add_acid(["HA", "A"], pKa=[[4.76]])
+
+    @pytest.mark.parametrize("pka", [np.float32(4.76), np.int64(5), np.array(4.76)])
+    def test_add_acid_accepts_numpy_scalar_pka(self, pka):
+        lab = Lab(tend=1.0, dt=0.1)
+        lab.add_acid(["HA", "A"], pKa=pka)
+        assert_allclose(lab.acid_base_components[0]['pH_object'].pKa, [float(pka)])
+
+    @pytest.mark.parametrize("pka", [[], [4, 4]])
+    def test_add_acid_accepts_empty_or_duplicate_pka(self, pka):
+        lab = Lab(tend=1.0, dt=0.1)
+        lab.add_acid(["state%d" % k for k in range(len(pka) + 1)], pKa=pka)
+        assert_allclose(lab.acid_base_components[0]['pH_object'].pKa, pka)
+
 
 class TestLabReset:
     """Tests for the reset method."""
