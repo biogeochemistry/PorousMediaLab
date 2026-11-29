@@ -1,7 +1,10 @@
 import math
 import multiprocessing as mp
+import warnings
+
 import numpy as np
 import scipy.optimize as op
+from scipy.spatial.distance import cdist, pdist
 
 
 def get_default_executor():
@@ -20,9 +23,92 @@ def get_default_executor():
     return Pool
 
 
+def _random_generator(seed):
+    # Preserve reproducibility for callers that seed NumPy's global generator.
+    if seed is None:
+        seed = np.random.randint(2**31)
+    return np.random.default_rng(seed)
+
+
+def _evaluate_batch(f, positions, pool, lower, width):
+    coordinates = [list(point) for point in lower + positions * width]
+    values = np.asarray(list(pool.map(f, coordinates)), dtype=float)
+    if values.shape != (len(positions),) or not np.all(np.isfinite(values)):
+        raise ValueError("The objective must return one finite value per evaluation")
+    return values
+
+
+def _scaling_matrix(fit, d, nrand, cloud_size, rng):
+    samples = rng.random((nrand, d))
+    scores = np.fromiter(map(fit, samples), dtype=float, count=nrand)
+    cloud = samples[np.argsort(scores)[:cloud_size]]
+    eigenvalues, eigenvectors = np.linalg.eigh(np.cov(cloud, rowvar=False))
+    if eigenvalues[-1] <= 0:
+        return np.eye(d)
+    floor = max(eigenvalues[-1] * 1e-12, np.finfo(float).tiny)
+    transform = (eigenvectors / np.sqrt(np.maximum(eigenvalues, floor))).T
+    return transform / np.linalg.norm(transform)
+
+
+def _next_point(fit, selected, radius, rng):
+    d = selected.shape[1]
+    bounds = [(0.0, 1.0)] * d
+
+    def distance_margin(x):
+        return np.linalg.norm(x - selected, axis=1) - radius
+
+    constraints = [{'type': 'ineq', 'fun': distance_margin}] if radius > 0 else ()
+    for _ in range(20):
+        result = op.minimize(fit, rng.random(d), method='SLSQP',
+                             bounds=bounds, constraints=constraints)
+        if not np.all(np.isfinite(result.x)):
+            continue
+        candidate = np.clip(result.x, 0, 1)
+        if radius == 0 or np.all(distance_margin(candidate) >= -1e-6):
+            return candidate
+
+    warnings.warn("SLSQP yielded no feasible candidate; using a space-filling point",
+                  RuntimeWarning, stacklevel=3)
+    candidates = rng.random((256, d))
+    return candidates[cdist(candidates, selected).min(axis=1).argmax()]
+
+
+def _validate_box(box):
+    bounds = np.asarray(box, dtype=float)
+    if bounds.ndim != 2 or bounds.shape[1] != 2 or not bounds.shape[0]:
+        raise ValueError("Search box must have shape (d, 2) with at least one parameter")
+    if not np.all(np.isfinite(bounds)):
+        raise ValueError("Search box requires finite bounds")
+    return bounds.T
+
+
+def _validate_search_params(n, m, batch, rho0, p, nrand, nrand_frac):
+    if n < 1 or batch < 1 or m < 0:
+        raise ValueError("Search requires positive n and batch, and nonnegative m")
+    if nrand < 0 or not 0 <= nrand_frac < math.inf:
+        raise ValueError("nrand and nrand_frac must be nonnegative")
+    if not all(0 <= value < math.inf for value in (rho0, p)):
+        raise ValueError("rho0 and p must be finite and nonnegative")
+
+
+def _unit_ball_volume(d):
+    if d % 2 == 0:
+        return np.pi**(d / 2) / math.factorial(d // 2)
+    return 2 * (4 * np.pi)**((d - 1) / 2) * math.factorial((d - 1) // 2) / math.factorial(d)
+
+
+def _fit_surrogate(points, identity, nrand, cloud_size, rng):
+    d = identity.shape[0]
+    transform = identity
+    if d > 1 and cloud_size > d:
+        unscaled = rbf(points, identity)
+        transform = _scaling_matrix(unscaled, d, nrand, cloud_size, rng)
+    return rbf(points, transform)
+
+
 def search(f, box, n, m, batch, resfile,
            rho0=0.5, p=1.0, nrand=10000, nrand_frac=0.05,
-           executor=get_default_executor()):
+           executor=get_default_executor(), *, seed=None):
     """
     Minimize given expensive black-box function and save results into text file.
 
@@ -30,8 +116,8 @@ def search(f, box, n, m, batch, resfile,
     ----------
     f : callable
         The objective function to be minimized.
-    box : list of lists
-        List of ranges for each parameter.
+    box : array-like of shape (d, 2)
+        Finite lower and upper bounds for each of the d parameters.
     n : int
         Number of initial function calls.
     m : int
@@ -52,123 +138,82 @@ def search(f, box, n, m, batch, resfile,
         Should have a map method and behave as a context manager.
         Allows the user to use various parallelisation tools
         as dask.distributed or pathos.
+    seed : int, optional
+        Seed for the sample design and subsequent search. The objective's own
+        randomness is unaffected.
     """
-    # space size
-    d = len(box)
+    lower, upper = _validate_box(box)
+    _validate_search_params(n, m, batch, rho0, p, nrand, nrand_frac)
+    d = lower.size
+    width = upper - lower
+    rng = _random_generator(seed)
 
-    # adjusting the number of function calls to the batch size
-    if n % batch != 0:
-        n = n - n % batch + batch
+    # Round up to complete batches.
+    n = ((n + batch - 1) // batch) * batch
+    m = ((m + batch - 1) // batch) * batch
+    points = np.zeros((n + m, d + 1))
+    positions, values = points[:, :-1], points[:, -1]
+    positions[:n] = latin(n, d, seed=rng)
 
-    if m % batch != 0:
-        m = m - m % batch + batch
+    volume = _unit_ball_volume(d)
+    identity = np.eye(d)
+    cloud_size = int(nrand * min(nrand_frac, 1))
 
-    # go from normalized values (unit cube) to absolute values (box)
-    def cubetobox(x):
-        return [box[i][0]+(box[i][1]-box[i][0])*x[i] for i in range(d)]
+    with executor() as pool:
+        for start in range(0, n, batch):
+            stop = start + batch
+            values[start:stop] = _evaluate_batch(f, positions[start:stop], pool, lower, width)
+        fmax = float(np.max(np.abs(values[:n]))) or 1.0
+        values[:n] /= fmax
 
-    # generating latin hypercube
-    points = np.zeros((n, d+1))
-    points[:, 0:-1] = latin(n, d)
+        for start in range(n, n + m, batch):
+            stop = start + batch
+            fit = _fit_surrogate(points[:start], identity, nrand, cloud_size, rng)
+            for index in range(start, stop):
+                step = index - n
+                decay = (m - 1 - step) / (m - 1) if m > 1 else 1.0
+                radius = (rho0 * decay**p / (volume * index))**(1.0 / d)
+                positions[index] = _next_point(fit, positions[:index], radius, rng)
 
-    # initial sampling
-    for i in range(n//batch):
-        with executor() as e:
-            points[batch*i:batch*(i+1), -1] = list(e.map(f, list(map(cubetobox, points[batch*i:batch*(i+1), 0:-1]))))
+            batch_values = _evaluate_batch(f, positions[start:stop], pool, lower, width)
+            with np.errstate(over='ignore'):
+                values[start:stop] = batch_values / fmax
+            if not np.all(np.isfinite(values[start:stop])):
+                raise ValueError("Objective values exceed the search normalization range")
 
-    # normalizing function values
-    fmax = max(abs(points[:, -1]))
-    points[:, -1] = points[:, -1]/fmax
-
-    # volume of d-dimensional ball (r = 1)
-    if d % 2 == 0:
-        v1 = np.pi**(d/2)/math.factorial(d//2)
-    else:
-        v1 = 2*(4*np.pi)**((d-1)/2)*math.factorial((d-1)//2)/math.factorial(d)
-
-    # subsequent iterations (current subsequent iteration = i*batch+j)
-    T = np.identity(d)
-
-    for i in range(m//batch):
-
-        # refining scaling matrix T
-        if d > 1:
-            fit_noscale = rbf(points, np.identity(d))
-            population = np.zeros((nrand, d+1))
-            population[:, 0:-1] = np.random.rand(nrand, d)
-            population[:, -1] = list(map(fit_noscale, population[:, 0:-1]))
-
-            cloud = population[population[:, -1].argsort()][0:int(nrand*nrand_frac), 0:-1]
-            eigval, eigvec = np.linalg.eig(np.cov(np.transpose(cloud)))
-            T = [eigvec[:, j]/np.sqrt(eigval[j]) for j in range(d)]
-            T = T/np.linalg.norm(T)
-
-        # sampling next batch of points
-        fit = rbf(points, T)
-        points = np.append(points, np.zeros((batch, d+1)), axis=0)
-
-        for j in range(batch):
-            r = ((rho0*((m-1.-(i*batch+j))/(m-1.))**p)/(v1*(n+i*batch+j)))**(1./d)
-            cons = [{'type': 'ineq', 'fun': lambda x, localk=k: np.linalg.norm(np.subtract(x, points[localk, 0:-1])) - r}
-                    for k in range(n+i*batch+j)]
-            while True:
-                minfit = op.minimize(fit, np.random.rand(d), method='SLSQP', bounds=[[0., 1.]]*d, constraints=cons)
-                if np.isnan(minfit.x)[0] == False:
-                    break
-            points[n+i*batch+j, 0:-1] = np.copy(minfit.x)
-
-        with executor() as e:
-            points[n+batch*i:n+batch*(i+1), -1] = list(e.map(f, list(map(cubetobox, points[n+batch*i:n+batch*(i+1), 0:-1]))))/fmax
-
-    # saving results into text file
-    points[:, 0:-1] = list(map(cubetobox, points[:, 0:-1]))
-    points[:, -1] = points[:, -1]*fmax
-    points = points[points[:, -1].argsort()]
+    positions[:] = lower + positions * width
+    values *= fmax
+    points = points[values.argsort()]
 
     labels = [' par_'+str(i+1)+(7-len(str(i+1)))*' '+',' for i in range(d)]+[' f_value    ']
     np.savetxt(resfile, points, delimiter=',', fmt=' %+1.4e', header=''.join(labels), comments='')
 
 
-def latin(n, d):
-    """
-    Build latin hypercube.
+def latin(n, d, *, seed=None):
+    """Build an n-by-d Latin hypercube in the unit cube with an optional seed."""
+    if n < 1 or d < 1:
+        raise ValueError("Latin sampling requires positive n and d")
+    if n == 1:
+        return np.full((1, d), 0.5)
 
-    Parameters
-    ----------
-    n : int
-        Number of points.
-    d : int
-        Size of space.
+    rng = _random_generator(seed)
+    grid = np.arange(n, dtype=float) / (n - 1)
+    points = np.repeat(grid[:, None], d, axis=1)
+    best_spread = np.sum(1.0 / pdist(points))
 
-    Returns
-    -------
-    lh : ndarray
-        Array of points uniformly placed in d-dimensional unit cube.
-    """
-    # spread function
-    def spread(points):
-        return sum(1./np.linalg.norm(np.subtract(points[i], points[j])) for i in range(n) for j in range(n) if i > j)
+    for _ in range(1000):
+        first, second = rng.integers(n, size=2)
+        if first == second:
+            continue
+        dim = rng.integers(d)
+        points[first, dim], points[second, dim] = points[second, dim], points[first, dim]
+        spread = np.sum(1.0 / pdist(points))
+        if spread < best_spread:
+            best_spread = spread
+        else:
+            points[first, dim], points[second, dim] = points[second, dim], points[first, dim]
 
-    # starting with diagonal shape
-    lh = [[i/(n-1.)]*d for i in range(n)]
-
-    # minimizing spread function by shuffling
-    minspread = spread(lh)
-
-    for i in range(1000):
-        point1 = np.random.randint(n)
-        point2 = np.random.randint(n)
-        dim = np.random.randint(d)
-
-        newlh = np.copy(lh)
-        newlh[point1, dim], newlh[point2, dim] = newlh[point2, dim], newlh[point1, dim]
-        newspread = spread(newlh)
-
-        if newspread < minspread:
-            lh = np.copy(newlh)
-            minspread = newspread
-
-    return lh
+    return points
 
 
 def rbf(points, T):
@@ -187,31 +232,31 @@ def rbf(points, T):
     fit : callable
         Function that returns the value of the RBF-fit at a given point.
     """
-    n = len(points)
-    d = len(points[0])-1
+    points = np.asarray(points, dtype=float)
+    if points.ndim != 2 or not points.shape[0] or points.shape[1] < 2:
+        raise ValueError("RBF requires sample coordinates and one value per point")
+    positions = points[:, :-1]
+    n, d = positions.shape
+    transform = np.atleast_2d(T)
+    scaled = positions @ transform.T
 
-    def phi(r):
-        return r*r*r
+    affine = np.column_stack((positions, np.ones(n)))
+    system = np.zeros((n + d + 1, n + d + 1))
+    system[:n, :n] = cdist(scaled, scaled)**3
+    system[:n, n:] = affine
+    system[n:, :n] = affine.T
+    rhs = np.zeros(n + d + 1)
+    rhs[:n] = points[:, -1]
 
-    Phi = [[phi(np.linalg.norm(np.dot(T, np.subtract(points[i, 0:-1], points[j, 0:-1])))) for j in range(n)] for i in range(n)]
-
-    P = np.ones((n, d+1))
-    P[:, 0:-1] = points[:, 0:-1]
-
-    F = points[:, -1]
-
-    M = np.zeros((n+d+1, n+d+1))
-    M[0:n, 0:n] = Phi
-    M[0:n, n:n+d+1] = P
-    M[n:n+d+1, 0:n] = np.transpose(P)
-
-    v = np.zeros(n+d+1)
-    v[0:n] = F
-
-    sol = np.linalg.solve(M, v)
-    lam, b, a = sol[0:n], sol[n:n+d], sol[n+d]
+    try:
+        solution = np.linalg.solve(system, rhs)
+    except np.linalg.LinAlgError:
+        solution = np.linalg.lstsq(system, rhs, rcond=None)[0]
+    weights, slope, intercept = solution[:n], solution[n:-1], solution[-1]
 
     def fit(x):
-        return sum(lam[i]*phi(np.linalg.norm(np.dot(T, np.subtract(x, points[i, 0:-1])))) for i in range(n)) + np.dot(b, x) + a
+        x = np.asarray(x)
+        radii = cdist(np.atleast_2d(x @ transform.T), scaled)[0]
+        return (radii**3) @ weights + x @ slope + intercept
 
     return fit

@@ -6,6 +6,10 @@ import tempfile
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from unittest.mock import Mock, patch
+from scipy.optimize import OptimizeResult
+
+from porousmedialab import blackbox
 
 from porousmedialab.blackbox import latin, rbf, search, get_default_executor
 
@@ -125,9 +129,24 @@ class TestLatin:
             actual_values = set(result[:, dim])
             assert actual_values == expected_values
 
+    def test_latin_explicit_seed_is_reproducible(self):
+        sample = latin(9, 3, seed=17)
+        np.testing.assert_array_equal(sample, latin(9, 3, seed=17))
+        assert not np.array_equal(sample, latin(9, 3, seed=18))
+
+    @pytest.mark.parametrize('n, d', [(0, 2), (2, 0)])
+    def test_latin_rejects_nonpositive_dimensions(self, n, d):
+        with pytest.raises(ValueError, match='positive n and d'):
+            latin(n, d)
+
 
 class TestRBF:
     """Tests for Radial Basis Function interpolation."""
+
+    @pytest.mark.parametrize('points', [[0, 1], np.empty((0, 2)), [[1], [2]]])
+    def test_rbf_requires_samples_with_coordinates_and_values(self, points):
+        with pytest.raises(ValueError, match='sample coordinates and one value'):
+            rbf(points, np.eye(1))
 
     def test_rbf_returns_callable(self):
         """RBF should return a callable function."""
@@ -560,3 +579,147 @@ class TestIntegration:
             finally:
                 if os.path.exists(resfile):
                     os.unlink(resfile)
+
+
+class TestSearchEdgeCases:
+    @pytest.mark.parametrize('objective, rounds', [(lambda x: 0.0, 2), (identity_func, 1)])
+    def test_search_handles_zero_objective_and_single_iteration(self, tmp_path, objective, rounds):
+        output = tmp_path / 'results.csv'
+        search(objective, [[0, 1]], 3, rounds, 1, output, executor=mock_executor)
+
+        results = np.loadtxt(output, delimiter=',', skiprows=1)
+        assert results.shape == (3 + rounds, 2)
+        assert np.all(np.isfinite(results))
+        assert np.allclose(results[:, 1], [objective(row[:1]) for row in results])
+
+    def test_search_rejects_nonfinite_objective_values_without_writing_output(self, tmp_path):
+        output = tmp_path / 'results.csv'
+        with pytest.raises(ValueError, match='finite value'):
+            search(lambda point: np.nan, [[0, 1]], 3, 0, 1, output, executor=mock_executor)
+        assert not output.exists()
+
+    def test_search_reuses_executor_and_explicit_seed(self, tmp_path):
+        opened = []
+
+        @contextmanager
+        def executor():
+            opened.append(True)
+            with mock_executor() as pool:
+                yield pool
+
+        paths = [tmp_path / 'first.csv', tmp_path / 'second.csv']
+        with patch.object(blackbox, '_scaling_matrix', wraps=blackbox._scaling_matrix) as scaling:
+            for output in paths:
+                search(sphere_func, [[0, 1], [0, 1]], 4, 4, 2, output,
+                       nrand=20, nrand_frac=0.5, executor=executor, seed=17)
+
+        assert paths[0].read_bytes() == paths[1].read_bytes()
+        assert scaling.call_count == 4
+        assert len(opened) == 2
+
+    def test_search_default_seed_respects_numpy_global_seed(self, tmp_path):
+        paths = [tmp_path / 'first.csv', tmp_path / 'second.csv']
+        state = np.random.get_state()
+        try:
+            for output in paths:
+                np.random.seed(17)
+                search(sphere_func, [[0, 1], [0, 1]], 5, 2, 1, output,
+                       nrand=20, nrand_frac=0.5, executor=mock_executor)
+        finally:
+            np.random.set_state(state)
+
+        assert paths[0].read_bytes() == paths[1].read_bytes()
+
+    @pytest.mark.parametrize('box, message', [
+        ([0, 1], 'shape'),
+        (np.empty((0, 2)), 'shape'),
+        ([[0, 1, 2]], 'shape'),
+        ([[0, np.nan]], 'finite bounds'),
+        ([[-np.inf, 1]], 'finite bounds'),
+    ])
+    def test_search_rejects_invalid_box(self, box, message, tmp_path):
+        output = tmp_path / 'results.csv'
+        objective = Mock(return_value=0.0)
+        with pytest.raises(ValueError, match=message):
+            search(objective, box, 3, 0, 1, output, executor=mock_executor)
+        objective.assert_not_called()
+        assert not output.exists()
+
+    @pytest.mark.parametrize('parameter, value, message', [
+        ('n', 0, 'positive n and batch'),
+        ('batch', 0, 'positive n and batch'),
+        ('m', -1, 'nonnegative m'),
+        ('nrand', -1, 'nrand and nrand_frac'),
+        ('nrand_frac', -0.1, 'nrand and nrand_frac'),
+        ('nrand_frac', np.nan, 'nrand and nrand_frac'),
+        ('rho0', -0.1, 'rho0 and p'),
+        ('rho0', np.inf, 'rho0 and p'),
+        ('p', -1, 'rho0 and p'),
+        ('p', np.nan, 'rho0 and p'),
+    ])
+    def test_search_rejects_invalid_parameters(self, parameter, value, message, tmp_path):
+        output = tmp_path / 'results.csv'
+        arguments = dict(n=2, m=0, batch=1)
+        arguments[parameter] = value
+        with pytest.raises(ValueError, match=message):
+            search(sphere_func, [[0, 1]], resfile=output, executor=mock_executor, **arguments)
+        assert not output.exists()
+
+    def test_search_rejects_normalization_overflow(self, tmp_path):
+        trials = iter([1e-300, 1e300])
+        output = tmp_path / 'results.csv'
+        with pytest.raises(ValueError, match='normalization range'):
+            search(lambda point: next(trials), [[0, 1]], 1, 1, 1, output,
+                   rho0=0, seed=17, executor=mock_executor)
+        assert not output.exists()
+
+    def test_search_bounds_retries_when_slsqp_returns_nan(self, monkeypatch, tmp_path):
+        attempts = []
+
+        def nan_minimize(*args, **kwargs):
+            attempts.append(True)
+            if len(attempts) > 40:
+                pytest.fail('optimizer retry limit exceeded')
+            return OptimizeResult(x=[np.nan], success=False)
+
+        monkeypatch.setattr('porousmedialab.blackbox.op.minimize', nan_minimize)
+        output = tmp_path / 'results.csv'
+        with pytest.warns(RuntimeWarning, match='SLSQP'):
+            search(identity_func, [[0, 1]], 3, 2, 2, output, executor=mock_executor)
+
+        results = np.loadtxt(output, delimiter=',', skiprows=1)
+        assert results.shape == (6, 2)
+        assert np.all(np.isfinite(results))
+
+    def test_latin_centers_single_sample(self):
+        assert np.array_equal(latin(1, 3), [[0.5, 0.5, 0.5]])
+
+    def test_rbf_fits_single_sample_without_a_full_affine_basis(self):
+        fit = rbf(np.array([[0.5, 0.5, 3.0]]), np.eye(2))
+        assert np.isclose(fit([0.5, 0.5]), 3.0)
+        assert np.isfinite(fit([0.8, 0.25]))
+
+
+    @pytest.mark.parametrize('rejected, radius', [([0.5, np.nan], 0.0), ([0.1, 0.1], 0.5)])
+    def test_next_point_requires_finite_feasible_coordinates_even_without_success(
+        self, rejected, radius, monkeypatch
+    ):
+        # With radius zero only the finiteness check can reject the first point.
+        minimize = Mock(side_effect=[
+            OptimizeResult(x=rejected, success=True),
+            OptimizeResult(x=[0.75, 0.75], success=False),
+        ])
+        monkeypatch.setattr(blackbox.op, 'minimize', minimize)
+        selected = np.array([[0.0, 0.0]])
+
+        point = blackbox._next_point(sphere_func, selected, radius, np.random.default_rng(17))
+
+        np.testing.assert_array_equal(point, [0.75, 0.75])
+
+    def test_scaling_matrix_uses_identity_for_zero_variance(self):
+        rng = Mock()
+        rng.random.return_value = np.full((4, 2), 0.5)
+
+        transform = blackbox._scaling_matrix(sphere_func, 2, 4, 3, rng)
+
+        np.testing.assert_array_equal(transform, np.eye(2))

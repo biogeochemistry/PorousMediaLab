@@ -352,3 +352,42 @@ class TestBatchReset:
         final_second_run = batch.species['A']['concentration'][0, -1]
 
         assert_allclose(final_first_run, final_second_run, rtol=0.001)
+
+
+class TestBatchRegistration:
+    def test_negative_start_time_is_forwarded_and_used_by_time_species(self):
+        batch = Batch(tend=-0.5, dt=0.1, tstart=-1)
+        batch.add_species('A', 0, allow_negative=True)
+        batch.dcdt['A'] = 'TIME'
+
+        batch.solve(verbose=False)
+
+        assert_allclose(batch.time[[0, -1]], [-1, -0.5])
+        assert_allclose(batch.species['A']['concentration'][0, -1], -0.375, atol=0.001)
+        assert 'TIME' not in batch.species
+
+    @pytest.mark.parametrize('name', ['1A', 'class', '_A'])
+    def test_invalid_species_name_is_rejected(self, name):
+        batch = Batch(tend=1, dt=0.1)
+        with pytest.raises(ValueError, match='Invalid species name'):
+            batch.add_species(name, 1)
+        assert not batch.species
+
+    @pytest.mark.parametrize(
+        'name', ['np', 't', 'y', 'dydt', 'y_2d', 'dydt_2d', 'conc_2d', 'len', 'range', 'TIME']
+    )
+    def test_reserved_species_name_is_rejected(self, name):
+        batch = Batch(tend=1, dt=0.1, ode_method='scipy_sequential')
+        with pytest.raises(ValueError, match='reserved by the solver'):
+            batch.add_species(name, 1)
+        assert not batch.species
+
+    def test_attribute_collision_warns_and_duplicate_cannot_overwrite(self):
+        batch = Batch(tend=1, dt=0.1)
+        with pytest.warns(UserWarning, match='shadows') as warnings:
+            batch.add_species('N', 3)
+        assert warnings[0].filename == __file__
+        with pytest.raises(ValueError, match='already'):
+            batch.add_species('N', 10)
+        assert batch.N == 1
+        assert batch.species['N']['init_conc'] == 3

@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `Batch` and `Column` accept a `tstart` keyword. The package root exports
+  `Batch`, `Column`, `Calibrator`, and `__version__`.
+- `Calibrator.run(metric_fun=...)` accepts a custom error metric.
+  `blackbox.search` and `blackbox.latin` accept a reproducible `seed`.
+
+### Fixed
+- Calibration scores matched observation pairs at every registered depth,
+  assigns a finite penalty for solver failures during optimization, and
+  re-solves with the optimizer's returned parameters before reporting.
+- Black-box search handles zero objective values, small sample sizes, and
+  singular fits. It bounds optimizer retries and reuses the batch executor.
+
+### Changed
+- **Breaking (SemVer major).** Metric formulas, species registration rules,
+  calibration validation, and the default random stream change as described
+  below.
+- **Metric values:** `percentage_deviation` returns the mean absolute relative
+  error multiplied by 100. Previously it returned the sum of relative errors
+  as a fraction. For a nonempty series, the old result equals the new result
+  multiplied by the count of valid pairs and divided by 100. An empty series
+  now raises `ValueError`. `apb` divides by `sum(abs(observed))`, which changes
+  results for signed observations. All metrics accept array-like inputs. They
+  flatten both series, raise `ValueError` on unequal lengths, and drop pairs
+  containing a NaN.
+- **Calibration:** `Calibrator.measurements[name]` holds the most recently
+  registered depth for each species. Read other depths with
+  `Calibrator.measurements[name, depth]`. Mismatched measurement and timestamp
+  lengths, series without matching times, and non-finite metric totals raise
+  `ValueError`. A failed solve at the returned optimum propagates its error.
+- **Black-box search:** Invalid search settings, malformed or non-finite
+  bounds, non-finite or non-scalar objective values, and objective values
+  that overflow normalization raise `ValueError`. Latin sampling rejects
+  nonpositive dimensions and RBF fitting rejects malformed sample arrays.
+  With `seed=None`, resetting `np.random.seed` still reproduces results within
+  this release. The switch to NumPy's `Generator` changes the sequence
+  produced from the same seed compared with earlier releases.
+- **Species registration:** Duplicate names, invalid Python identifiers,
+  keywords, leading underscores, and reserved solver names such as `len`,
+  `range`, and `TIME` raise `ValueError`. Names that collide with model
+  attributes issue a warning. Use `model.species[name]` to access those
+  species. Batch expressions can still use the solver's `TIME` variable.
+  Acid-base setup manages its own `pH` species.
+
 ## [3.0.0] - 2026-06-15
 
 ### Fixed

@@ -5,21 +5,18 @@ import numpy as np
 
 
 def filter_nan(s, o):
-    """
-    this functions removed the data  from simulated and observed data
-    wherever the observed data contains nan
-    this is used by all other functions, otherwise they will produce nan as
-    output
-    """
-    data = np.array([s.flatten(), o.flatten()])
-    data = np.transpose(data)
-    data = data[~np.isnan(data).any(1)]
-    return data[:, 0], data[:, 1]
+    """Flatten equal-length inputs and remove pairs containing a NaN."""
+    s = np.asarray(s, dtype=float).ravel()
+    o = np.asarray(o, dtype=float).ravel()
+    if s.size != o.size:
+        raise ValueError("Simulated and observed values must have the same length")
+    valid = ~(np.isnan(s) | np.isnan(o))
+    return s[valid], o[valid]
 
 
 def percentage_deviation(s, o):
     """
-    Percent deviation
+    Mean absolute percentage deviation (100 times the mean relative error).
     input:
         s: simulated
         o: observed
@@ -27,12 +24,14 @@ def percentage_deviation(s, o):
         percent deviation
 
     Raises:
-        ValueError: if any observed values are zero
+        ValueError: if no valid observations remain or any observed value is zero
     """
     s, o = filter_nan(s, o)
+    if not o.size:
+        raise ValueError("Cannot compute percentage deviation: no valid observations")
     if np.any(np.abs(o) < np.finfo(float).tiny):
         raise ValueError("Cannot compute percentage deviation: observed values contain zeros")
-    return np.sum(np.abs(s - o) / np.abs(o))
+    return 100.0 * np.mean(np.abs(s - o) / np.abs(o))
 
 
 def pc_bias(s, o):
@@ -48,10 +47,10 @@ def pc_bias(s, o):
         ValueError: if sum of observed values is zero
     """
     s, o = filter_nan(s, o)
-    sum_o = sum(o)
+    sum_o = np.sum(o)
     if abs(sum_o) < np.finfo(float).tiny:
         raise ValueError("Cannot compute percent bias: sum of observed values is zero")
-    return 100.0 * sum(s - o) / sum_o
+    return 100.0 * np.sum(s - o) / sum_o
 
 
 def apb(s, o):
@@ -64,13 +63,13 @@ def apb(s, o):
         apb_bias: absolute percent bias
 
     Raises:
-        ValueError: if sum of observed values is zero
+        ValueError: if the sum of observed magnitudes is zero
     """
     s, o = filter_nan(s, o)
-    sum_o = sum(o)
-    if abs(sum_o) < np.finfo(float).tiny:
-        raise ValueError("Cannot compute absolute percent bias: sum of observed values is zero")
-    return 100.0 * sum(abs(s - o)) / sum_o
+    sum_o = np.sum(np.abs(o))
+    if sum_o < np.finfo(float).tiny:
+        raise ValueError("Cannot compute absolute percent bias: sum of observed magnitudes is zero")
+    return 100.0 * np.sum(np.abs(s - o)) / sum_o
 
 
 def rmse(s, o):
@@ -133,7 +132,7 @@ def bias(s, o):
 
 def NS(s, o):
     """
-    Nash Sutcliffe efficiency coefficient (the same as r^2)
+    Nash-Sutcliffe model efficiency coefficient
     input:
         s: simulated
         o: observed
@@ -144,10 +143,10 @@ def NS(s, o):
         ValueError: if observed values have zero variance
     """
     s, o = filter_nan(s, o)
-    denom = sum((o - np.mean(o))**2)
+    denom = np.sum((o - np.mean(o))**2)
     if abs(denom) < np.finfo(float).tiny:
         raise ValueError("Cannot compute Nash-Sutcliffe coefficient: observed values have zero variance")
-    return 1 - sum((s - o)**2) / denom
+    return 1 - np.sum((s - o)**2) / denom
 
 
 def likelihood(s, o, N=5):
@@ -164,10 +163,10 @@ def likelihood(s, o, N=5):
         ValueError: if observed values have zero variance
     """
     s, o = filter_nan(s, o)
-    denom = sum((o - np.mean(o))**2)
+    denom = np.sum((o - np.mean(o))**2)
     if abs(denom) < np.finfo(float).tiny:
         raise ValueError("Cannot compute likelihood: observed values have zero variance")
-    return np.exp(-N * sum((s - o)**2) / denom)
+    return np.exp(-N * np.sum((s - o)**2) / denom)
 
 
 def correlation(s, o):
@@ -218,7 +217,7 @@ def squared_error(s, o):
         se: squared error
     """
     s, o = filter_nan(s, o)
-    return sum((s - o)**2)
+    return np.sum((s - o)**2)
 
 
 def coefficient_of_determination(s, o):
