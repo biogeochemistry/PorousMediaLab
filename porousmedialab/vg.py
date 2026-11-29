@@ -1,21 +1,56 @@
 # These are the van Genuchten (1980) equations
 # The input is matric potential, psi and the hydraulic parameters.
-# psi must be sent in as a numpy array.
+# psi can be a scalar or an array.
 import numpy as np
 
 
-def _effective_saturation(psi, pars):
-    """Effective saturation Se(psi), vectorized over a psi array or scalar.
+_REQUIRED_KEYS = ('thetaR', 'thetaS', 'alpha', 'n', 'm', 'Ks', 'neta', 'Ss')
 
-    Se = 1 for psi >= 0 (saturated); the van Genuchten expression otherwise.
-    ``np.where`` evaluates both branches, but the unsaturated expression is
-    finite for psi >= 0 too (positive base), so no NaN/warning is produced.
-    """
+
+def _check_lower_bound(name, value, lower, strict=True):
+    values = np.asarray(value, dtype=float)
+    above_bound = values > lower if strict else values >= lower
+    if not np.all(np.isfinite(values) & above_bound):
+        relation = ">" if strict else ">="
+        raise ValueError(f"van Genuchten {name} must be finite and {relation} {lower}.")
+
+
+def _validate_params(pars):
+    """Raise ValueError unless the required van Genuchten parameters are physical."""
+    missing = [key for key in _REQUIRED_KEYS if key not in pars]
+    if missing:
+        raise ValueError(f"Missing van Genuchten parameters: {', '.join(missing)}.")
+
+    for name, lower in (('n', 1.0), ('alpha', 0.0), ('m', 0.0), ('Ks', 0.0)):
+        _check_lower_bound(name, pars[name], lower)
+    for name in ('thetaR', 'Ss'):
+        _check_lower_bound(name, pars[name], 0.0, strict=False)
+    if not np.all(np.isfinite(pars['neta'])):
+        raise ValueError("van Genuchten neta must be finite.")
+
+    theta_s = np.asarray(pars['thetaS'], dtype=float)
+    if not np.all(np.isfinite(theta_s) & (theta_s > pars['thetaR'])):
+        raise ValueError("van Genuchten thetaS must be finite and greater than thetaR.")
+    return pars
+
+
+def _log_vg_terms(psi, pars):
+    """Compute shared log-space terms and effective saturation."""
     psi = np.asarray(psi, dtype=float)
-    return np.where(
-        psi >= 0.0,
-        1.0,
-        (1 + np.abs(psi * pars['alpha'])**pars['n'])**(-pars['m']))
+    saturated = psi >= 0.0
+    log_x = np.log(pars['alpha']) + np.log(np.where(saturated, 1.0, -psi))
+    log_xn = pars['n'] * log_x
+    correction = np.log1p(np.exp(-np.abs(log_xn)))
+    # log(1 + x**n) = max(log(x**n), 0) + log1p(exp(-abs(log(x**n)))).
+    log_se = -pars['m'] * (np.maximum(log_xn, 0.0) + correction)
+    saturation = np.exp(np.where(saturated, 0.0, log_se))
+    return saturated, log_x, log_xn, correction, saturation
+
+
+def _effective_saturation(psi, pars):
+    """Effective saturation Se(psi), vectorized over a psi array or scalar."""
+    *_, saturation = _log_vg_terms(psi, pars)
+    return saturation
 
 
 def thetaFun(psi, pars):
@@ -24,17 +59,22 @@ def thetaFun(psi, pars):
 
 
 def CFun(psi, pars):
-    Se = _effective_saturation(psi, pars)
-    # At Se == 1 (psi >= 0) this evaluates to 0, matching the saturated case.
-    dSedh = pars['alpha'] * pars['m'] / \
-        (1 - pars['m']) * Se**(1 / pars['m']) * \
-        (1 - Se**(1 / pars['m']))**pars['m']
-    return Se * pars['Ss'] + (pars['thetaS'] - pars['thetaR']) * dSedh
+    saturated, log_x, _, correction, Se = _log_vg_terms(psi, pars)
+    alpha, n, m = pars['alpha'], pars['n'], pars['m']
+    # Combine the powers of x before evaluating the derivative to avoid cancellation.
+    exponent = np.where(log_x > 0.0, m * n + 1.0, n - 1.0)
+    log_derivative = (np.log(alpha) + np.log(m) + np.log(n)
+                      - exponent * np.abs(log_x) - (m + 1.0) * correction)
+    dSedpsi = np.exp(np.where(saturated, -np.inf, log_derivative))
+    return Se * pars['Ss'] + (pars['thetaS'] - pars['thetaR']) * dSedpsi
 
 
 def KFun(psi, pars):
-    Se = _effective_saturation(psi, pars)
-    return pars['Ks'] * Se**pars['neta'] * (1 - (1 - Se**(1 / pars['m']))**pars['m'])**2
+    saturated, _, log_xn, correction, Se = _log_vg_terms(psi, pars)
+    # log(1 + x**(-n)) keeps the conductivity factor accurate for dry soil.
+    log_inverse = np.maximum(-log_xn, 0.0) + correction
+    term = -np.expm1(-pars['m'] * log_inverse)
+    return pars['Ks'] * np.where(saturated, 1.0, Se**pars['neta'] * term**2)
 
 
 def setpars():
@@ -43,18 +83,20 @@ def setpars():
     pars['thetaS'] = float(input("thetaS = "))
     pars['alpha'] = float(input("alpha = "))
     pars['n'] = float(input("n = "))
+    _check_lower_bound('n', pars['n'], 1.0)
     pars['m'] = 1 - 1 / pars['n']
     pars['Ks'] = float(input("Ks = "))
     pars['neta'] = float(input("neta = "))
     pars['Ss'] = float(input("Ss = "))
-    return pars
+    return _validate_params(pars)
 
 
 def _create_soil_params(thetaR, thetaS, alpha, n, Ks, neta=0.5, Ss=1e-6):
-    return {
+    _check_lower_bound('n', n, 1.0)
+    return _validate_params({
         'thetaR': thetaR, 'thetaS': thetaS, 'alpha': alpha,
         'n': n, 'm': 1 - 1 / n, 'Ks': Ks, 'neta': neta, 'Ss': Ss
-    }
+    })
 
 
 def HygieneSandstone():
