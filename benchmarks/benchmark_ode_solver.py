@@ -11,12 +11,19 @@ Usage:
     # Or with specific configurations:
     poetry run python benchmarks/benchmark_ode_solver.py --quick
     poetry run python benchmarks/benchmark_ode_solver.py --full
+
+    # Stiff cases: Column - Sediment example (N=126, 19 species) and a
+    # three-species stiff column for N = 51, 201, 801:
+    poetry run python benchmarks/benchmark_ode_solver.py --stiff --steps 3
 """
 
 import argparse
+import json
+import re
 import time
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List
 
 import numpy as np
@@ -220,6 +227,84 @@ def print_summary(results: List[dict]):
     print(f"  Worst case: N={worst['N']}, S={worst['num_species']} -> {worst['speedup']:.1f}x")
 
 
+SEDIMENT_NOTEBOOK = Path(__file__).resolve().parents[1] / 'examples' / 'Column - Sediment.ipynb'
+
+
+class _CountingColumn(Column):
+    """Column that counts evaluations of the vectorized reaction function."""
+
+    rhs_calls = 0
+
+    def _exec_ode_function(self, func_str, func_name):
+        function = super()._exec_ode_function(func_str, func_name)
+
+        def counted(t, y):
+            self.rhs_calls += 1
+            return function(t, y)
+        return counted if func_name == 'f_vectorized' else function
+
+
+def build_sediment_column(steps, method, column_class=Column):
+    """Return the Column - Sediment example model for ``steps`` time steps."""
+    cells = json.loads(SEDIMENT_NOTEBOOK.read_text(encoding='utf-8'))['cells']
+    sources = [''.join(cell['source']) for cell in cells]
+    source = next((cell for cell in sources if 'sediment = Column(' in cell), '')
+    source, set_tend = re.subn(r'(?m)^t = 1$', f't = {steps} * 1e-3', source)
+    source, cut_solve = re.subn(r'(?m)^sediment\.solve\(\)$', '', source)
+    if (set_tend, cut_solve) != (1, 1):
+        raise RuntimeError('Column - Sediment notebook changed: expected one duration and one solve')
+    namespace = {'Column': column_class, 'np': np}
+    exec(source, namespace)
+    column = namespace['sediment']
+    column.ode_method = method
+    shape = (column.N, len(column.species), len(column.time))
+    if shape != (126, 19, steps + 1):
+        raise RuntimeError(f'Column - Sediment notebook changed: {shape}')
+    return column
+
+
+def build_stiff_chain_column(num_points, method, column_class=Column, steps=20):
+    """Return a stiff Robertson-type column with three immobile species."""
+    column = column_class(length=(num_points - 1) * 0.1, dx=0.1, tend=steps * 0.01,
+                          dt=0.01, ode_method=method)
+    profiles = (np.linspace(0.5, 1.0, num_points), 0.0, 0.0)
+    for name, init_conc in zip('ABC', profiles):
+        column.add_species(theta=1, name=name, D=0, init_conc=init_conc,
+                           bc_top_value=0, bc_top_type='flux', bc_bot_value=0,
+                           bc_bot_type='flux', int_transport=False)
+    column.constants.update(k1=0.04, k2=3e7, k3=1e4)
+    column.rates.update(r1='k1 * A', r2='k2 * B * B', r3='k3 * B * C')
+    column.dcdt.update(A='-r1 + r3', B='r1 - r2 - r3', C='r2')
+    return column
+
+
+def time_stiff_case(label, build, repetitions):
+    """Print the median solve time of both SciPy methods and the vectorized RHS count."""
+    for method in ('scipy', 'scipy_sequential'):
+        times = []
+        for _ in range(repetitions):
+            column = build(method, Column)
+            start = time.perf_counter()
+            column.solve(verbose=False)
+            times.append(time.perf_counter() - start)
+        print(f"  {label:<24} {method:<17} {np.median(times):9.4f}s")
+    counting = build('scipy', _CountingColumn)
+    counting.solve(verbose=False)
+    print(f"  {label:<24} vectorized RHS evaluations: {counting.rhs_calls}")
+
+
+def run_stiff_benchmark(steps, repetitions):
+    """Benchmark the stiff sediment example and the N scaling of a stiff column."""
+    print(f"\nStiff benchmarks (median of {repetitions}):")
+    time_stiff_case(f'Sediment, {steps} steps',
+                    lambda method, cls: build_sediment_column(steps, method, cls),
+                    repetitions)
+    for num_points in (51, 201, 801):
+        time_stiff_case(f'stiff chain, N={num_points}',
+                        lambda method, cls: build_stiff_chain_column(num_points, method, cls),
+                        repetitions)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description='Benchmark vectorized vs sequential ODE solvers'
@@ -239,7 +324,19 @@ def main():
         action='store_true',
         help='Include transport benchmarks'
     )
+    parser.add_argument(
+        '--stiff',
+        action='store_true',
+        help='Run the stiff benchmarks only (Column - Sediment and N scaling)'
+    )
+    parser.add_argument('--steps', type=int, default=3,
+                        help='Sediment time steps for --stiff (default: 3)')
+    parser.add_argument('--repetitions', type=int, default=3,
+                        help='Timed runs per stiff case; the median is reported (default: 3)')
     args = parser.parse_args()
+    if args.stiff:
+        run_stiff_benchmark(args.steps, args.repetitions)
+        return
 
     print("=" * 75)
     print("PorousMediaLab ODE Solver Benchmark")

@@ -1,6 +1,9 @@
 """Tests for DotDict utility class."""
 
+import copy
+
 import pytest
+
 from porousmedialab.dotdict import DotDict
 
 
@@ -31,6 +34,28 @@ class TestDotDict:
         """Verify that accessing a missing key returns None (not KeyError)."""
         d = DotDict()
         assert d.nonexistent is None
+        assert d._private is None
+
+    @pytest.mark.parametrize('name', ['__deepcopy__', '__setstate__'])
+    def test_missing_protocol_attribute_raises(self, name):
+        d = DotDict()
+        with pytest.raises(AttributeError):
+            getattr(d, name)
+        assert not hasattr(d, name)
+
+    def test_deepcopy_preserves_type_and_copies_nested_values(self):
+        original = DotDict({'a': [1, 2], 'nested': DotDict({'b': 3})})
+        clone = copy.deepcopy(original)
+
+        assert isinstance(clone, DotDict)
+        assert isinstance(clone.nested, DotDict)
+        assert clone == original
+        assert clone is not original
+
+        clone.a.append(4)
+        clone.nested.b = 5
+        assert original.a == [1, 2]
+        assert original.nested.b == 3
 
     def test_nested_dotdict(self):
         """Verify that nested DotDicts work correctly."""
@@ -45,6 +70,8 @@ class TestDotDict:
         assert set(d.values()) == {1, 2}
         assert set(d.items()) == {('a', 1), ('b', 2)}
         assert len(d) == 2
+        d['__custom__'] = 'value'
+        assert d['__custom__'] == 'value'
 
     def test_iteration(self):
         """Verify that iteration over DotDict works."""
