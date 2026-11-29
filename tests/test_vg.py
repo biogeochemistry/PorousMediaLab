@@ -5,7 +5,7 @@ import numpy as np
 from numpy.testing import assert_allclose
 
 from porousmedialab.vg import (
-    thetaFun, CFun, KFun, _create_soil_params,
+    thetaFun, CFun, KFun, storageFun, _create_soil_params, _dKFun,
     HygieneSandstone, TouchetSiltLoam, SiltLoamGE3,
     GuelphLoamDrying, GuelphLoamWetting, BeitNetofaClay
 )
@@ -399,3 +399,73 @@ def test_setpars_rejects_zero_n_before_computing_m(monkeypatch):
     monkeypatch.setattr("builtins.input", lambda _: next(values))
     with pytest.raises(ValueError, match=r"\bn\b"):
         setpars()
+
+
+def test_storage_derivative_is_moisture_capacity(van_genuchten_pars):
+    pars = dict(van_genuchten_pars, Ss=0.01)
+    psi = np.array([-3.0, -1.2, -0.5, -0.02, 0.25])
+    step = 1e-5
+    derivative = (storageFun(psi + step, pars) - storageFun(psi - step, pars)) / (2 * step)
+    assert_allclose(derivative, CFun(psi, pars), rtol=1e-6, atol=0)
+
+
+def test_storage_matches_closed_form_at_n_equal_two(van_genuchten_pars):
+    pars = dict(van_genuchten_pars, n=2.0, m=0.5, alpha=3.35, Ss=0.1)
+    psi = -np.logspace(-3, 6, 50)
+    theta = pars["thetaR"] + (pars["thetaS"] - pars["thetaR"]) / np.hypot(1, pars["alpha"] * psi)
+    elastic = pars["Ss"] * np.arcsinh(pars["alpha"] * psi) / pars["alpha"]
+    assert_allclose(storageFun(psi, pars), theta + elastic, rtol=1e-13, atol=0)
+
+
+@pytest.mark.parametrize("soil", [
+    HygieneSandstone(), BeitNetofaClay(), dict(SiltLoamGE3(), m=1 / 3),
+    dict(SiltLoamGE3(), n=1.001, m=2.0),
+])
+def test_storage_matches_quadrature(soil):
+    from scipy.integrate import quad
+
+    pars = dict(soil, Ss=0.02)
+    alpha, n, m = pars["alpha"], pars["n"], pars["m"]
+    def effective_saturation(head):
+        return (1 + (alpha * abs(head))**n)**-m
+
+    for psi in (-0.01, -1.0, -30.0):
+        integral, _ = quad(effective_saturation, 0, psi, epsrel=1e-12, epsabs=0)
+        expected = thetaFun(psi, pars) + pars["Ss"] * integral
+        assert_allclose(storageFun(psi, pars), expected, rtol=1e-10, atol=0)
+
+
+def test_storage_without_elasticity_equals_water_content(van_genuchten_pars):
+    pars = dict(van_genuchten_pars, Ss=0.0)
+    psi = np.array([[-np.inf, -1.0], [0.0, np.inf]])
+    np.testing.assert_array_equal(storageFun(psi, pars), thetaFun(psi, pars))
+
+
+@pytest.mark.parametrize("neta", [0.0, 0.5])
+def test_conductivity_derivative_matches_central_difference(neta, van_genuchten_pars):
+    pars = dict(van_genuchten_pars, neta=neta)
+    psi = -np.logspace(-2, 1, 30)
+    step = 1e-5 * np.abs(psi)
+    expected = (KFun(psi + step, pars) - KFun(psi - step, pars)) / (2 * step)
+    assert_allclose(_dKFun(psi, pars), expected, rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("pars", [HygieneSandstone(), dict(BeitNetofaClay(), neta=0.0)])
+def test_storage_and_conductivity_derivative_at_extreme_heads(pars):
+    import warnings
+
+    psi = np.array([0.0, -0.0, -1e-320, -1e308, -np.inf, np.inf, np.nan])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        storage = storageFun(psi, pars)
+        derivative = _dKFun(psi, pars)
+    assert np.all(np.isfinite(storage[:4]))
+    assert np.isposinf(storage[5])
+    assert np.isnan(storage[6])
+    if pars["m"] * pars["n"] <= 1:
+        assert np.isneginf(storage[4])
+    else:
+        assert np.isfinite(storage[4])
+    assert np.all(np.isfinite(derivative[:6]))
+    np.testing.assert_array_equal(derivative[[0, 1, 4, 5]], 0)
+    assert np.isnan(derivative[6])

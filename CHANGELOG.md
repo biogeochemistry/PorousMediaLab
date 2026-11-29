@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Batch`, `Column`, `Calibrator`, and `__version__`.
 - `Calibrator.run(metric_fun=...)` accepts a custom error metric.
   `blackbox.search` and `blackbox.latin` accept a reproducible `seed`.
+- `RichardsModel` accepts non-uniform grids and arrays of output times. It
+  records interval-averaged face fluxes `q`, solver `stats`, `water_storage()`,
+  `zFaces`, and `dzCell`.
+- `RichardsModel.to_column(column)` returns water content, total storage, and
+  downward Darcy flux on the column grid. `ColumnWaterFlow.balance_residual()`
+  checks the discrete water balance.
+- `vg.storageFun` evaluates total water storage, the antiderivative of
+  `vg.CFun`. `RichardsConvergenceError` reports substep failures.
 
 ### Fixed
 - Calibration scores matched observation pairs at every registered depth,
@@ -25,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   neutral species, such as concentrated weak bases and zwitterions.
 - The pH solver respects coarse absolute tolerances without stopping early on
   a small Newton step far from charge balance.
+- `RichardsModel.solve()` conserves water with a mixed-form backward-Euler
+  finite-volume scheme and adaptive Newton substeps. Storage changes by the
+  net boundary inflow for both zero and positive specific storage.
+- The solver uses the true cell widths on non-uniform grids and the mean
+  conductivity of the adjacent cell and prescribed head on pressure-head faces.
+- A run that fails to converge raises `RichardsConvergenceError` before
+  publishing results.
 
 ### Changed
 - **Breaking (SemVer major).** Metric formulas, species registration rules,
@@ -87,6 +102,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and totals after every time step.
 - The changes to numerical output and error behavior warrant a major release
   under the project's versioning practice.
+- **Breaking (SemVer major).** `RichardsModel` returns different heads from
+  earlier releases. The solver is first order in time and defaults to
+  `time_tol=1e-5`. Pin the previous release for identical legacy output.
+- The solver supports saturated cells with `Ss=0`. A fully saturated column
+  with `Ss=0` requires a pressure-head boundary.
+- Invalid elevations, times, initial heads, boundary values, and array-valued
+  soil parameters raise `ValueError`. The solver accepts any consistent
+  length and time units. The bundled soil presets use metres and days.
 
 ### Deprecated
 - Explicit `method=` in `System.pHsolve` still selects a SciPy minimizer.
