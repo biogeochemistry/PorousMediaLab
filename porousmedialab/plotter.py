@@ -6,8 +6,6 @@ from porousmedialab.phcalc import Acid
 import seaborn as sns
 from matplotlib.colors import ListedColormap
 
-sns.set_style("whitegrid")
-
 
 def custom_plot(lab, x, y, ttl='', y_lbl='', x_lbl=''):
     plt.figure()
@@ -42,9 +40,27 @@ def plot_batch_deltas(batch, *args, **kwargs):
         plot_batch_delta(batch, element, *args, **kwargs)
 
 
+def _species_deltas(lab, element, selection=slice(None)):
+    # Interval deltas use the timestamp at the end of each step.
+    species = lab.species[element]
+    rates = species['rates']
+    width = rates.shape[1]
+    size = lab.time.size
+    if width == size - 1:
+        return rates[:, selection]
+    if width == size:
+        concentration = species['concentration']
+        end = concentration[:, 1:]
+        start = concentration[:, :-1]
+        return (end[:, selection] - start[:, selection]) / lab.dt
+    raise ValueError(f"Rates for {element!r} have {width} columns. "
+                     f"Expected {size - 1} or {size}.")
+
+
 def plot_batch_delta(batch, element, time_factor=1):
-    plt.plot(batch.time[1:] * time_factor, batch.species[element]
-             ['rates'][0] / time_factor, label=element, lw=3)
+    deltas = _species_deltas(batch, element)
+    plt.plot(batch.time[1:] * time_factor, deltas[0] / time_factor,
+             label=element, lw=3)
     plt.ylabel(r'Rate of change, $[\Delta C/ \Delta T]$')
     plt.xlabel('Time, [T]')
     plt.legend(frameon=1)
@@ -112,7 +128,7 @@ def plot_depth_index(lab, element, idx=0, time_to_plot=False, time_factor=1, ax=
     ax.set_xlabel('Time')
     if isinstance(element, str):
         ax.plot(t, lab.species[element]['concentration']
-                [idx][-num_of_elem:], lw=3)
+                [idx][-num_of_elem:], lw=3, label=element)
         ax.set_title(element + ' concentration')
     elif isinstance(element, (list, tuple)):
         for e in element:
@@ -123,7 +139,17 @@ def plot_depth_index(lab, element, idx=0, time_to_plot=False, time_factor=1, ax=
     return ax
 
 
-def plot_depths(lab, element, depths=[0, 1, 2, 3, 4], time_to_plot=False):
+def _nearest_grid_index(grid, value, coordinate):
+    lower, upper = grid[0], grid[-1]
+    # Allow the rounding error in values such as 0.1 + 0.2 at the upper bound.
+    lower_limit = math.nextafter(lower, -math.inf)
+    upper_limit = math.nextafter(upper, math.inf)
+    if not lower_limit <= value <= upper_limit:
+        raise ValueError(f"{coordinate} {value} is outside [{lower}, {upper}]")
+    return np.argmin(np.abs(grid - value))
+
+
+def plot_depths(lab, element, depths=(0, 1, 2, 3, 4), time_to_plot=False):
     plt.figure()
     ax = plt.subplot(111)
     if element == 'Temperature':
@@ -139,15 +165,15 @@ def plot_depths(lab, element, depths=[0, 1, 2, 3, 4], time_to_plot=False):
     t = lab.time[-num_of_elem:]
     plt.xlabel('Time')
     for depth in depths:
-        lbl = str(depth)
-        plt.plot(t, lab.species[element]['concentration'][int(
-            depth / lab.dx)][-num_of_elem:], lw=3, label=lbl)
+        idx = _nearest_grid_index(lab.x, depth, 'Depth')
+        plt.plot(t, lab.species[element]['concentration'][idx, -num_of_elem:],
+                 lw=3, label=str(depth))
     ax.legend(loc='center left', bbox_to_anchor=(1, 0.5))
     ax.grid(linestyle='-', linewidth=0.2)
     return ax
 
 
-def plot_times(lab, element, time_slices=[0, 1, 2, 3, 4]):
+def plot_times(lab, element, time_slices=(0, 1, 2, 3, 4)):
     plt.figure()
     ax = plt.subplot(111)
     if element == 'Temperature':
@@ -159,8 +185,9 @@ def plot_times(lab, element, time_slices=[0, 1, 2, 3, 4]):
     plt.ylabel('Depth, cm')
     for tms in time_slices:
         lbl = 'at time: %.2f ' % (tms)
-        plt.plot(lab.species[element]['concentration'][
-                 :, int(tms / lab.dt)], -lab.x, lw=3, label=lbl)
+        idx = _nearest_grid_index(lab.time, tms, 'Time')
+        plt.plot(lab.species[element]['concentration'][:, idx],
+                 -lab.x, lw=3, label=lbl)
     ax.legend(loc='center left', bbox_to_anchor=(1, 0.5), ncol=2)
     ax.grid(linestyle='-', linewidth=0.2)
     return ax
@@ -198,22 +225,29 @@ def plot_contourplots(lab, **kwargs):
         contour_plot(lab, element, **kwargs)
 
 
+def _contour_time_slice(time, last_year):
+    start = 0
+    if last_year and time.size:
+        end = time[-1]
+        # Keep a sample on the cutoff despite rounding in the subtraction.
+        cutoff = end - 1 - math.ulp(max(1.0, abs(end)))
+        start = np.searchsorted(time, cutoff)
+    count = time.size - start
+    if count < 2:
+        raise ValueError("Contour plots require at least two samples in the time window")
+    return slice(start, None, math.ceil(count / 100))
+
+
 def contour_plot(lab, element, labels=False, days=False, last_year=False):
+    selection = _contour_time_slice(lab.time, last_year)
+    time = lab.time[selection]
+    if days:
+        time = time * 365
+    X, Y = np.meshgrid(time, -lab.x)
+    z = lab.species[element]['concentration'][:, selection]
     plt.figure()
     plt.title(element + ' concentration')
-    resolution = 100
-    n = math.ceil(lab.time.size / resolution)
-    if last_year:
-        k = n - int(1 / lab.dt)
-    else:
-        k = 1
-    if days:
-        X, Y = np.meshgrid(lab.time[k::n] * 365, -lab.x)
-        plt.xlabel('Time')
-    else:
-        X, Y = np.meshgrid(lab.time[k::n], -lab.x)
-        plt.xlabel('Time')
-    z = lab.species[element]['concentration'][:, k - 1:-1:n]
+    plt.xlabel('Time')
     CS = plt.contourf(X, Y, z, 51, cmap=ListedColormap(
         sns.color_palette("Blues", 51)), origin='lower')
     if labels:
@@ -239,16 +273,11 @@ def plot_contourplots_of_rates(lab, **kwargs):
 
 
 def contour_plot_of_rates(lab, r, labels=False, last_year=False):
+    selection = _contour_time_slice(lab.time, last_year)
+    z = lab.estimated_rates[r][:, selection]
+    X, Y = np.meshgrid(lab.time[selection], -lab.x)
     plt.figure()
     plt.title('{}'.format(r))
-    resolution = 100
-    n = math.ceil(lab.time.size / resolution)
-    if last_year:
-        k = n - int(1 / lab.dt)
-    else:
-        k = 1
-    z = lab.estimated_rates[r][:, k - 1:-1:n]
-    X, Y = np.meshgrid(lab.time[k::n], -lab.x)
     plt.xlabel('Time')
     CS = plt.contourf(X, Y, z, 20, cmap=ListedColormap(
         sns.color_palette("Blues", 51)))
@@ -271,18 +300,14 @@ def plot_contourplots_of_deltas(lab, **kwargs):
 
 
 def contour_plot_of_delta(lab, element, labels=False, last_year=False):
-    plt.figure()
-    plt.title('Rate of %s consumption/production' % element)
-    resolution = 100
-    n = math.ceil(lab.time.size / resolution)
-    if last_year:
-        k = n - int(1 / lab.dt)
-    else:
-        k = 1
-    z = lab.species[element]['rates'][:, k - 1:-1:n]
+    time = lab.time[1:]
+    selection = _contour_time_slice(time, last_year)
+    z = _species_deltas(lab, element, selection)
     lim = np.max(np.abs(z))
     lim = np.linspace(-lim - 0.1, +lim + 0.1, 51)
-    X, Y = np.meshgrid(lab.time[k:-1:n], -lab.x)
+    X, Y = np.meshgrid(time[selection], -lab.x)
+    plt.figure()
+    plt.title('Rate of %s consumption/production' % element)
     plt.xlabel('Time')
     CS = plt.contourf(X, Y, z, 20, cmap=ListedColormap(sns.color_palette(
         "RdBu_r", 101)), origin='lower', levels=lim, extend='both')
