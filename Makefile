@@ -1,4 +1,4 @@
-.PHONY: test benchmark build publish release clean
+.PHONY: test benchmark benchmark-ode build publish release clean install update
 
 # Run all tests
 test:

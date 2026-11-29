@@ -38,7 +38,7 @@ For development:
 ```bash
 git clone https://github.com/biogeochemistry/PorousMediaLab
 cd PorousMediaLab
-poetry install
+poetry install  # add --with notebooks to run example notebooks
 ```
 
 ## Citation
