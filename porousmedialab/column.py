@@ -27,6 +27,19 @@ _FLUX_STENCIL_BOTTOM = {
 }
 
 
+def _lower_bc_type(bc_type):
+    """Lower-case a boundary type string and pass None through."""
+    return bc_type.lower() if isinstance(bc_type, str) else bc_type
+
+
+def _is_zero_dcdt(expression):
+    """Return True for a literal zero dcdt entry such as '0', '0.0' or 0."""
+    try:
+        return float(expression) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
 class Column(ColumnPlottingMixin, Lab):
     """Column module solves Advection-Diffusion-Reaction Equation
     in porous media"""
@@ -82,9 +95,11 @@ class Column(ColumnPlottingMixin, Lab):
             D {float} -- total diffusion
             init_conc {float or numpy.array} -- initial concentration
             bc_top_value {float} -- top boundary value
-            bc_top_type {str} -- boundary type (flux, constant)
+            bc_top_type {str or None} -- top boundary type. None is valid
+                only with int_transport=False.
             bc_bot_value {float} -- bottom boundary value
-            bc_bot_type {str} -- type of bottom boundary
+            bc_bot_type {str or None} -- bottom boundary type. None is valid
+                only with int_transport=False.
 
         Keyword Arguments:
             w {float} -- advective term for this element (default: column value)
@@ -95,9 +110,9 @@ class Column(ColumnPlottingMixin, Lab):
         self._validate_species_name(name)
         self.species[name] = DotDict({})
         self.species[name]['bc_top_value'] = bc_top_value
-        self.species[name]['bc_top_type'] = bc_top_type.lower()
+        self.species[name]['bc_top_type'] = _lower_bc_type(bc_top_type)
         self.species[name]['bc_bot_value'] = bc_bot_value
-        self.species[name]['bc_bot_type'] = bc_bot_type.lower()
+        self.species[name]['bc_bot_type'] = _lower_bc_type(bc_bot_type)
         self.species[name]['theta'] = np.ones((self.N)) * theta
         self.species[name]['D'] = D
         self.species[name]['init_conc'] = init_conc
@@ -245,6 +260,11 @@ class Column(ColumnPlottingMixin, Lab):
         self.acid_base_system = phcalc.System(
             *[c['pH_object'] for c in self.acid_base_components])
 
+    def _has_reactions(self):
+        """Return True when rates or non-zero dcdt expressions need integrating."""
+        return bool(self.rates) or not all(
+            _is_zero_dcdt(expression) for expression in self.dcdt.values())
+
     def integrate_one_timestep(self, i):
         if i < 2:
             self.pre_run_methods()
@@ -253,7 +273,7 @@ class Column(ColumnPlottingMixin, Lab):
             self.henry_equilibrium_integrate(i)
         if self.acid_base_components:
             self.acid_base_equilibrium_solve(i)
-        if self.rates:
+        if self._has_reactions():
             if self.ode_method == 'scipy':
                 self.reactions_integrate_vectorized(i)  # Use vectorized by default
             elif self.ode_method == 'scipy_sequential':

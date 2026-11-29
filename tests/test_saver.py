@@ -4,6 +4,8 @@ import pytest
 import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
 
+from porousmedialab.batch import Batch
+from porousmedialab.column import Column
 from porousmedialab.saver import (
     save_dict_to_hdf5,
     load_dict_from_hdf5,
@@ -158,3 +160,107 @@ class TestHdf5Integration:
         assert 'y' in loaded
         # x should be gone since file was overwritten
         assert 'x' not in loaded
+
+
+METHODS = ['scipy', 'scipy_sequential', 'rk4', 'butcher5']
+
+
+class TestStringAndGroupRoundTrip:
+    """UTF-8 strings load as str and empty dictionaries survive a round trip."""
+
+    @pytest.mark.parametrize('value', ['hello', '', 'µmol/L Δ'],
+                             ids=['ascii', 'empty', 'non_ascii'])
+    def test_str_datasets_load_as_str(self, tmp_path, value):
+        path = str(tmp_path / 'strings.h5')
+        save_dict_to_hdf5({'text': value, 'nested': {'text': value},
+                           'raw': b'raw', 'not_utf8': b'\x80\xffabc',
+                           'number': np.float64(1.5)}, path)
+
+        loaded = load_dict_from_hdf5(path)
+
+        assert type(loaded['text']) is str and loaded['text'] == value
+        assert type(loaded['nested']['text']) is str
+        assert loaded['nested']['text'] == value
+        assert type(loaded['raw']) is bytes and loaded['raw'] == b'raw'
+        assert loaded['not_utf8'] == b'\x80\xffabc'
+        assert type(loaded['number']) is np.float64
+
+    def test_string_arrays_decode_and_byte_arrays_stay_bytes(self, tmp_path):
+        path = str(tmp_path / 'arrays.h5')
+        save_dict_to_hdf5({'names': np.array(['a', 'µ'], dtype=object),
+                           'codes': np.array([b'ab', b'c']),
+                           'code': np.bytes_(b'fixed')}, path)
+
+        loaded = load_dict_from_hdf5(path)
+
+        assert loaded['names'].tolist() == ['a', 'µ']
+        assert loaded['codes'].tolist() == [b'ab', b'c']
+        assert type(loaded['code']) is np.bytes_ and loaded['code'] == b'fixed'
+
+    def test_empty_dicts_round_trip_as_empty_groups(self, tmp_path):
+        path = str(tmp_path / 'empty.h5')
+        save_dict_to_hdf5({'empty': {}, 'outer': {'inner': {}}}, path)
+
+        assert load_dict_from_hdf5(path) == {'empty': {}, 'outer': {'inner': {}}}
+
+
+def _results_model(model, method, with_rates):
+    if model == 'column':
+        lab = Column(length=1, dx=0.1, tend=0.05, dt=0.01, ode_method=method)
+        lab.add_species(1, 'A', 1e-2, 1.0, 1.0, 'dirichlet', 0, 'flux')
+    else:
+        lab = Batch(tend=0.05, dt=0.01, ode_method=method)
+        lab.add_species('A', 1.0)
+    if with_rates:
+        lab.constants['k'] = 2.0
+        lab.rates['R'] = 'k * A'
+        lab.dcdt['A'] = '-R'
+    return lab
+
+
+class TestLabResultsFile:
+    """save_results_in_hdf5 writes one layout with and without rates."""
+
+    @pytest.mark.parametrize('with_rates', [False, True],
+                             ids=['rate_free', 'with_rates'])
+    @pytest.mark.parametrize('model', ['column', 'batch'])
+    @pytest.mark.parametrize('method', METHODS)
+    def test_save_results_round_trip(self, tmp_path, method, model, with_rates):
+        lab = _results_model(model, method, with_rates)
+        lab.solve(verbose=False)
+        path = str(tmp_path / 'results.h5')
+
+        lab.save_results_in_hdf5(path)
+        loaded = load_dict_from_hdf5(path)
+
+        assert set(loaded) == {'time', 'concentrations', 'estimated_rates',
+                               'rates', 'parameters'}
+        assert_array_equal(loaded['time'], lab.time)
+        assert list(loaded['concentrations']) == ['A']
+        assert_array_equal(loaded['concentrations']['A'],
+                           lab.species['A']['concentration'])
+        assert loaded['rates'] == dict(lab.rates)
+        assert loaded['parameters'] == {name: str(value)
+                                        for name, value in lab.constants.items()}
+        assert list(loaded['estimated_rates']) == list(lab.rates)
+        for name in lab.rates:
+            assert_allclose(loaded['estimated_rates'][name],
+                            2.0 * loaded['concentrations']['A'],
+                            rtol=1e-12, atol=0)
+
+    @pytest.mark.parametrize('model', ['column', 'batch'])
+    @pytest.mark.parametrize('method', METHODS)
+    def test_model_solves_again_after_saving(self, tmp_path, method, model):
+        lab = _results_model(model, method, with_rates=True)
+        lab.solve(verbose=False)
+        first_run = lab.species['A']['concentration'].copy()
+        lab.save_results_in_hdf5(str(tmp_path / 'first.h5'))
+
+        lab.solve(verbose=False)
+        lab.save_results_in_hdf5(str(tmp_path / 'second.h5'))
+
+        assert_array_equal(lab.species['A']['concentration'], first_run)
+        first = load_dict_from_hdf5(str(tmp_path / 'first.h5'))
+        second = load_dict_from_hdf5(str(tmp_path / 'second.h5'))
+        assert_array_equal(second['estimated_rates']['R'],
+                           first['estimated_rates']['R'])
