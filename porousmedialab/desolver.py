@@ -537,6 +537,13 @@ def create_ode_function(species,
     return body
 
 
+# Generated array shape and per-species index for each state layout.
+_VECTORIZED_LAYOUTS = {
+    'species': ('({S}, {N})', '[{i}, :]'),
+    'point': ('({N}, {S})', '[:, {i}]'),
+}
+
+
 def create_vectorized_ode_function(species,
                                    functions,
                                    constants,
@@ -544,11 +551,15 @@ def create_vectorized_ode_function(species,
                                    dcdt,
                                    N,
                                    non_negative_rates=True,
-                                   allow_negative=None):
+                                   allow_negative=None,
+                                   *,
+                                   layout='species'):
     """Creates vectorized ODE function handling all N spatial points at once.
 
-    State vector y has shape (N*S,) where S = number of species.
-    Internally reshaped to (S, N) for vectorized operations.
+    State vector y has shape (N*S,) where S = number of species. The default
+    ``layout='species'`` reshapes it to (S, N). ``layout='point'`` reshapes it
+    to (N, S): entry ``p * S + s`` is species ``s`` at point ``p``, so the
+    Jacobian of pointwise reactions has bandwidth ``S - 1``.
 
     Arguments:
         species: dict of species provided by user
@@ -560,29 +571,37 @@ def create_vectorized_ode_function(species,
         non_negative_rates: prevent negative rate values (default True)
         allow_negative: set of species names allowed to remain negative
             (skip the non-negative clip floor); default None means all clipped
+        layout: 'species' (default) or 'point', see above
 
     Returns:
         String representation of the vectorized ODE function
+
+    Raises:
+        ValueError: for an unknown layout
     """
+    if not isinstance(layout, str) or layout not in _VECTORIZED_LAYOUTS:
+        raise ValueError(f"layout must be 'species' or 'point', got {layout!r}")
     num_species = len(species)
     species_list = list(species.keys())
     _validate_dcdt_species(species, dcdt)
     allow_negative = allow_negative or set()
+    shape, index = _VECTORIZED_LAYOUTS[layout]
+    shape = shape.format(S=num_species, N=N)
 
     body = "def f_vectorized(t, y):\n"
-    body += f"\t y_2d = y.reshape({num_species}, {N})\n"
-    body += f"\t dydt_2d = np.zeros(({num_species}, {N}))\n"
+    body += f"\t y_2d = y.reshape{shape}\n"
+    body += f"\t dydt_2d = np.zeros({shape})\n"
 
     # Extract species (each becomes array of shape (N,))
     body = _append_clipped_species(
-        body, species_list, lambda i: f'y_2d[{i}, :]', allow_negative)
+        body, species_list, lambda i: 'y_2d' + index.format(i=i), allow_negative)
 
     # Add functions, constants, and rates
     body = _append_functions_constants_rates(body, functions, constants, rates, non_negative_rates)
 
     # Add dcdt assignments
     for i, s in enumerate(species_list):
-        body += f'\n\t dydt_2d[{i}, :] = {dcdt[s]}  # {s}'
+        body += f'\n\t dydt_2d{index.format(i=i)} = {dcdt[s]}  # {s}'
 
     body += "\n\t return dydt_2d.ravel()"
     return body
@@ -708,7 +727,8 @@ class ODESolverError(RuntimeError):
     pass
 
 
-def ode_integrate_vectorized(dydt_func, initial_state, timestep, method='LSODA'):
+def ode_integrate_vectorized(dydt_func, initial_state, timestep, method='LSODA',
+                             *, lband=None, uband=None):
     """Integrates vectorized ODE using scipy.integrate.solve_ivp.
 
     Arguments:
@@ -716,6 +736,8 @@ def ode_integrate_vectorized(dydt_func, initial_state, timestep, method='LSODA')
         initial_state: initial state, shape (N*S,)
         timestep: integration time
         method: solver method (default 'LSODA' which auto-detects stiffness)
+        lband, uband: lower and upper Jacobian bandwidths passed to LSODA;
+            None for both (default) keeps the dense Jacobian
 
     Returns:
         Final state array, shape (N*S,)
@@ -723,6 +745,7 @@ def ode_integrate_vectorized(dydt_func, initial_state, timestep, method='LSODA')
     Raises:
         ODESolverError: if the solver fails to converge
     """
+    band = {} if lband is None and uband is None else {'lband': lband, 'uband': uband}
     solution = solve_ivp(
         dydt_func,
         t_span=(0.0, timestep),
@@ -730,7 +753,8 @@ def ode_integrate_vectorized(dydt_func, initial_state, timestep, method='LSODA')
         method=method,
         t_eval=[timestep],
         rtol=_SCIPY_RTOL,
-        atol=_SCIPY_ATOL
+        atol=_SCIPY_ATOL,
+        **band
     )
     if not solution.success:
         raise ODESolverError(

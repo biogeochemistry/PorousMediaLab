@@ -19,6 +19,10 @@ _RESERVED_SPECIES_NAMES = frozenset(
     ('t', 'y', 'dydt', 'y_2d', 'dydt_2d', 'conc_2d', 'TIME')
 ).union(_EXPRESSION_NAMESPACE, _EXPRESSION_NAMESPACE['__builtins__'])
 
+# Lab.dynamic_functions entries owned by create_dynamic_functions.
+_ODE_FUNCTION_KEYS = ('dydt_str', 'dydt', 'solver', 'depth_constants',
+                      'dydt_vectorized_str', 'dydt_vectorized')
+
 
 class NumericalInstabilityError(RuntimeError):
     """Raised when a simulation hits a floating point instability."""
@@ -480,17 +484,24 @@ class Lab:
                 if sp.get('allow_negative')}
 
     def create_dynamic_functions(self):
-        """Create strings of dynamic functions for scipy solver and execute them.
+        """Clear compiled ODE entries and compile the active method at run start.
 
-        Uses exec() to compile the generated function strings. This approach is
-        potentially not safe but is necessary for the dynamic ODE generation.
+        The 'rk4' and 'butcher5' methods need no compiled entries. After a
+        mid-run method switch, missing entries compile from the current model
+        state and existing entries are reused.
         """
-        allow_negative = self._allow_negative_species()
+        for key in _ODE_FUNCTION_KEYS:
+            self.dynamic_functions.pop(key, None)
+        if self.ode_method == 'scipy':
+            self._compile_vectorized_function()
+        elif self.ode_method == 'scipy_sequential':
+            self._compile_sequential_functions()
 
-        # Single-point ODE (for backward compatibility with scipy_sequential)
+    def _compile_sequential_functions(self):
+        """Compile the single-point ODE function and its LSODA solver."""
         func_str = desolver.create_ode_function(
             self.species, self.functions, self.constants, self.rates, self.dcdt,
-            allow_negative=allow_negative)
+            allow_negative=self._allow_negative_species())
         self.dynamic_functions['dydt_str'] = func_str
         self.dynamic_functions['dydt'] = self._exec_ode_function(func_str, 'f')
         self.dynamic_functions['solver'] = desolver.create_solver(
@@ -498,13 +509,23 @@ class Lab:
         self.dynamic_functions['depth_constants'] = desolver._depth_constants(
             self.constants, self.N)
 
-        # Vectorized ODE for all N points (default scipy method)
+    def _compile_vectorized_function(self):
+        """Compile the point-major ODE function for all N points."""
         vec_func_str = desolver.create_vectorized_ode_function(
             self.species, self.functions, self.constants, self.rates, self.dcdt,
-            self.N, allow_negative=allow_negative)
+            self.N, allow_negative=self._allow_negative_species(), layout='point')
         self.dynamic_functions['dydt_vectorized_str'] = vec_func_str
         self.dynamic_functions['dydt_vectorized'] = self._exec_ode_function(
             vec_func_str, 'f_vectorized')
+
+    def _compiled(self, key, compile_function):
+        """Reuse a cached entry or compile it from the current model state.
+
+        A mid-run method switch compiles only the entries missing from the cache.
+        """
+        if key not in self.dynamic_functions:
+            compile_function()
+        return self.dynamic_functions[key]
 
     def reset(self):
         """Restore the initial profiles and per-step rate arrays."""
@@ -525,8 +546,7 @@ class Lab:
         if len(self.acid_base_components) > 0:
             self.create_acid_base_system()
             self.acid_base_equilibrium_solve(0)
-        if self.ode_method in ('scipy', 'scipy_sequential'):
-            self.create_dynamic_functions()
+        self.create_dynamic_functions()
         self.init_rates_arrays()
 
     def change_concentration_profile(self, element, i, new_profile):
@@ -600,7 +620,7 @@ class Lab:
         species_names = list(self.species)
         yinit = np.empty(len(species_names))
         result = np.empty((len(species_names), self.N))
-        solver = self.dynamic_functions['solver']
+        solver = self._compiled('solver', self._compile_sequential_functions)
         constants = self.dynamic_functions['dydt'].__globals__['_pml_constants']
         depth_constants = self.dynamic_functions['depth_constants']
 
@@ -624,35 +644,43 @@ class Lab:
     def reactions_integrate_vectorized(self, i):
         """Integrates ODE of reactions using vectorized solver.
 
-        Solves all N spatial points in a single ODE call, which is more
-        efficient than looping over each point individually.
+        Solves all N spatial points in one LSODA call from 0 to the current
+        ``self.dt``. The state is point-major: entry ``p * S + s`` holds
+        species ``s`` at point ``p``. Expressions in rates, dcdt and functions
+        must be pointwise, so the Jacobian is block diagonal and LSODA
+        uses the bandwidth ``S - 1`` for multi-point columns.
 
         Arguments:
             i: step in time
         """
-        num_species = len(self.species)
-        species_names = list(self.species.keys())
-
-        # Gather all concentrations into 2D array: shape (num_species, N)
-        initial_conc = np.zeros((num_species, self.N))
+        dydt = self._compiled('dydt_vectorized', self._compile_vectorized_function)
+        species_names = list(self.species)
+        initial_conc = np.empty((self.N, len(species_names)))
         for idx, name in enumerate(species_names):
-            initial_conc[idx, :] = self.profiles[name]
-
-        # Solve vectorized ODE (flat array of size N * num_species)
+            initial_conc[:, idx] = self.profiles[name]
+        bandwidth = self._reaction_bandwidth()
         result_flat = desolver.ode_integrate_vectorized(
-            self.dynamic_functions['dydt_vectorized'],
-            initial_conc.ravel(),
-            self.dt
-        )
+            dydt, initial_conc.ravel(), self.dt, lband=bandwidth, uband=bandwidth)
 
+        # (N, S) result viewed as (S, N) for the per-species clip and storage.
         result = self._clip_reaction_concentrations(
-            species_names, result_flat.reshape(num_species, self.N))
+            species_names, result_flat.reshape(self.N, -1).T)
 
         # Update species dictionaries with new concentrations
         for idx, name in enumerate(species_names):
             self.species[name]['concentration'][:, i] = result[idx, :]
             self.profiles[name] = result[idx, :]
             self._refresh_transport_after_reaction(name, i)
+
+    def _reaction_bandwidth(self):
+        """Half-bandwidth of the point-major reaction Jacobian.
+
+        A single point (Batch) keeps the dense Jacobian: the band would span
+        the whole matrix and save no work.
+        """
+        if self.N > 1 and self.species:
+            return len(self.species) - 1
+        return None
 
     def _clip_reaction_concentrations(self, species_names, concentrations):
         """Clip the SciPy result while preserving signed species."""

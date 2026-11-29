@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `desolver.create_vectorized_ode_function` accepts a keyword-only
+  `layout='point'` that orders the state as `(N, S)`.
+  `desolver.ode_integrate_vectorized` accepts keyword-only `lband` and `uband`
+  for LSODA. The defaults keep the previous behavior.
 - `Batch` and `Column` accept a `tstart` keyword. The package root exports
   `Batch`, `Column`, `Calibrator`, and `__version__`.
 - `Calibrator.run(metric_fun=...)` accepts a custom error metric.
@@ -185,6 +189,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scalar `theta` and surfaces the validation errors for invalid
   transport inputs. The fix changes simulation output and error behavior for
   affected inputs.
+- With `ode_method='scipy'`, the reaction state of `Column` is point-major and
+  LSODA uses a banded Jacobian with bandwidth `S - 1`. Expressions in `rates`,
+  `dcdt` and `functions` must be pointwise. Indexing or reducing over depth,
+  such as `A[0]` or `np.sum(A)`, is not supported and can make stiff steps
+  slower. Stiff results can differ from earlier releases within the solver
+  tolerances (`rtol=1e-3`, `atol=1e-6`). Non-stiff runs and `Batch` results
+  are unchanged.
+- `Lab.dynamic_functions` holds the ODE functions of the active `ode_method`
+  only. `'dydt_vectorized_str'` contains the point-major source.
+
+### Performance
+- A stiff `Column` reaction step evaluates the rates at most `2 * S - 1` times per
+  Jacobian instead of `N * S` times. One step of the `Column - Sediment`
+  example (`N=126`, 19 species) takes 0.13 s instead of 7.3 s.
+- `solve()` compiles only the ODE function of the active `ode_method`.
 
 ### Deprecated
 - Explicit `method=` in `System.pHsolve` still selects a SciPy minimizer.
