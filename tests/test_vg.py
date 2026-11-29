@@ -291,3 +291,111 @@ class TestRichardsModelUsesVg:
         assert model.psiTop == -1.0
         assert model.psiBot == -3.0
         assert_allclose(model.dz, 0.1)
+
+
+@pytest.mark.parametrize(
+    "soil",
+    [HygieneSandstone, BeitNetofaClay, SiltLoamGE3,
+     pytest.param(lambda: dict(SiltLoamGE3(), n=3.0, m=1 / 3), id="general_m")],
+)
+def test_capacity_matches_finite_difference_of_theta(soil):
+    pars = soil()
+    psi = -np.logspace(-2, 1.3, 50)
+    h = 1e-5 * np.abs(psi)
+    theta = thetaFun(psi, pars)
+    saturation = (theta - pars["thetaR"]) / (pars["thetaS"] - pars["thetaR"])
+    derivative = (thetaFun(psi + h, pars) - thetaFun(psi - h, pars)) / (2 * h)
+    assert_allclose(CFun(psi, pars), saturation * pars["Ss"] + derivative,
+                    rtol=1e-4, atol=1e-8)
+
+
+def test_capacity_near_saturation_matches_closed_form():
+    pars = BeitNetofaClay()
+    psi = -1e-12
+    alpha, n, m = pars["alpha"], pars["n"], pars["m"]
+    x = alpha * abs(psi)
+    saturation = (1 + x**n)**(-m)
+    derivative = alpha * m * n * x**(n - 1) * (1 + x**n)**(-m - 1)
+    expected = saturation * pars["Ss"] + (pars["thetaS"] - pars["thetaR"]) * derivative
+    assert_allclose(CFun(psi, pars), expected, rtol=1e-12, atol=0)
+
+
+def test_zero_storage_gives_zero_capacity_when_saturated():
+    actual = CFun([0, 1], dict(HygieneSandstone(), Ss=0.0))
+    np.testing.assert_array_equal(actual, [0.0, 0.0])
+
+
+def test_conductivity_dry_limit_matches_asymptote():
+    pars = HygieneSandstone()
+    psi = np.array([-20.0, -50.0, -1000.0])
+    w = (pars["alpha"] * np.abs(psi))**pars["n"]
+    saturation = (1 + w)**(-pars["m"])
+    expected = pars["Ks"] * saturation**pars["neta"] * (pars["m"] / (1 + w))**2
+    actual = KFun(psi, pars)
+    assert np.all(actual > 0)
+    assert_allclose(actual, expected, rtol=1e-10, atol=0)
+
+
+@pytest.mark.parametrize("soil", [BeitNetofaClay, SiltLoamGE3])
+def test_conductivity_saturated_limit_matches_closed_form(soil):
+    pars = soil()
+    psi = -np.logspace(-12, -3, 10)
+    w = (pars["alpha"] * np.abs(psi))**pars["n"]
+    saturation = (1 + w)**(-pars["m"])
+    expected = pars["Ks"] * saturation**pars["neta"] * (1 - (w / (1 + w))**pars["m"])**2
+    assert_allclose(KFun(psi, pars), expected, rtol=1e-12, atol=0)
+
+
+def test_conductivity_is_monotone_and_bounded():
+    pars = HygieneSandstone()
+    dry = KFun(-np.logspace(0, 3, 31), pars)
+    assert np.all((dry >= 0) & (dry <= pars["Ks"]))
+    assert np.all(np.diff(dry) < 0)
+    np.testing.assert_array_equal(KFun([0.0, 1.0], pars), [pars["Ks"]] * 2)
+
+
+@pytest.mark.parametrize("overrides", [{}, {"neta": 0.0}, {"Ss": 0.0}],
+                         ids=["default", "zero_neta", "zero_storage"])
+def test_extreme_psi_no_warnings(van_genuchten_pars, overrides):
+    import warnings
+
+    pars = dict(van_genuchten_pars, **overrides)
+    psi = np.array([0.0, -0.0, -1e-320, -1e308, -np.inf, np.inf, np.nan])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for fun in (thetaFun, CFun, KFun):
+            result = fun(psi, pars)
+            assert np.all(np.isfinite(result[:-1]))
+            assert np.isnan(result[-1])
+
+
+@pytest.mark.parametrize("fun", [thetaFun, CFun, KFun])
+def test_scalar_and_array_return_types(fun, van_genuchten_pars):
+    scalar = fun(-1.0, van_genuchten_pars)
+    array = fun(np.array([-1.0]), van_genuchten_pars)
+    assert isinstance(scalar, np.float64)
+    assert isinstance(array, np.ndarray) and array.shape == (1,)
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("n", 0.0), ("n", 1.0), ("n", np.inf), ("n", np.nan),
+        ("alpha", 0.0), ("Ks", 0.0), ("Ks", np.inf),
+        ("thetaS", 0.1), ("thetaR", -0.1), ("Ss", -1.0),
+    ],
+)
+def test_create_soil_params_rejects_unphysical_parameters(name, value):
+    params = dict(thetaR=0.1, thetaS=0.4, alpha=0.5, n=2.0, Ks=1.0)
+    params[name] = value
+    with pytest.raises(ValueError, match=rf"\b{name}\b"):
+        _create_soil_params(**params)
+
+
+def test_setpars_rejects_zero_n_before_computing_m(monkeypatch):
+    from porousmedialab.vg import setpars
+
+    values = iter(["0.1", "0.4", "0.5", "0", "1.0", "0.5", "1e-6"])
+    monkeypatch.setattr("builtins.input", lambda _: next(values))
+    with pytest.raises(ValueError, match=r"\bn\b"):
+        setpars()
