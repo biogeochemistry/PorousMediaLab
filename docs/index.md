@@ -9,6 +9,7 @@ PorousMediaLab is a Python toolbox for batch and 1D reactive transport modeling 
 | [Quickstart](quickstart.md) | Get started in 5 minutes |
 | [Batch Guide](batch-guide.md) | Complete guide to 0D batch reactor simulations |
 | [Column Guide](column-guide.md) | Complete guide to 1D reactive transport |
+| [Richards Guide](richards-guide.md) | Variably saturated water flow and mapping to Column grids |
 
 ## Tutorials
 
