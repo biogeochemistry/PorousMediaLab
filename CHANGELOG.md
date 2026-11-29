@@ -40,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conductivity of the adjacent cell and prescribed head on pressure-head faces.
 - A run that fails to converge raises `RichardsConvergenceError` before
   publishing results.
+- Resolve reaction function dependencies in all ODE solvers and during rate
+  reconstruction. Both SciPy solvers support depth-varying NumPy constants.
+- Match the vectorized SciPy tolerances and concentration bounds in the
+  sequential solver. Incomplete steps now raise an error.
 
 ### Changed
 - **Breaking (SemVer major).** Metric formulas, species registration rules,
