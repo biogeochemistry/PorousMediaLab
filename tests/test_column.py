@@ -48,6 +48,29 @@ class TestColumnInitialization:
         assert col.ode_method == 'scipy'
 
 
+class TestColumnRegistration:
+    def test_accepts_offset_time_grid(self):
+        col = Column(length=1, dx=1, tend=2.5, dt=0.5, tstart=2)
+        assert_allclose(col.time, [2, 2.5])
+
+    def test_column_rejects_reserved_time_species(self):
+        col = Column(length=2, dx=1, tend=1.0, dt=0.1)
+        with pytest.raises(ValueError, match='reserved by the solver'):
+            col.add_species(1, 'TIME', 0, 5, 0, 'flux', 0, 'flux', int_transport=False)
+        assert not col.species
+
+    def test_rejects_duplicate_without_replacing_profile(self):
+        col = Column(length=1, dx=1, tend=1, dt=0.1)
+        args = (1, 'A', 0)
+        boundaries = (0, 'dirichlet', 0, 'dirichlet')
+        col.add_species(*args, 3, *boundaries, int_transport=False)
+
+        with pytest.raises(ValueError, match='already'):
+            col.add_species(*args, 10, *boundaries, int_transport=False)
+
+        assert_allclose(col.profiles['A'], [3, 3])
+
+
 class TestColumnAddSpecies:
     """Tests for adding species to Column."""
 

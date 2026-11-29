@@ -32,7 +32,7 @@ class Column(ColumnPlottingMixin, Lab):
     in porous media"""
 
     def __init__(self, length, dx, tend, dt, w=0, ode_method='scipy',
-                 numexpr_threads=None):
+                 numexpr_threads=None, *, tstart=0):
         """ initializing the domain of the column model
 
         Arguments:
@@ -45,6 +45,7 @@ class Column(ColumnPlottingMixin, Lab):
             w {float} -- default advective flux for all species (default: {0})
             ode_method {str} -- method to solve ode (default: {'scipy'})
             numexpr_threads {int} -- optional numexpr thread count
+            tstart {float} -- start time of the simulation (default: {0})
         """
         if numexpr_threads is not None:
             if numexpr_threads <= 0:
@@ -52,7 +53,7 @@ class Column(ColumnPlottingMixin, Lab):
                     f"numexpr_threads must be positive, got {numexpr_threads}"
                 )
             ne.set_num_threads(numexpr_threads)
-        super().__init__(tend, dt)
+        super().__init__(tend, dt, tstart=tstart)
         self.x = build_regular_grid(0, length, dx, "space")
         self.N = self.x.size
         self.length = length
@@ -77,7 +78,7 @@ class Column(ColumnPlottingMixin, Lab):
 
         Arguments:
             theta {numpy.array} -- porosity or 1 minus porosity
-            name {str} -- name of the element
+            name {str} -- name of the element. 'TIME' is reserved by the solver.
             D {float} -- total diffusion
             init_conc {float or numpy.array} -- initial concentration
             bc_top_value {float} -- top boundary value
@@ -91,6 +92,7 @@ class Column(ColumnPlottingMixin, Lab):
             allow_negative {bool} -- exempt this species from the non-negative
                 concentration floor (default: False; 'Temperature' auto-enrolled)
         """
+        self._validate_species_name(name)
         self.species[name] = DotDict({})
         self.species[name]['bc_top_value'] = bc_top_value
         self.species[name]['bc_top_type'] = bc_top_type.lower()
@@ -228,6 +230,7 @@ class Column(ColumnPlottingMixin, Lab):
         pass
 
     def create_acid_base_system(self):
+        self.species.pop('pH', None)
         self.add_species(
             theta=1,
             name='pH',

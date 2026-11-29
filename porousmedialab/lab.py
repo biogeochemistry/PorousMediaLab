@@ -1,7 +1,9 @@
 """ PorousMediaLab super class. Contains all the main methods.
 """
 
+import keyword
 import time
+import warnings
 
 import numexpr as ne
 import numpy as np
@@ -11,6 +13,12 @@ import porousmedialab.equilibriumsolver as equilibriumsolver
 import porousmedialab.phcalc as phcalc
 from porousmedialab.dotdict import DotDict
 import porousmedialab.saver as saver
+
+
+_EXPRESSION_NAMESPACE = desolver.expression_namespace()
+_RESERVED_SPECIES_NAMES = frozenset(
+    ('t', 'y', 'dydt', 'y_2d', 'dydt_2d', 'conc_2d', 'TIME')
+).union(_EXPRESSION_NAMESPACE, _EXPRESSION_NAMESPACE['__builtins__'])
 
 
 class NumericalInstabilityError(RuntimeError):
@@ -100,6 +108,22 @@ class Lab:
             raise AttributeError(
                 f"{type(self).__name__!s} has no attribute or species '{attr}'"
             ) from None
+
+    def _validate_species_name(self, name):
+        if (not isinstance(name, str) or not name.isidentifier()
+                or keyword.iskeyword(name) or name.startswith('_')):
+            raise ValueError(f"Invalid species name: {name!r}")
+        if name in _RESERVED_SPECIES_NAMES:
+            raise ValueError(f"Species name {name!r} is reserved by the solver")
+        if name in self.species:
+            raise ValueError(f"Species {name!r} is already registered")
+        self._warn_on_attribute_shadow(name)
+
+    def _warn_on_attribute_shadow(self, name):
+        if name in vars(self) or hasattr(type(self), name) or name == 'start_computation_time':
+            warnings.warn(f"Species {name!r} shadows a model attribute. "
+                          f"Access it through species[{name!r}].",
+                          UserWarning, stacklevel=4)
 
     def add_species(self, *args, **kwargs):
         """Register a chemical species on the model.
@@ -200,19 +224,17 @@ class Lab:
         """
 
         self.reset()
-        with np.errstate(invalid='raise'):
-            for i in range(1, len(self.time)):
-                try:
+        try:
+            with np.errstate(invalid='raise'):
+                for i in range(1, len(self.time)):
                     self.integrate_one_timestep(i)
                     if verbose:
                         self.estimate_time_of_computation(i)
-                except FloatingPointError as inst:
-                    raise NumericalInstabilityError(
-                        "Numerical instability. Adjust dt and dx manually."
-                    ) from inst
-
-        # temporal hack for time dependent variables
-        if 'TIME' in self.species:
+        except FloatingPointError as inst:
+            raise NumericalInstabilityError(
+                "Numerical instability. Adjust dt and dx manually."
+            ) from inst
+        finally:
             self.species.pop('TIME', None)
 
     def estimate_time_of_computation(self, i):

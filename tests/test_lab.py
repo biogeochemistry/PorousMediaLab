@@ -271,3 +271,55 @@ class TestLabContractStubs:
         lab = Lab(tend=1.0, dt=0.1)
         with pytest.raises(NotImplementedError, match="transport_integrate"):
             lab.transport_integrate(1)
+
+
+class TestPackageExports:
+    def test_root_exports_resolve_to_model_classes(self):
+        from porousmedialab import Batch, Calibrator, Column
+        from porousmedialab.batch import Batch as ExpectedBatch
+        from porousmedialab.calibrator import Calibrator as ExpectedCalibrator
+        from porousmedialab.column import Column as ExpectedColumn
+
+        assert (Batch, Calibrator, Column) == (ExpectedBatch, ExpectedCalibrator, ExpectedColumn)
+
+    def test_root_exports_keep_metric_import_lightweight(self, tmp_path):
+        import os
+        import re
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        source_version = re.search(
+            r'^version = "([^"]+)"$', (root / 'pyproject.toml').read_text(), re.MULTILINE
+        )[1]
+
+        code = """
+import sys
+from importlib.metadata import PackageNotFoundError, version
+
+import porousmedialab as pml
+import porousmedialab.metrics
+
+assert {'Batch', 'Calibrator', 'Column', '__version__'} <= set(dir(pml))
+assert not {'import_module', 'PackageNotFoundError', 'version'} & set(dir(pml))
+try:
+    expected_version = version('porousmedialab')
+except PackageNotFoundError:
+    expected_version = sys.argv[1]
+assert pml.__version__ == expected_version, pml.__version__
+assert 'porousmedialab.batch' not in sys.modules
+assert 'matplotlib' not in sys.modules
+"""
+        subprocess.run(
+            [sys.executable, '-c', code, source_version],
+            cwd=tmp_path,
+            env={**os.environ, 'PYTHONPATH': str(root)},
+            check=True,
+        )
+
+    def test_root_unknown_attribute_raises_attribute_error(self):
+        import porousmedialab
+
+        with pytest.raises(AttributeError, match='unknown_export'):
+            porousmedialab.unknown_export

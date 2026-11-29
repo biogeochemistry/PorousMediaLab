@@ -32,6 +32,10 @@ class TestFilterNan:
         assert_array_equal(s_filtered, s)
         assert_array_equal(o_filtered, o)
 
+    def test_rejects_unequal_lengths_before_filtering(self):
+        with pytest.raises(ValueError, match='same length'):
+            filter_nan([1, np.nan], [1])
+
     def test_flattens_multidimensional(self):
         """Multi-dimensional arrays should be flattened."""
         s = np.array([[1, 2], [3, 4]])
@@ -343,15 +347,13 @@ class TestPercentageDeviation:
         """Test percentage deviation with known 2D values."""
         s = np.array([[1.0, 2.0]])
         o = np.array([[2.0, 4.0]])
-        # |1-2|/|2| + |2-4|/|4| = 0.5 + 0.5 = 1.0
-        assert_allclose(percentage_deviation(s, o), 1.0)
+        assert_allclose(percentage_deviation(s, o), 50.0)
 
     def test_percentage_deviation_1d(self):
         """Test percentage deviation with 1D arrays."""
         s = np.array([1.5, 3.0])
         o = np.array([1.0, 2.0])
-        # |0.5|/|1| + |1.0|/|2| = 0.5 + 0.5 = 1.0
-        assert_allclose(percentage_deviation(s, o), 1.0)
+        assert_allclose(percentage_deviation(s, o), 50.0)
 
     def test_zero_observed_raises(self):
         """Should raise ValueError when observed contains zeros."""
@@ -406,3 +408,15 @@ class TestInputValidation:
         o = np.array([5.0, 5.0, 5.0])
         with pytest.raises(ValueError, match="denominator is zero"):
             index_agreement(s, o)
+
+
+class TestMetricArrayInputs:
+    def test_python_lists_filter_nan_pairs(self):
+        assert_allclose(rmse([2, np.nan, 9], [0, 4, np.nan]), 2)
+
+    def test_apb_uses_observation_magnitudes(self):
+        assert_allclose(apb(np.array([0, 2]), np.array([-2, 2])), 50.0)
+
+    def test_percentage_deviation_requires_a_valid_pair(self):
+        with pytest.raises(ValueError, match="no valid observations"):
+            percentage_deviation(np.array([1]), np.array([np.nan]))

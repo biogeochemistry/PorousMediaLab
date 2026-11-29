@@ -23,15 +23,16 @@ class Batch(BatchPlottingMixin, Lab):
         plot_rates (TYPE): Description
     """
 
-    def __init__(self, tend, dt, ode_method='scipy'):
+    def __init__(self, tend, dt, ode_method='scipy', *, tstart=0):
         """Summary
 
         Args:
             tend (TYPE): Description
             dt (TYPE): Description
             ode_method (str): ODE solver method
+            tstart (float): start time of the simulation (default: 0)
         """
-        super().__init__(tend, dt)
+        super().__init__(tend, dt, tstart=tstart)
         self.N = 1
         self.ode_method = ode_method
 
@@ -39,12 +40,16 @@ class Batch(BatchPlottingMixin, Lab):
         """Register a chemical species in the batch model.
 
         Args:
-            name (string): name of the element
+            name (string): name of the element. 'TIME' is reserved by the solver.
             init_conc (float): initial concentration
             allow_negative (bool): if True, the species is exempt from the
                 non-negative concentration floor (it may stay below zero). The
                 name 'Temperature' is auto-enrolled for backward compatibility.
         """
+        self._validate_species_name(name)
+        self._register_species(name, init_conc, allow_negative)
+
+    def _register_species(self, name, init_conc, allow_negative):
         self.species[name] = DotDict({})
         self.species[name]['init_conc'] = init_conc
         self.species[name]['concentration'] = np.zeros((self.N,
@@ -78,16 +83,16 @@ class Batch(BatchPlottingMixin, Lab):
             self.acid_base_equilibrium_solve(i)
 
     def add_time_variable(self):
-        """Temporal hack of adding time variable with dctdt=1
-        Needed for simulation of time dependent variables in
-        """
-        self.add_species(name='TIME', init_conc=0)
+        """Refresh the internal TIME species used by time-dependent expressions."""
+        self.species.pop('TIME', None)
+        self._register_species('TIME', self.time[0], allow_negative=True)
         self.dcdt['TIME'] = '1'
 
     def create_acid_base_system(self):
         """creates an object of acid-base system stores it as instance variable
         creates variable 'pH' with initial pH=7.
         """
+        self.species.pop('pH', None)
         self.add_species(name='pH', init_conc=7)
         self.acid_base_system = phcalc.System(
             *[c['pH_object'] for c in self.acid_base_components])

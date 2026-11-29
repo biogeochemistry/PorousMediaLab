@@ -356,3 +356,129 @@ class TestCalibratorIntegration:
 
         # Calibrated k should be close to true k
         assert_allclose(batch_cal.constants['k'], true_k, rtol=0.1)
+
+
+class TestCalibrationRobustness:
+    def test_matches_observations_at_each_depth_and_replaces_same_depth(self):
+        from porousmedialab.metrics import rmse
+
+        lab = Column(length=1, dx=1, tend=0.1, dt=0.1)
+        lab.add_species(1, 'A', 0, 0, 0, 'dirichlet', 0, 'dirichlet',
+                        int_transport=False)
+        lab.species['A']['concentration'][:, 1] = [5, 10]
+        calibrator = Calibrator(lab)
+        calibrator.add_measurement('A', [3], [0.1], depth=0)
+        calibrator.add_measurement('A', [7], [0.1], depth=1)
+        calibrator.add_measurement('A', np.array([100, 4]), [-1, 0.1], depth=0)
+
+        calibrator.estimate_error(metric_fun=rmse, disp=False)
+
+        assert calibrator.error == 4.0
+        assert calibrator.measurements['A']['depth'] == 0
+        assert_allclose(calibrator.measurements['A', 1]['values'], [7])
+
+    def test_mismatched_measurement_lengths_leave_prior_series_intact(self, batch_with_species):
+        calibrator = Calibrator(batch_with_species)
+        calibrator.add_measurement('C', [1], [0])
+
+        with pytest.raises(ValueError, match="same length"):
+            calibrator.add_measurement('C', [4, 5], [0])
+
+        assert_allclose(calibrator.measurements['C']['values'], [1])
+
+    def test_rejects_completely_unmatched_observations(self, batch_with_species):
+        from porousmedialab.metrics import rmse
+
+        calibrator = Calibrator(batch_with_species)
+        calibrator.add_measurement('C', np.array([5]), [-1])
+        with pytest.raises(ValueError, match="No matching measurement times"):
+            calibrator.estimate_error(metric_fun=rmse, disp=False)
+
+    @pytest.mark.parametrize('metric_result', [np.nan, np.inf])
+    def test_estimate_error_rejects_nonfinite_metric(self, batch_with_species, metric_result):
+        calibrator = Calibrator(batch_with_species)
+        calibrator.add_measurement('C', [1], [0])
+
+        with pytest.raises(ValueError, match='metric returned a non-finite error'):
+            calibrator.estimate_error(metric_fun=lambda simulated, observed: metric_result,
+                                      disp=False)
+
+    def test_print_final_results_propagates_solver_error_at_returned_optimum(
+        self, batch_with_species, monkeypatch, capsys
+    ):
+        from scipy.optimize import OptimizeResult
+        from porousmedialab.desolver import ODESolverError
+
+        lab = batch_with_species
+        lab.constants['k'] = 1.0
+        calibrator = Calibrator(lab)
+        calibrator.add_parameter('k', 0.1, 10.0)
+        calibrator.res = OptimizeResult(x=[2.0], message='converged')
+
+        def solve(verbose=False):
+            assert lab.constants['k'] == 2.0
+            raise ODESolverError('final solve failed')
+
+        monkeypatch.setattr(lab, 'solve', solve)
+
+        with pytest.raises(ODESolverError, match='final solve failed'):
+            calibrator.print_final_results()
+        assert capsys.readouterr().out == ''
+
+    def test_run_uses_custom_metric_and_resolves_returned_optimum(self, monkeypatch):
+        from scipy.optimize import OptimizeResult
+        from porousmedialab.metrics import rmse
+
+        lab = Batch(tend=0.2, dt=0.1)
+        lab.add_species('A', 1.0)
+        lab.constants['k'] = 1.0
+        lab.rates['R'] = 'k * A'
+        lab.dcdt['A'] = '-R'
+        calibrator = Calibrator(lab)
+        calibrator.add_parameter('k', 0.1, 10.0)
+        expected = np.exp(-0.4)
+        calibrator.add_measurement('A', [expected], [0.2])
+
+        def minimize_with_last_perturbation(objective, *args, **kwargs):
+            assert objective([2.0]) < 0.001
+            assert objective([3.0]) > 0.05
+            return OptimizeResult(x=[2.0], message='converged', success=True)
+
+        monkeypatch.setattr('porousmedialab.calibrator.minimize',
+                            minimize_with_last_perturbation)
+        calibrator.run(metric_fun=rmse)
+
+        assert lab.constants['k'] == 2.0
+        assert_allclose(lab.species['A']['concentration'][0, -1], expected, atol=0.001)
+        assert calibrator.error < 0.001
+
+    @pytest.mark.parametrize('error_name', ['ODESolverError', 'NumericalInstabilityError'])
+    def test_solver_trial_failure_allows_the_next_trial(self, monkeypatch, error_name):
+        from porousmedialab.desolver import ODESolverError
+        from porousmedialab.lab import NumericalInstabilityError
+
+        lab = Batch(tend=0.2, dt=0.1)
+        lab.add_species('A', 1.0)
+        lab.constants['k'] = 1.0
+        lab.dcdt['A'] = '-k * A'
+        calibrator = Calibrator(lab)
+        calibrator.add_parameter('k', 0.1, 10.0)
+        calibrator.add_measurement('A', np.exp(-np.array([0.1, 0.2])), [0.1, 0.2])
+        errors = {
+            'ODESolverError': ODESolverError,
+            'NumericalInstabilityError': NumericalInstabilityError,
+        }
+        integrate = lab.reactions_integrate_vectorized
+
+        def fail_trial(step):
+            if lab.constants['k'] == 2.0:
+                raise errors[error_name]('trial failed')
+            integrate(step)
+
+        monkeypatch.setattr(lab, 'reactions_integrate_vectorized', fail_trial)
+
+        penalty = calibrator.min_function([2.0])
+
+        assert np.isfinite(penalty) and penalty > 1
+        assert 'TIME' not in lab.species
+        assert calibrator.min_function([1.0]) < 0.01
