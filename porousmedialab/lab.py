@@ -168,6 +168,13 @@ class Lab:
             "(e.g. Column)"
         )
 
+    def _update_transport_rhs(self, element):
+        """Rebuild the transport right-hand side without changing concentrations."""
+        raise NotImplementedError(
+            "_update_transport_rhs is only defined for spatial models "
+            "(e.g. Column)"
+        )
+
     def save_results_in_hdf5(self, filename='results.h5'):
         """concentrations and rate profiles in the
         hdf5 files
@@ -390,6 +397,8 @@ class Lab:
                 self.profiles[name] = self.species[name]['concentration'][:, i]
                 if 'alpha' in self.species[name]:
                     self.species[name]['alpha'][:, i] = alphas[:, idx]
+                if self.species[name].get('int_transport'):
+                    self._update_transport_rhs(name)
 
     def init_rates_arrays(self):
         """allocates zero matrices for rates

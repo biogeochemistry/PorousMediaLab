@@ -255,6 +255,24 @@ class TestCalibratorMinFunction:
         assert isinstance(error, float)
         assert not np.isnan(error)
 
+    def test_min_function_column_zero_error_at_true_parameter(self):
+        col = Column(length=10, dx=0.5, tend=1.0, dt=0.05)
+        col.add_species(theta=0.8, name='A', D=1.0, init_conc=0.4,
+                        bc_top_value=1.0, bc_top_type='dirichlet',
+                        bc_bot_value=0, bc_bot_type='flux')
+        col.constants['k'] = 0.7
+        col.rates['R'] = 'k * A'
+        col.dcdt['A'] = '-R'
+        col.solve(verbose=False)
+
+        cal = Calibrator(col)
+        cal.add_parameter('k', 0.1, 2.0)
+        measured = col.species['A']['concentration'][2, 2::4].copy()
+        cal.add_measurement('A', measured, col.time[2::4], depth=col.x[2])
+
+        assert cal.min_function([1.5]) > 0.0
+        assert cal.min_function([0.7]) == 0.0
+
 
 class TestCalibratorEstimateError:
     """Tests for error estimation."""
