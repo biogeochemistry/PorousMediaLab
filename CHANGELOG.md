@@ -44,6 +44,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reconstruction. Both SciPy solvers support depth-varying NumPy constants.
 - Match the vectorized SciPy tolerances and concentration bounds in the
   sequential solver. Incomplete steps now raise an error.
+- **Mass-conservative diffusion for depth-varying `theta`.** The transport
+  matrices now use a finite-volume Crank-Nicolson discretization of
+  `d(theta*C)/dt = d/dx(theta*D*dC/dx - theta*w*C)` with harmonic-mean face
+  porosity and half-cell boundary control volumes. The old diffusion rows
+  evaluated `d^2(theta*D*C)/dx^2`, which caused uniform profiles to drift and
+  could create bulk mass where `theta` varied near a boundary. With `w = 0`,
+  zero-flux boundaries preserve uniform profiles and trapezoidal bulk mass to
+  round-off. With zero advection and flux conditions at both ends, bulk mass
+  changes by the time-integrated sum of the boundary fluxes. Transport
+  results can change for non-uniform `theta`.
+  Constant-`theta` Column runs retain bit-for-bit parity. `theta[i]` gives the
+  porosity of the control volume around node `i`. A step between two nodes
+  represents a material interface halfway between them. Flux-boundary
+  advection still uses the existing treatment.
 
 ### Changed
 - **Breaking (SemVer major).** Metric formulas, species registration rules,
@@ -114,6 +128,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Invalid elevations, times, initial heads, boundary values, and array-valued
   soil parameters raise `ValueError`. The solver accepts any consistent
   length and time units. The bundled soil presets use metres and days.
+- `create_template_AL_AR` now raises `ValueError` for negative or nonfinite
+  porosity, a porosity shape other than `(N,)`, `N < 2` or a non-integer `N`,
+  and non-scalar or nonfinite diffusion coefficients. The porosity array is
+  converted to float64 before assembly. `Column.add_species` still accepts
+  scalar `theta` and surfaces the validation errors for invalid
+  transport inputs. The fix changes simulation output and error behavior for
+  affected inputs.
 
 ### Deprecated
 - Explicit `method=` in `System.pHsolve` still selects a SciPy minimizer.
