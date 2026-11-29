@@ -88,6 +88,18 @@ class Batch(BatchPlottingMixin, Lab):
         self._register_species('TIME', self.time[0], allow_negative=True)
         self.dcdt['TIME'] = '1'
 
+    def reconstruct_rates(self):
+        """Reconstruct rates with TIME taken from the model time grid."""
+        if 'TIME' in self.species:
+            # A manually stepped run still owns its TIME history.
+            return super().reconstruct_rates()
+        self.species['TIME'] = DotDict(
+            concentration=self.time[np.newaxis, :], allow_negative=True)
+        try:
+            return super().reconstruct_rates()
+        finally:
+            self.species.pop('TIME', None)
+
     def create_acid_base_system(self):
         """creates an object of acid-base system stores it as instance variable
         creates variable 'pH' with initial pH=7.

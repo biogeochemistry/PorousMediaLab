@@ -2,9 +2,10 @@
 
 import pytest
 import numpy as np
-from numpy.testing import assert_allclose
+from numpy.testing import assert_allclose, assert_array_equal
 
 from porousmedialab.batch import Batch
+from porousmedialab.saver import load_dict_from_hdf5
 
 
 class TestBatchInitialization:
@@ -391,3 +392,67 @@ class TestBatchRegistration:
             batch.add_species('N', 10)
         assert batch.N == 1
         assert batch.species['N']['init_conc'] == 3
+
+
+class TestBatchTimeReconstruction:
+    """Rates and dcdt that use TIME reconstruct and save after solve()."""
+
+    @pytest.mark.parametrize('method',
+                             ['scipy', 'scipy_sequential', 'rk4', 'butcher5'])
+    def test_time_rate_matches_time_grid(self, tmp_path, method):
+        batch = Batch(tend=0.5, dt=0.05, ode_method=method, tstart=-0.5)
+        batch.add_species('A', 1.0)
+        batch.constants['k'] = 2.0
+        batch.rates['R'] = 'k * TIME**2 * A'
+        batch.dcdt['A'] = '-R'
+        batch.solve(verbose=False)
+        first_run = batch.species['A']['concentration'].copy()
+        batch.reconstruct_rates()
+        batch.solve(verbose=False)
+
+        batch.reconstruct_rates()
+        batch.reconstruct_rates()
+
+        assert_array_equal(batch.species['A']['concentration'], first_run)
+        expected = 2.0 * batch.time**2 * first_run[0]
+        assert_allclose(batch.estimated_rates['R'][0], expected, rtol=1e-12, atol=0)
+        for registry in (batch.species, batch.dcdt, batch.profiles):
+            assert 'TIME' not in registry
+        path = str(tmp_path / 'time.h5')
+        batch.save_results_in_hdf5(path)
+        assert list(load_dict_from_hdf5(path)['concentrations']) == ['A']
+
+    @pytest.mark.parametrize('method, rtol', [
+        ('scipy', 1e-3), ('scipy_sequential', 1e-2),
+        ('rk4', 1e-9), ('butcher5', 1e-9)])
+    def test_time_in_dcdt_without_rates_saves(self, tmp_path, method, rtol):
+        batch = Batch(tend=0.5, dt=0.05, ode_method=method)
+        batch.add_species('A', 1.0)
+        batch.dcdt['A'] = '-TIME * A'
+        batch.solve(verbose=False)
+        path = str(tmp_path / 'time_dcdt.h5')
+
+        batch.save_results_in_hdf5(path)
+
+        loaded = load_dict_from_hdf5(path)
+        assert list(loaded['concentrations']) == ['A']
+        assert loaded['estimated_rates'] == {}
+        assert_allclose(loaded['concentrations']['A'][0, -1], np.exp(-0.125),
+                        rtol=rtol)
+
+    @pytest.mark.parametrize('method', ['scipy', 'scipy_sequential'])
+    def test_reconstruction_during_a_run_keeps_the_solver_time(self, method):
+        batch = Batch(tend=0.5, dt=0.05, ode_method=method)
+        batch.add_species('A', 1.0)
+        batch.rates['R'] = 'TIME * A'
+        batch.dcdt['A'] = '-R'
+        for i in range(1, 6):
+            batch.integrate_one_timestep(i)
+
+        batch.reconstruct_rates()
+        for i in range(6, len(batch.time)):
+            batch.integrate_one_timestep(i)
+
+        assert 'TIME' in batch.species
+        assert_allclose(batch.species['A']['concentration'][0, -1],
+                        np.exp(-0.125), rtol=1e-2)

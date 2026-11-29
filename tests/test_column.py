@@ -971,3 +971,60 @@ class TestColumnVariablePorosity:
             col.add_species(theta=0.9, name='C', D=1.0, init_conc=1.0,
                             bc_top_value=0, bc_top_type='flux',
                             bc_bot_value=0, bc_bot_type='flux')
+
+
+class TestColumnUntransportedBoundaryTypes:
+    def test_none_boundary_types_are_kept_without_transport(self):
+        col = Column(length=1, dx=0.1, tend=0.05, dt=0.01)
+        col.add_species(1, 'A', 0, 1.0, None, None, None, None, int_transport=False)
+        col.add_species(1, 'B', 0, 1.0, 0, 'DIRICHLET', 0, 'Flux', int_transport=False)
+
+        assert col.species['A']['bc_top_type'] is None
+        assert col.species['A']['bc_bot_type'] is None
+        assert col.species['B']['bc_top_type'] == 'dirichlet'
+        assert col.species['B']['bc_bot_type'] == 'flux'
+        col.solve(verbose=False)
+        np.testing.assert_array_equal(col.profiles['A'], 1.0)
+
+    @pytest.mark.parametrize('top, bottom, side', [
+        (None, 'flux', 'top'), ('dirichlet', None, 'bottom')])
+    def test_none_boundary_type_with_transport_raises(self, top, bottom, side):
+        from porousmedialab.desolver import InvalidBoundaryConditionError
+
+        col = Column(length=1, dx=0.1, tend=0.05, dt=0.01)
+        with pytest.raises(InvalidBoundaryConditionError,
+                           match=f"{side} boundary condition type: 'None'"):
+            col.add_species(1, 'A', 1e-2, 1.0, 1.0, top, 0, bottom)
+
+
+class TestColumnDirectDcdt:
+    @pytest.mark.parametrize('transport', [True, False],
+                             ids=['transported', 'untransported'])
+    @pytest.mark.parametrize('method, rtol', [
+        ('scipy', 1e-4), ('scipy_sequential', 1e-2),
+        ('rk4', 1e-8), ('butcher5', 1e-11)])
+    def test_first_order_decay_without_named_rates(self, method, rtol, transport):
+        col = Column(length=1, dx=0.1, tend=0.5, dt=0.01, ode_method=method)
+        if transport:
+            col.add_species(1, 'A', 1e-3, 1.0, 0, 'flux', 0, 'flux')
+        else:
+            col.add_species(1, 'A', 0, 1.0, None, None, None, None,
+                            int_transport=False)
+        col.constants['k'] = 2.0
+        col.dcdt['A'] = '-k * A'
+
+        col.solve(verbose=False)
+
+        assert_allclose(col.species['A']['concentration'][:, -1],
+                        np.exp(-1.0), rtol=rtol)
+
+    @pytest.mark.parametrize('zero', ['0', '0.0', ' 0 ', 0, 0.0])
+    def test_literal_zero_dcdt_skips_the_reaction_step(self, zero):
+        col = Column(length=1, dx=0.1, tend=0.05, dt=0.01)
+        col.add_species(1, 'A', 1e-2, 0.0, 0.0, 'flux', 0, 'flux')
+        col.dcdt['A'] = zero
+
+        col.solve(verbose=False)
+
+        # A reaction step would apply the concentration floor.
+        np.testing.assert_array_equal(col.species['A']['concentration'], 0.0)

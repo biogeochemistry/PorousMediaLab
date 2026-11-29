@@ -13,6 +13,7 @@ from porousmedialab.desolver import (
     ode_integrate,
     create_ode_function,
     create_rate_function,
+    create_vectorized_rate_function,
     create_solver,
     ode_integrate_scipy,
     ode_integrate_vectorized,
@@ -1276,3 +1277,12 @@ class TestOdeIntegrateRefactor:
         but_out, _, _ = ode_integrate(C0b, dcdt, rates, coef, 0.2, solver='butcher5')
         max_diff = max(float(np.max(np.abs(rk4_out[k] - but_out[k]))) for k in rk4_out)
         assert max_diff > 1e-9
+
+
+class TestVectorizedRateFunctionWithoutRates:
+    def test_returns_an_empty_rate_array(self):
+        source = create_vectorized_rate_function({'A': {}}, {}, {}, {}, N=5)
+        namespace = {}
+        exec(source, expression_namespace(), namespace)
+
+        assert namespace['rates_vectorized'](np.zeros((1, 5))).shape == (0, 5)

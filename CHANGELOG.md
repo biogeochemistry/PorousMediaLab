@@ -58,11 +58,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   porosity of the control volume around node `i`. A step between two nodes
   represents a material interface halfway between them. Flux-boundary
   advection still uses the existing treatment.
+- Models without named rates support `save_results_in_hdf5()` and
+  `reconstruct_rates()` with every `ode_method`. Result files always contain
+  the `estimated_rates`, `rates`, and `parameters` groups, including empty
+  groups.
+- Batch rate reconstruction and HDF5 export evaluate rates that use `TIME`
+  on the model time grid. `solve()` also clears `TIME` from `dcdt` and `profiles`.
+- Models using `rk4` or `butcher5` can run `solve()` again after
+  `reconstruct_rates()` or `save_results_in_hdf5()`. These re-runs previously
+  raised `IndexError`.
+- `Column.add_species()` accepts `None` boundary types for species with
+  `int_transport=False`. For transported species, a `None` type raises
+  `InvalidBoundaryConditionError`.
+- `Column` integrates direct `dcdt` expressions in models without named rates.
+  These models previously returned the transport-only solution. The `rk4` and
+  `butcher5` solvers now accept species names in `dcdt`.
 
 ### Changed
 - **Breaking (SemVer major).** Metric formulas, species registration rules,
-  calibration validation, and the default random stream change as described
-  below.
+  calibration validation, the default random stream, and HDF5 string loading
+  change as described below.
+- **HDF5 string loading:** `saver.load_dict_from_hdf5()` returns `str` for
+  UTF-8 string datasets, such as the `rates` and `parameters` entries of
+  result files. Previously it returned `bytes` under h5py 3. Remove
+  `.decode()` calls on these values. Byte strings and numbers load as before.
 - **Metric values:** `percentage_deviation` returns the mean absolute relative
   error multiplied by 100. Previously it returned the sum of relative errors
   as a fraction. For a nonempty series, the old result equals the new result

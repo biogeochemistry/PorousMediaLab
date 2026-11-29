@@ -638,7 +638,8 @@ def create_vectorized_rate_function(species,
 
     Processes all N spatial points at once instead of point-by-point.
     Input shape: (num_species, N) - concentrations for all species at all points
-    Output shape: (num_rates, N) - rates for all rate expressions at all points
+    Output shape: (N,) for one rate, (num_rates, N) otherwise.
+    With no rates, the output is an empty array of shape (0, N).
 
     Arguments:
         species: dict of species provided by user
@@ -674,7 +675,9 @@ def create_vectorized_rate_function(species,
     # that a constant-only (scalar) rate can be stacked alongside a
     # species-dependent (vector) rate; without this, np.stack raises on the mixed
     # shapes for a model that mixes zero-order and higher-order rates.
-    if num_rates == 1:
+    if num_rates == 0:
+        body += f"\n\t return np.empty((0, {N}))"
+    elif num_rates == 1:
         body += f"\n\t return np.broadcast_to({rate_list[0]}, ({N},))"
     else:
         stacked = ', '.join(f'np.broadcast_to({r}, ({N},))' for r in rate_list)

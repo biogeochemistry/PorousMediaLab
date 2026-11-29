@@ -234,7 +234,10 @@ class Lab:
                 "Numerical instability. Adjust dt and dx manually."
             ) from inst
         finally:
+            # TIME is internal to the solve. Batch.reconstruct_rates rebuilds it.
             self.species.pop('TIME', None)
+            self.dcdt.pop('TIME', None)
+            self.profiles.pop('TIME', None)
 
     def estimate_time_of_computation(self, i):
         """ function estimates time required for computation
@@ -494,11 +497,14 @@ class Lab:
             vec_func_str, 'f_vectorized')
 
     def reset(self):
-        """resets the solution for re-run
-        """
-        for element in self.species:
-            self.profiles[element] = self.species[element]['concentration'][:,
-                                                                            0]
+        """Restore the initial profiles and per-step rate arrays."""
+        shape = (self.N, self.time.size)
+        for element, species in self.species.items():
+            self.profiles[element] = species['concentration'][:, 0]
+            # Reconstruction stores (N, T - 1) finite differences. The
+            # explicit solvers write one column per time step.
+            if 'rates' in species and species['rates'].shape != shape:
+                species['rates'] = np.zeros(shape)
 
     def pre_run_methods(self):
         """pre-run before solve
