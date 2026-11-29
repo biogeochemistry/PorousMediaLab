@@ -8,6 +8,7 @@ import pytest
 import numpy as np
 from numpy.testing import assert_allclose
 
+from porousmedialab import desolver
 from porousmedialab.batch import Batch
 from porousmedialab.column import Column
 
@@ -272,14 +273,7 @@ class TestReconstructRates:
 
 
 class TestAllowNegativeClipping:
-    """P0 #2: signed state variables (allow_negative / 'Temperature') must keep
-    sub-zero values across every ODE path, while default species stay clipped to
-    the non-negative floor on the paths that apply it.
-
-    Note: ``scipy_sequential`` stores the raw integrator result without a
-    post-solve floor (pre-existing behavior), so default species are not floored
-    there; it is therefore excluded from the default-clip assertion below.
-    """
+    """Signed species can cross zero and default species keep their floor."""
 
     @pytest.mark.parametrize("method",
                              ['scipy', 'scipy_sequential', 'rk4', 'butcher5'])
@@ -296,10 +290,9 @@ class TestAllowNegativeClipping:
         final = batch.species['Temperature']['concentration'][0, -1]
         assert final < -1.0, f"{method}: Temperature floored to {final}, expected ~ -5"
 
-    @pytest.mark.parametrize("method", ['scipy', 'rk4', 'butcher5'])
+    @pytest.mark.parametrize("method", ['scipy', 'scipy_sequential', 'rk4', 'butcher5'])
     def test_default_species_still_clipped(self, method):
-        """A default (non-signed) species driven negative is floored at the
-        non-negative bound on every path that applies the floor."""
+        """A default species driven negative is floored at its non-negative bound."""
         batch = Batch(tend=1.0, dt=0.1, ode_method=method)
         batch.add_species(name='O2', init_conc=5.0)
         batch.constants['k'] = 10.0
@@ -343,3 +336,74 @@ class TestMixedScalarVectorRateReconstruction:
         # first-order rate equals k * A at each timestep
         A = batch.species['A']['concentration'][0, :]
         assert_allclose(batch.estimated_rates['R1'][0, :], 0.5 * A, rtol=1e-7)
+
+
+@pytest.mark.parametrize("method", ['scipy', 'scipy_sequential', 'rk4', 'butcher5'])
+def test_depth_varying_functions_and_rates(method):
+    # Equal counts make accidental depth/time broadcasting numerically wrong
+    # without causing a shape error.
+    column = Column(length=3.0, dx=1.0, tend=0.3, dt=0.1, ode_method=method)
+    for name in ('A', 'B'):
+        column.add_species(
+            theta=1, name=name, D=0, init_conc=1.0,
+            bc_top_value=0, bc_top_type='flux',
+            bc_bot_value=0, bc_bot_type='flux', int_transport=False)
+    depth_rate = np.array([0.2, 0.4, 0.6, 0.8])
+    column.constants['k'] = depth_rate
+    column.constants['scale'] = np.array([0.5])
+    column.functions['flux'] = 'coefficient * A'
+    column.functions['coefficient'] = 'k * exp(scale)'
+    column.rates['decay'] = 'flux'
+    column.rates['transfer'] = 'decay'
+    column.dcdt.update(A='-transfer', B='flux')
+
+    column.solve(verbose=False)
+    column.reconstruct_rates()
+
+    a = column.species['A']['concentration']
+    b = column.species['B']['concentration']
+    coefficient = depth_rate[:, None] * np.exp(0.5)
+    expected_a = np.exp(-coefficient * column.time)
+    assert_allclose(a, expected_a, rtol=2e-3)
+    assert_allclose(b, 2.0 - expected_a, rtol=2e-3)
+    for rate in ('decay', 'transfer'):
+        assert_allclose(column.estimated_rates[rate], coefficient * a)
+
+
+def test_generated_rates_use_nonfinite_constants():
+    batch = Batch(tend=0.1, dt=0.1)
+    batch.add_species(name='A', init_conc=1.0)
+    batch.constants.update(missing=np.nan, upper=np.float32(np.inf), lower=-np.inf)
+    batch.rates['decay'] = 'where(np.isnan(missing) & (A < upper) & (A > lower), A, 0)'
+    batch.dcdt['A'] = '-decay'
+
+    batch.solve(verbose=False)
+    batch.reconstruct_rates()
+
+    a = batch.species['A']['concentration'][0]
+    assert_allclose(a, np.exp(-batch.time), rtol=1e-3)
+    assert_allclose(batch.estimated_rates['decay'][0], a)
+
+
+def test_later_depth_failure_keeps_reaction_history_unwritten(monkeypatch):
+    column = Column(length=1.0, dx=1.0, tend=0.1, dt=0.1, ode_method='scipy_sequential')
+    column.add_species(
+        theta=1, name='A', D=0, init_conc=np.array([1.0, 2.0]),
+        bc_top_value=0, bc_top_type='flux',
+        bc_bot_value=0, bc_bot_type='flux', int_transport=False)
+    column.rates['decay'] = 'A'
+    column.dcdt['A'] = '-decay'
+    history_before = column.species['A']['concentration'].copy()
+    integrate = desolver.ode_integrate_scipy
+
+    def fail_at_second_depth(solver, yinit, timestep):
+        if yinit[0] == 2.0:
+            raise desolver.ODESolverError("second depth failed")
+        return integrate(solver, yinit, timestep)
+
+    monkeypatch.setattr(desolver, 'ode_integrate_scipy', fail_at_second_depth)
+    with pytest.raises(desolver.ODESolverError, match="second depth failed"):
+        column.solve(verbose=False)
+
+    assert_allclose(column.species['A']['concentration'], history_before)
+    assert_allclose(column.profiles['A'], history_before[:, 0])

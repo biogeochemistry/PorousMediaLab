@@ -287,10 +287,8 @@ def main():
 
     print("\n" + "=" * 75)
     print("NOTES:")
-    print("  - Vectorized solver uses LSODA (auto-detects stiffness)")
-    print("  - Sequential solver uses LSODA with BDF preference")
+    print("  - Both solvers use LSODA with the same error tolerances")
     print("  - Speedup is highest for large N and moderate species count")
-    print("  - For stiff problems, consider using ode_method='scipy_sequential'")
     print("=" * 75)
 
 

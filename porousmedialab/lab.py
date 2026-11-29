@@ -5,7 +5,6 @@ import keyword
 import time
 import warnings
 
-import numexpr as ne
 import numpy as np
 
 import porousmedialab.desolver as desolver
@@ -452,9 +451,9 @@ class Lab:
         Returns:
             The compiled function object
         """
-        safe_globals = desolver.expression_namespace()
+        scope = desolver.expression_namespace(self.constants)
         local_vars = {}
-        exec(func_str, safe_globals, local_vars)
+        exec(func_str, scope, local_vars)
         return local_vars[func_name]
 
     def _allow_negative_species(self):
@@ -483,6 +482,8 @@ class Lab:
         self.dynamic_functions['dydt'] = self._exec_ode_function(func_str, 'f')
         self.dynamic_functions['solver'] = desolver.create_solver(
             self.dynamic_functions['dydt'])
+        self.dynamic_functions['depth_constants'] = desolver._depth_constants(
+            self.constants, self.N)
 
         # Vectorized ODE for all N points (default scipy method)
         vec_func_str = desolver.create_vectorized_ode_function(
@@ -531,7 +532,8 @@ class Lab:
             self.rates,
             self.constants,
             self.dt,
-            solver=self.ode_method)
+            solver=self.ode_method,
+            functions=self.functions)
 
         # init_rates_arrays() (run in pre_run_methods before the first
         # integration) pre-allocates estimated_rates for every rate, so these
@@ -560,20 +562,28 @@ class Lab:
             i {int} -- step in time
         """
 
-        yinit = np.zeros(len(self.species))  # Pre-allocate outside loop
-        for idx_j in range(self.N):
-            for idx, s in enumerate(self.species):
-                yinit[idx] = self.profiles[s][idx_j]
+        species_names = list(self.species)
+        yinit = np.empty(len(species_names))
+        result = np.empty((len(species_names), self.N))
+        solver = self.dynamic_functions['solver']
+        constants = self.dynamic_functions['dydt'].__globals__['_pml_constants']
+        depth_constants = self.dynamic_functions['depth_constants']
 
-            ynew = desolver.ode_integrate_scipy(
-                self.dynamic_functions['solver'], yinit, self.dt)
+        # Keep the history column untouched until every depth has succeeded.
+        try:
+            for point in range(self.N):
+                for name, values in depth_constants.items():
+                    constants[name] = values[0 if values.size == 1 else point]
+                for idx, name in enumerate(species_names):
+                    yinit[idx] = self.profiles[name][point]
+                result[:, point] = desolver.ode_integrate_scipy(solver, yinit, self.dt)
+        finally:
+            constants.update(depth_constants)
 
-            for idx, s in enumerate(self.species):
-                self.species[s]['concentration'][idx_j, i] = ynew[idx]
-
-        for element in self.species:
-            self.profiles[element] = self.species[element]['concentration'][:,
-                                                                            i]
+        result = self._clip_reaction_concentrations(species_names, result)
+        for idx, element in enumerate(species_names):
+            self.species[element]['concentration'][:, i] = result[idx]
+            self.profiles[element] = self.species[element]['concentration'][:, i]
             if self.species[element]['int_transport']:
                 self.update_matrices_due_to_bc(element, i)
 
@@ -601,18 +611,8 @@ class Lab:
             self.dt
         )
 
-        # Reshape and clip to valid concentration range. Species flagged
-        # allow_negative (e.g. Temperature) keep a symmetric magnitude bound so
-        # they may stay below zero; all others keep the non-negative floor.
-        allow_negative = self._allow_negative_species()
-        lower_bounds = np.array([
-            -desolver.CONCENTRATION_CLIP_MAX if name in allow_negative
-            else desolver.CONCENTRATION_CLIP_MIN
-            for name in species_names
-        ]).reshape(num_species, 1)
-        result = np.clip(result_flat.reshape(num_species, self.N),
-                         lower_bounds,
-                         desolver.CONCENTRATION_CLIP_MAX)
+        result = self._clip_reaction_concentrations(
+            species_names, result_flat.reshape(num_species, self.N))
 
         # Update species dictionaries with new concentrations
         for idx, name in enumerate(species_names):
@@ -621,13 +621,18 @@ class Lab:
             if self.species[name]['int_transport']:
                 self.update_matrices_due_to_bc(name, i)
 
+    def _clip_reaction_concentrations(self, species_names, concentrations):
+        """Clip the SciPy result while preserving signed species."""
+        allow_negative = self._allow_negative_species()
+        lower_bounds = np.array([
+            -desolver.CONCENTRATION_CLIP_MAX if name in allow_negative
+            else desolver.CONCENTRATION_CLIP_MIN
+            for name in species_names
+        ])
+        return np.clip(concentrations, lower_bounds[:, None], desolver.CONCENTRATION_CLIP_MAX)
+
     def reconstruct_rates(self):
-        """reconstructs rates after model run
-        1. estimates rates;
-        2. estimates changes of concentrations
-        not sure if it works with dynamic functions of "scipy",
-        only with rk4 and butcher 5?
-        """
+        """Evaluate reaction rates and concentration changes after a run."""
         if self.ode_method in ('scipy', 'scipy_sequential'):
             self._reconstruct_rates_scipy()
         else:
@@ -647,11 +652,9 @@ class Lab:
             self.species, self.functions, self.constants, self.rates,
             self.N, non_negative_rates=True,
             allow_negative=self._allow_negative_species())
-        safe_globals = desolver.expression_namespace()
-        local_vars = {}
-        exec(rates_vec_str, safe_globals, local_vars)
         self.dynamic_functions['rates_vectorized_str'] = rates_vec_str
-        self.dynamic_functions['rates_vectorized'] = local_vars['rates_vectorized']
+        self.dynamic_functions['rates_vectorized'] = self._exec_ode_function(
+            rates_vec_str, 'rates_vectorized')
 
         # Pre-compute arrays outside loop
         num_species = len(self.species)
@@ -688,7 +691,11 @@ class Lab:
         previous nested timestep/rate Python loop that rebuilt the concentration
         dict on every iteration.
         """
-        conc = {spc: self.species[spc]['concentration'] for spc in self.species}
-        for name, rate in self.rates.items():
-            r = ne.evaluate(rate, {**self.constants, **conc})
-            self.estimated_rates[name][:, :] = r * (r > 0)
+        constants = dict(self.constants)
+        for name, values in desolver._depth_constants(constants, self.N).items():
+            constants[name] = values[:, None]
+        conc = {name: species['concentration'] for name, species in self.species.items()}
+        functions = desolver._ordered_functions(self.functions)
+        rates = desolver._evaluate_rates(functions, self.rates, {**constants, **conc})
+        for name, rate in rates.items():
+            self.estimated_rates[name][:, :] = rate

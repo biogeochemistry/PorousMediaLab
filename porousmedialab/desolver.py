@@ -1,5 +1,8 @@
+import ast
 import enum
 import warnings
+from functools import partial
+from graphlib import TopologicalSorter
 
 import numexpr as ne
 import numpy as np
@@ -11,11 +14,18 @@ from scipy.integrate import ode, solve_ivp
 # keep values within a numerically safe range and avoid overflow/underflow.
 CONCENTRATION_CLIP_MIN = 1e-16
 CONCENTRATION_CLIP_MAX = 1e+16
+_SCIPY_RTOL = 1e-3
+_SCIPY_ATOL = 1e-6
 
 
-def expression_namespace():
-    """Namespace available to generated expression functions."""
+def expression_namespace(constants=None):
+    """Build the namespace for generated expressions.
+
+    Pass the generator's constants when they contain arrays or non-finite
+    numeric values.
+    """
     return {
+        '_pml_constants': dict(constants or {}),
         'np': np,
         'ne': ne,
         'exp': np.exp,
@@ -231,25 +241,55 @@ def factorize_transport_matrix(AL):
     return linalg.splu(AL.tocsc())
 
 
-def _k_loop(conc, rates, dcdt, coef, dt, non_negative_rates=True):
+def _ordered_functions(functions):
+    """Return auxiliary expressions in dependency order."""
+    if not functions:
+        return ()
+
+    expressions = {name: str(expr) for name, expr in functions.items()}
+    dependencies = {}
+    for name, expr in expressions.items():
+        tree = ast.parse(expr.strip(), mode='eval')
+        references = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        # The right-hand side can reuse a same-named species or constant.
+        references.discard(name)
+        dependencies[name] = references & expressions.keys()
+    return tuple((name, expressions[name])
+                 for name in TopologicalSorter(dependencies).static_order())
+
+
+def _evaluate_rates(functions, rates, scope, non_negative_rates=True):
+    """Evaluate auxiliary expressions and rates in a shared numexpr scope."""
+    for name, expression in functions:
+        scope[name] = ne.evaluate(expression, scope)
+
+    values = {}
+    for name, expression in rates.items():
+        value = ne.evaluate(expression, scope)
+        if non_negative_rates:
+            value = value * (value > 0)
+        scope[name] = values[name] = value
+    return values
+
+
+def _depth_constants(constants, num_points):
+    """Return 1-D arrays that broadcast over the spatial grid."""
+    return {name: value for name, value in constants.items()
+            if isinstance(value, np.ndarray) and value.shape in ((1,), (num_points,))}
+
+
+def _k_loop(conc, rates, dcdt, coef, dt, non_negative_rates=True, functions=()):
     """Evaluate reaction rates and the dt-scaled dcdt increments at ``conc``.
 
     Returns ``(Kn, rates_per_rate)`` where ``Kn[element]`` is the increment
     ``dt * dcdt`` and ``rates_per_rate`` holds the (optionally clamped
     non-negative) rate values. Shared by the explicit rk4/butcher5 integrators.
     """
-    rates_per_rate = {}
-    for element, rate in rates.items():
-        rates_per_rate[element] = ne.evaluate(rate, {**coef, **conc})
-        if non_negative_rates:
-            rates_per_rate[element] = rates_per_rate[element] * (
-                rates_per_rate[element] > 0)
-
-    Kn = {}
-    for element in dcdt:
-        Kn[element] = dt * ne.evaluate(dcdt[element], {**coef, **rates_per_rate})
-
-    return Kn, rates_per_rate
+    scope = {**coef, **conc}
+    rates_per_rate = _evaluate_rates(functions, rates, scope, non_negative_rates)
+    increments = {name: dt * ne.evaluate(expression, scope)
+                  for name, expression in dcdt.items()}
+    return increments, rates_per_rate
 
 
 def _sum_k(A, B, b):
@@ -268,7 +308,7 @@ def _sum_k(A, B, b):
     return C_new
 
 
-def _rk4_step(C_0, rates, dcdt, coef, dt):
+def _rk4_step(C_0, stage):
     """Integrate one timestep with the 4th Order Runge-Kutta method.
 
         k_1 = dt*dcdt(C0, dt)
@@ -277,10 +317,10 @@ def _rk4_step(C_0, rates, dcdt, coef, dt):
         k_4 = dt*dcdt(C0+k_3, dt)
         C_new = C0 + (k_1+2*k_2+2*k_3+k_4)/6
     """
-    k1, rates_per_rate1 = _k_loop(C_0, rates, dcdt, coef, dt)
-    k2, rates_per_rate2 = _k_loop(_sum_k(C_0, k1, 0.5), rates, dcdt, coef, dt)
-    k3, rates_per_rate3 = _k_loop(_sum_k(C_0, k2, 0.5), rates, dcdt, coef, dt)
-    k4, rates_per_rate4 = _k_loop(_sum_k(C_0, k3, 1), rates, dcdt, coef, dt)
+    k1, rates_per_rate1 = stage(C_0)
+    k2, rates_per_rate2 = stage(_sum_k(C_0, k1, 0.5))
+    k3, rates_per_rate3 = stage(_sum_k(C_0, k2, 0.5))
+    k4, rates_per_rate4 = stage(_sum_k(C_0, k3, 1))
 
     rates_per_rate = {}
     for rate_name in rates_per_rate1:
@@ -298,7 +338,7 @@ def _rk4_step(C_0, rates, dcdt, coef, dt):
     return C_new, rates_per_element, rates_per_rate
 
 
-def _butcher5_step(C_0, rates, dcdt, coef, dt):
+def _butcher5_step(C_0, stage):
     """Integrate one timestep with a 5th Order Butcher method.
 
         k_1 = dt*sediment_rates(C0, dt);
@@ -309,16 +349,16 @@ def _butcher5_step(C_0, rates, dcdt, coef, dt):
         k_6 = dt*sediment_rates(C0 - 3/7*k_1 + 2/7*k_2 + 12/7*k_3 - 12/7*k_4 + 8/7*k_5, dt);
         C_new = C0 + (7*k_1 + 32*k_3 + 12*k_4 + 32*k_5 + 7*k_6)/90;
     """
-    k1, rpr1 = _k_loop(C_0, rates, dcdt, coef, dt)
-    k2, rpr2 = _k_loop(_sum_k(C_0, k1, 1 / 4), rates, dcdt, coef, dt)
-    k3, rpr3 = _k_loop(_sum_k(_sum_k(C_0, k1, 1 / 8), k2, 1 / 8), rates, dcdt, coef, dt)
-    k4, rpr4 = _k_loop(_sum_k(_sum_k(C_0, k2, -0.5), k3, 1), rates, dcdt, coef, dt)
-    k5, rpr5 = _k_loop(_sum_k(_sum_k(C_0, k1, 3 / 16), k4, 9 / 16), rates, dcdt, coef, dt)
-    k6, rpr6 = _k_loop(
+    k1, rpr1 = stage(C_0)
+    k2, rpr2 = stage(_sum_k(C_0, k1, 1 / 4))
+    k3, rpr3 = stage(_sum_k(_sum_k(C_0, k1, 1 / 8), k2, 1 / 8))
+    k4, rpr4 = stage(_sum_k(_sum_k(C_0, k2, -0.5), k3, 1))
+    k5, rpr5 = stage(_sum_k(_sum_k(C_0, k1, 3 / 16), k4, 9 / 16))
+    k6, rpr6 = stage(
         _sum_k(
             _sum_k(
                 _sum_k(_sum_k(_sum_k(C_0, k1, -3 / 7), k2, 2 / 7), k3, 12 / 7),
-                k4, -12 / 7), k5, 8 / 7), rates, dcdt, coef, dt)
+                k4, -12 / 7), k5, 8 / 7))
 
     rates_per_rate = {}
     for rate_name in rpr1:
@@ -337,16 +377,21 @@ def _butcher5_step(C_0, rates, dcdt, coef, dt):
     return C_new, rates_per_element, rates_per_rate
 
 
-def ode_integrate(C0, dcdt, rates, coef, dt, solver='rk4'):
-    """Integrates the reactions according to 4th Order Runge-Kutta method
-    or Butcher 5th where the variables, rates, coef are passed as dictionaries
-    """
-    if solver == 'butcher5':
-        return _butcher5_step(C0, rates, dcdt, coef, dt)
-    if solver == 'rk4':
-        return _rk4_step(C0, rates, dcdt, coef, dt)
+def ode_integrate(C0, dcdt, rates, coef, dt, solver='rk4', *, functions=None):
+    """Integrate one explicit Runge-Kutta step.
 
-    raise ValueError(f"Unknown solver: '{solver}'. Valid options are 'rk4' and 'butcher5'.")
+    Optional auxiliary functions use the same numexpr syntax as rates and can
+    reference constants, species and other auxiliary functions.
+    """
+    if solver == 'rk4':
+        step = _rk4_step
+    elif solver == 'butcher5':
+        step = _butcher5_step
+    else:
+        raise ValueError(f"Unknown solver: '{solver}'. Valid options are 'rk4' and 'butcher5'.")
+    stage = partial(_k_loop, rates=rates, dcdt=dcdt, coef=coef, dt=dt,
+                    functions=_ordered_functions(functions))
+    return step(C0, stage)
 
 
 def _append_functions_constants_rates(body, functions, constants, rates, non_negative_rates):
@@ -364,10 +409,16 @@ def _append_functions_constants_rates(body, functions, constants, rates, non_neg
     Returns:
         Updated function body string
     """
-    for k, v in functions.items():
-        body += f'\n\t {k} = {v}'
-    for k, v in constants.items():
-        body += f'\n\t {k} = {v}'
+    # Keep ordinary scalar source executable without extra bindings.
+    for name, value in constants.items():
+        if isinstance(value, np.ndarray) or (
+                isinstance(value, (float, complex, np.number)) and not np.isfinite(value)):
+            source = f'_pml_constants[{name!r}]'
+        else:
+            source = str(value)
+        body += f'\n\t {name} = {source}'
+    for name, expression in _ordered_functions(functions):
+        body += f'\n\t {name} = {expression}'
     for k, v in rates.items():
         body += f'\n\t {k} = {v}'
         if non_negative_rates:
@@ -602,15 +653,19 @@ def create_vectorized_rate_function(species,
 
 
 def create_solver(dydt):
-    solver = ode(dydt).set_integrator('lsoda', method='bdf', rtol=1e-2)
-    return solver
+    return ode(dydt).set_integrator('lsoda', rtol=_SCIPY_RTOL, atol=_SCIPY_ATOL)
 
 
 def ode_integrate_scipy(solver, yinit, timestep):
-    t_start = 0.0
-    solver.set_initial_value(yinit, t_start)
-    while solver.successful() and solver.t < timestep:
-        solver.integrate(solver.t + timestep)
+    """Advance the sequential solver to the requested time or raise."""
+    solver.set_initial_value(yinit, 0.0)
+    if timestep > 0:
+        solver.integrate(timestep)
+        if not solver.successful() or solver.t != timestep:
+            raise ODESolverError(
+                f"ODE solver failed to reach t={timestep}: reached t={solver.t} "
+                f"(LSODA return code {solver.get_return_code()})."
+            )
     return solver.y
 
 
@@ -640,8 +695,8 @@ def ode_integrate_vectorized(dydt_func, initial_state, timestep, method='LSODA')
         y0=initial_state,
         method=method,
         t_eval=[timestep],
-        rtol=1e-3,
-        atol=1e-6
+        rtol=_SCIPY_RTOL,
+        atol=_SCIPY_ATOL
     )
     if not solution.success:
         raise ODESolverError(

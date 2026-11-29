@@ -477,9 +477,9 @@ class TestCreateOdeFunction:
     def test_dcdt_assignment_follows_species_order(self):
         """Generated derivative indexes should not depend on dcdt insertion order."""
         species = {'A': None, 'B': None}
-        functions = {}
+        functions = {'scaled': 'k * A'}
         constants = {'k': 1.0}
-        rates = {'R': 'k*A'}
+        rates = {'R': 'scaled'}
         dcdt = {'B': 'R', 'A': '-R'}
 
         func_str = create_ode_function(species, functions, constants, rates, dcdt)
@@ -548,13 +548,37 @@ class TestOdeIntegrateScipy:
             return -2.0 * y
         solver = create_solver(dydt)
         yinit = np.array([1.0])
-        timestep = 0.1
+        timestep = 1.0
 
         y_final = ode_integrate_scipy(solver, yinit, timestep)
 
-        # After t=0.1 with dy/dt=-2y, y should be exp(-0.2)
-        expected = np.exp(-0.2)
-        assert_allclose(y_final[0], expected, rtol=0.01)
+        assert solver.t == timestep
+        assert_allclose(y_final[0], np.exp(-2.0 * timestep), rtol=3e-3)
+
+    def test_failed_lsoda_step_raises(self):
+        from scipy.integrate import ode
+
+        solver = ode(lambda t, y: -1000.0 * y).set_integrator('lsoda', nsteps=1)
+        with pytest.warns(UserWarning, match="Excess work"), pytest.raises(ODESolverError):
+            ode_integrate_scipy(solver, np.array([1.0]), 1.0)
+
+    def test_success_without_reaching_target_raises(self):
+        class EarlyReturnSolver:
+            def set_initial_value(self, y, t):
+                self.y, self.t = y, t
+
+            def integrate(self, target):
+                self.t = 0.75 * target
+
+            def successful(self):
+                return True
+
+            def get_return_code(self):
+                return 2
+
+        solver = EarlyReturnSolver()
+        with pytest.raises(ODESolverError, match=r"reach t=1\.0: reached t=0\.75"):
+            ode_integrate_scipy(solver, np.array([1.0]), 1.0)
 
 
 class TestVectorizedODE:
