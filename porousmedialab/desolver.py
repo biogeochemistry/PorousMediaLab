@@ -108,36 +108,60 @@ def _validate_bc_combination(bc_top_type, bc_bot_type):
     return top, bot
 
 
+def _validate_diffusion_coefficient(diff_coef):
+    if diff_coef is not None and np.ndim(diff_coef) != 0:
+        raise ValueError(
+            "Diffusion coefficient must be a scalar; spatially varying D is not supported")
+    if diff_coef is None or not np.isfinite(diff_coef) or diff_coef <= 0:
+        raise ValueError(f"Diffusion coefficient must be positive and finite, got {diff_coef}")
+
+
 def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
                           dt, dx, N):
-    """ creates 2 matrices for transport equation AL and AR
+    """Build the Crank-Nicolson matrices AL and AR for transport.
+
+    The equation is d(phi*C)/dt = d/dx(phi*D*dC/dx - phi*w*C).
+    Interior control volumes have width dx, and boundary control volumes
+    have width dx/2.
 
     Args:
-        phi (TYPE): vector of porosity(phi) or 1-phi
-        diff_coef (float): diffusion coefficient
-        adv_coef (float): advection coefficient
-        bc_top_type (string): type of boundary condition
-        bc_bot_type (string): type of boundary condition
-        dt (float): time step
-        dx (float): spatial step
-        N (int): size of mesh
+        phi (array-like): Length-N array with the porosity of each control
+            volume, converted to float64 before assembly. Material interfaces
+            lie on faces between nodes. For an interface at a node, supply
+            the cell average at that node.
+        diff_coef (float): Scalar diffusion coefficient D.
+        adv_coef (float or array-like): Advection coefficient w, as a scalar
+            or a length-N array.
+        bc_top_type (str): Top boundary condition type.
+        bc_bot_type (str): Bottom boundary condition type.
+        dt (float): Time step.
+        dx (float): Spatial step.
+        N (int): Number of mesh nodes.
 
     Returns:
-        array: AL and AR matrices
+        Tuple of CSR matrices (AL, AR).
 
     Raises:
-        ValueError: if dx <= 0, phi contains zeros, or diff_coef <= 0
+        ValueError: If dx <= 0, N is not an integer >= 2, phi has a shape
+            other than (N,) or contains nonfinite or nonpositive values, or
+            diff_coef is not a finite positive scalar.
+        InvalidBoundaryConditionError: If either boundary type is invalid.
     """
     # Input validation
     if dx <= 0:
         raise ValueError(f"dx must be positive, got {dx}")
-    if np.any(np.asarray(phi) == 0):
-        raise ValueError("Porosity (phi) cannot contain zero values")
-    if diff_coef is None or diff_coef <= 0:
-        raise ValueError(f"Diffusion coefficient must be positive, got {diff_coef}")
+    if not isinstance(N, (int, np.integer)) or N < 2:
+        raise ValueError(f"N must be an integer >= 2, got {N}")
+    phi = np.asarray(phi, dtype=float)
+    if phi.shape != (N,):
+        raise ValueError(
+            f"Porosity (phi) must be a 1-D array of length N={N}, got shape {phi.shape}")
+    if not np.all(np.isfinite(phi)):
+        raise ValueError("Porosity (phi) must be finite")
+    if np.any(phi <= 0):
+        raise ValueError("Porosity (phi) cannot contain zero or negative values")
+    _validate_diffusion_coefficient(diff_coef)
 
-    # TODO: error source somewhere in non constant
-    # porosity profile. Maybe we also need d phi/dx
     s = phi * diff_coef * dt / dx / dx
 
     # Diffusion stability check (Von Neumann criterion)
@@ -149,14 +173,21 @@ def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
             stacklevel=2
         )
     q = phi * adv_coef * dt / dx
+    # This form of the harmonic mean returns phi exactly for equal neighbours.
+    phi_face = 2 * phi[:-1] * (phi[1:] / (phi[:-1] + phi[1:]))
+    s_face = phi_face * diff_coef * dt / dx / dx
+    # spdiags indexes by column. Column j couples to row j+1 through face
+    # j+1/2 and to row j-1 through face j-1/2.
+    s_lo = np.append(s_face, 0.0)
+    s_up = np.insert(s_face, 0, 0.0)
     AL = spdiags(
-        [-s / 2 - q / 4, phi + s, -s / 2 + q / 4], [-1, 0, 1],
+        [-s_lo / 2 - q / 4, phi + (s_lo + s_up) / 2, -s_up / 2 + q / 4], [-1, 0, 1],
         N,
         N,
-        format='csr')  # .toarray()
+        format='csr')
     AR = spdiags(
-        [s / 2 + q / 4, phi - s, s / 2 - q / 4], [-1, 0, 1], N, N,
-        format='csr')  # .toarray()
+        [s_lo / 2 + q / 4, phi - (s_lo + s_up) / 2, s_up / 2 - q / 4], [-1, 0, 1], N, N,
+        format='csr')
 
     top_type, bot_type = _validate_bc_combination(bc_top_type, bc_bot_type)
 
@@ -165,22 +196,22 @@ def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
         AL[0, 1] = 0
         AR[0, 0] = phi[0]
         AR[0, 1] = 0
-    else:  # NEUMANN
-        AL[0,0] = phi[0] + s[0]  # + adv_coef * s[0] * dx / diff_coef] - q[0] * adv_coef * dx / diff_coef] / 2
-        AL[0, 1] = -s[0]
-        AR[0,0] = phi[0] - s[0]  # - adv_coef * s[0] * dx / diff_coef] + q[0] * adv_coef * dx / diff_coef] / 2
-        AR[0, 1] = s[0]
+    else:  # NEUMANN: half control volume [0, dx/2]
+        AL[0, 0] = phi[0] + s_face[0]
+        AL[0, 1] = -s_face[0]
+        AR[0, 0] = phi[0] - s_face[0]
+        AR[0, 1] = s_face[0]
 
     if bot_type is BoundaryConditionType.DIRICHLET:
         AL[-1, -1] = phi[-1]
         AL[-1, -2] = 0
         AR[-1, -1] = phi[-1]
         AR[-1, -2] = 0
-    else:  # NEUMANN
-        AL[-1, -1] = phi[-1] + s[-1]
-        AL[-1, -2] = -s[-1]  # / 2 - s[-1] / 2
-        AR[-1, -1] = phi[-1] - s[-1]
-        AR[-1, -2] = s[-1]  # / 2 + s[-1] / 2
+    else:  # NEUMANN: half control volume [L - dx/2, L]
+        AL[-1, -1] = phi[-1] + s_face[-1]
+        AL[-1, -2] = -s_face[-1]
+        AR[-1, -1] = phi[-1] - s_face[-1]
+        AR[-1, -2] = s_face[-1]
     return AL, AR
 
 

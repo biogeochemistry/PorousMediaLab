@@ -3,10 +3,11 @@
 import pytest
 import numpy as np
 from numpy.testing import assert_allclose
-from scipy.sparse import issparse
+from scipy.sparse import issparse, spdiags
 
 from porousmedialab.desolver import (
     create_template_AL_AR,
+    factorize_transport_matrix,
     update_matrices_due_to_bc,
     linear_alg_solver,
     ode_integrate,
@@ -163,6 +164,226 @@ class TestCreateTemplateALAR:
         )
         # Should not raise an error
         assert AL.shape == (10, 10)
+
+
+class TestConservativeVariablePorosity:
+    """Conservation, accuracy, and compatibility of finite-volume transport."""
+
+    length = 10.0
+    x = np.linspace(0.0, length, 51)
+    dx = x[1] - x[0]
+    boundary_pairs = [
+        ('flux', 'flux'), ('dirichlet', 'flux'),
+        ('flux', 'dirichlet'), ('dirichlet', 'dirichlet'),
+    ]
+
+    @pytest.fixture(params=['compaction', 'layered', 'random'])
+    def phi(self, request):
+        if request.param == 'compaction':
+            return 0.7 + 0.25 * np.exp(-0.5 * self.x)
+        if request.param == 'layered':
+            return np.where(self.x < 4.1, 0.9, 0.1)
+        return np.random.default_rng(1).uniform(0.05, 0.95, self.x.size)
+
+    @staticmethod
+    def _weights(n):
+        weights = np.ones(n)
+        weights[[0, -1]] = 0.5
+        return weights
+
+    def _mass(self, phi, concentration, dx):
+        return dx * np.dot(self._weights(phi.size) * phi, concentration)
+
+    def _step(self, phi, initial, *, top='flux', bot='flux',
+              bc_top=0.0, bc_bot=0.0, w=0.0, dt=0.002, dx=None, steps=500):
+        if dx is None:
+            dx = self.dx
+        n = phi.size
+        AL, AR = create_template_AL_AR(phi, 1.0, w, top, bot, dt, dx, n)
+        solver = factorize_transport_matrix(AL)
+        concentration = initial.copy()
+        for _ in range(steps):
+            _, rhs = update_matrices_due_to_bc(
+                AR, concentration, phi, 1.0, w, top, bc_top, bot, bc_bot, dt, dx, n
+            )
+            concentration = solver.solve(rhs)
+        return concentration
+
+    def test_uniform_concentration_preserved(self, phi):
+        concentration = self._step(phi, np.ones_like(phi))
+        assert_allclose(concentration, 1.0, rtol=0, atol=1e-12)
+
+    def test_bulk_mass_conserved(self, phi):
+        initial = 1 + 0.5 * np.cos(self.x) + np.exp(-(self.x - 3) ** 2)
+        concentration = self._step(phi, initial)
+        initial_mass = self._mass(phi, initial, self.dx)
+        assert abs(self._mass(phi, concentration, self.dx) - initial_mass) <= 1e-12 * initial_mass
+
+    def test_flux_boundary_mass_budget(self, phi):
+        initial = 1 + 0.5 * np.cos(self.x)
+        bc_top, bc_bot, dt, steps = 0.3, -0.1, 0.002, 500
+        concentration = self._step(phi, initial, bc_top=bc_top, bc_bot=bc_bot, dt=dt, steps=steps)
+        initial_mass = self._mass(phi, initial, self.dx)
+        mass_change = self._mass(phi, concentration, self.dx) - initial_mass
+        expected_change = (bc_top + bc_bot) * dt * steps
+        assert abs(mass_change - expected_change) <= 1e-11 * initial_mass
+
+    def _assert_diffusion_identities(self, AL, AR, phi, *, closed):
+        left, right = AL.toarray(), AR.toarray()
+        for matrix in (left, right):
+            assert_allclose(matrix.sum(axis=1), phi, rtol=0, atol=1e-14)
+        if closed:
+            weights = self._weights(phi.size)
+            for matrix in (left, right):
+                assert_allclose(weights @ matrix, weights * phi, rtol=0, atol=1e-14)
+            weighted_diffusion = weights[:, None] * (left - np.diag(phi))
+            assert_allclose(weighted_diffusion, weighted_diffusion.T, rtol=0, atol=1e-14)
+
+    @pytest.mark.parametrize('top,bot', boundary_pairs)
+    def test_row_and_weighted_column_sums(self, top, bot):
+        phi = np.random.default_rng(1).uniform(0.05, 0.95, self.x.size)
+        AL, AR = create_template_AL_AR(phi, 1.0, 0.0, top, bot, 0.002, self.dx, phi.size)
+        self._assert_diffusion_identities(AL, AR, phi, closed=top == bot == 'flux')
+
+    def test_two_node_grid_conserves(self):
+        phi = np.array([0.8, 0.3])
+        AL, AR = create_template_AL_AR(phi, 1.0, 0.0, 'flux', 'flux', 0.01, 0.5, 2)
+        self._assert_diffusion_identities(AL, AR, phi, closed=True)
+
+    def test_harmonic_face_exact_for_layered_steady_state(self):
+        x = np.linspace(0, 6.0, 16)
+        dx = x[1] - x[0]
+        interface = (x[6] + x[7]) / 2
+        upper_phi, lower_phi = 0.9, 0.3
+        phi = np.where(x < interface, upper_phi, lower_phi)
+        AL, AR = create_template_AL_AR(phi, 1.0, 0.0, 'dirichlet', 'dirichlet', 0.01, dx, x.size)
+        steady = (AL - AR).toarray()
+        steady[[0, -1], :] = 0
+        steady[0, 0] = steady[-1, -1] = 1
+        rhs = np.zeros_like(x)
+        rhs[0] = 1.0
+        concentration = np.linalg.solve(steady, rhs)
+
+        # The concentration drop is proportional to the resistance to depth x.
+        resistance = np.minimum(x, interface) / upper_phi + np.maximum(x - interface, 0) / lower_phi
+        expected = 1 - resistance / resistance[-1]
+        assert_allclose(concentration, expected, rtol=0, atol=1e-12)
+
+    @pytest.mark.filterwarnings('ignore:Diffusion stability condition may be violated')
+    @pytest.mark.parametrize('boundary', ['dirichlet', 'flux'], ids=['dirichlet', 'zero_flux'])
+    def test_variable_porosity_convergence_order(self, boundary):
+        compaction, duration = 0.15, 2.0
+        mu = np.pi / self.length
+        decay = mu ** 2 + compaction ** 2 / 4
+        errors = []
+        mass_errors = []
+        for n in (17, 33, 65):
+            x = np.linspace(0, self.length, n)
+            dx = x[1] - x[0]
+            steps = round(duration / (0.05 * dx))
+            phi = 0.9 * np.exp(-compaction * x)
+            envelope = np.exp(compaction * x / 2)
+            if boundary == 'dirichlet':
+                mode = envelope * np.sin(mu * x)
+                offset = 0.0
+            else:
+                mode = envelope * (np.cos(mu * x) - compaction / (2 * mu) * np.sin(mu * x))
+                offset = 1.0
+            initial = offset + 0.5 * mode
+            concentration = self._step(
+                phi, initial, top=boundary, bot=boundary, dt=duration / steps, dx=dx, steps=steps
+            )
+            expected = offset + 0.5 * np.exp(-decay * duration) * mode
+            errors.append(np.max(np.abs(concentration - expected)))
+            if boundary == 'flux':
+                initial_mass = self._mass(phi, initial, dx)
+                mass_errors.append(abs(self._mass(phi, concentration, dx) - initial_mass) / initial_mass)
+        errors = np.asarray(errors)
+        assert np.all(np.log2(errors[:-1] / errors[1:]) > 1.9)
+        if boundary == 'flux':
+            assert max(mass_errors) <= 1e-12
+
+    @pytest.mark.parametrize('boundary', ['dirichlet', 'flux'], ids=['dirichlet', 'zero_flux'])
+    def test_constant_porosity_convergence_order_dx(self, boundary):
+        duration = 2.0
+        mu = np.pi / self.length
+        errors = []
+        for n in (11, 21, 41):
+            x = np.linspace(0, self.length, n)
+            dx = x[1] - x[0]
+            steps = round(duration / (0.02 * dx ** 2))
+            if boundary == 'dirichlet':
+                offset, mode = 0.0, np.sin(mu * x)
+            else:
+                offset, mode = 1.0, np.cos(mu * x)
+            concentration = self._step(
+                np.full(n, 0.8), offset + mode, top=boundary, bot=boundary,
+                dt=duration / steps, dx=dx, steps=steps
+            )
+            expected = offset + np.exp(-mu ** 2 * duration) * mode
+            errors.append(np.max(np.abs(concentration - expected)))
+        errors = np.asarray(errors)
+        assert np.all(np.log2(errors[:-1] / errors[1:]) > 1.9)
+
+    @pytest.mark.filterwarnings('ignore:Diffusion stability condition may be violated')
+    @pytest.mark.parametrize('boundary', ['dirichlet', 'flux'], ids=['dirichlet', 'zero_flux'])
+    def test_constant_porosity_convergence_order_dt(self, boundary):
+        duration = 2.0
+        x = np.linspace(0, self.length, 41)
+        dx = x[1] - x[0]
+        mu = np.pi / self.length
+        if boundary == 'dirichlet':
+            offset, mode = 0.0, np.sin(mu * x)
+        else:
+            offset, mode = 1.0, np.cos(mu * x)
+        # The semi-discrete eigenvalue isolates time error from spatial error.
+        decay = 4 / dx ** 2 * np.sin(mu * dx / 2) ** 2
+        expected = offset + np.exp(-decay * duration) * mode
+        errors = []
+        for steps in (5, 10, 20, 40):
+            concentration = self._step(
+                np.full(x.size, 0.8), offset + mode, top=boundary, bot=boundary,
+                dt=duration / steps, dx=dx, steps=steps
+            )
+            errors.append(np.max(np.abs(concentration - expected)))
+        errors = np.asarray(errors)
+        assert np.all(np.log2(errors[:-1] / errors[1:]) > 1.9)
+
+    @pytest.mark.parametrize('top,bot', boundary_pairs)
+    @pytest.mark.parametrize('w', [0.0, 0.7])
+    def test_constant_porosity_matrices_match_legacy_formula(self, top, bot, w):
+        n, diffusion, dt, dx = 9, 1.3, 0.004, 0.2
+        phi = np.full(n, 0.37)
+        s = phi * diffusion * dt / dx / dx
+        q = phi * w * dt / dx
+        legacy_al = spdiags(
+            [-s / 2 - q / 4, phi + s, -s / 2 + q / 4], [-1, 0, 1], n, n, format='csr'
+        )
+        legacy_ar = spdiags(
+            [s / 2 + q / 4, phi - s, s / 2 - q / 4], [-1, 0, 1], n, n, format='csr'
+        )
+        for matrix, sign in ((legacy_al, 1), (legacy_ar, -1)):
+            for boundary, node, neighbour in ((top, 0, 1), (bot, -1, -2)):
+                if boundary == 'dirichlet':
+                    matrix[node, node] = phi[node]
+                    matrix[node, neighbour] = 0
+                else:
+                    matrix[node, node] = phi[node] + sign * s[node]
+                    matrix[node, neighbour] = -sign * s[node]
+        AL, AR = create_template_AL_AR(phi, diffusion, w, top, bot, dt, dx, n)
+        for matrix, legacy in ((AL, legacy_al), (AR, legacy_ar)):
+            assert type(matrix) is type(legacy)
+            assert np.array_equal(matrix.toarray(), legacy.toarray())
+            assert np.array_equal(matrix.indices, legacy.indices)
+            assert np.array_equal(matrix.indptr, legacy.indptr)
+
+    def test_uniform_preserved_when_phi_w_constant(self):
+        phi = 0.7 + 0.25 * np.exp(-0.5 * self.x)
+        concentration = self._step(
+            phi, np.ones_like(phi), top='dirichlet', bot='dirichlet',
+            bc_top=1.0, bc_bot=1.0, w=0.35 / phi
+        )
+        assert_allclose(concentration, 1.0, rtol=0, atol=1e-12)
 
 
 class TestUpdateMatricesDueToBc:
@@ -750,6 +971,31 @@ class TestInputValidation:
                 bc_top_type='dirichlet', bc_bot_type='neumann',
                 dt=0.1, dx=1, N=5
             )
+
+    @pytest.mark.parametrize('overrides,match', [
+        ({'phi': np.array([0.5, -0.1, 0.5, 0.5, 0.5])}, 'zero or negative'),
+        ({'phi': np.array([0.5, np.nan, 0.5, 0.5, 0.5])}, 'must be finite'),
+        ({'phi': np.array([0.5, np.inf, 0.5, 0.5, 0.5])}, 'must be finite'),
+        ({'phi': np.full(4, 0.5)}, 'length N=5'),
+        ({'phi': np.full(6, 0.5)}, 'length N=5'),
+        ({'phi': 0.5}, 'length N=5'),
+        ({'phi': np.full((5, 1), 0.5)}, 'length N=5'),
+        ({'phi': np.empty(0), 'N': 0}, 'N must be an integer >= 2'),
+        ({'phi': np.full(1, 0.5), 'N': 1}, 'N must be an integer >= 2'),
+        ({'N': 5.0}, 'N must be an integer >= 2'),
+        ({'diff_coef': np.full(5, 1.0)}, 'must be a scalar'),
+        ({'diff_coef': np.nan}, 'positive and finite'),
+        ({'diff_coef': np.inf}, 'positive and finite'),
+    ], ids=[
+        'negative-phi', 'nan-phi', 'infinite-phi', 'short-phi', 'long-phi', 'scalar-phi',
+        'column-vector-phi', 'zero-nodes', 'one-node', 'float-N', 'array-D', 'nan-D', 'infinite-D',
+    ])
+    def test_create_template_rejects_invalid_input(self, overrides, match):
+        arguments = dict(phi=np.full(5, 0.5), diff_coef=1.0, adv_coef=0.0,
+                         bc_top_type='flux', bc_bot_type='flux', dt=0.01, dx=0.5, N=5)
+        arguments.update(overrides)
+        with pytest.raises(ValueError, match=match):
+            create_template_AL_AR(**arguments)
 
     def test_cfl_warning_issued(self):
         """Test that CFL warning is issued when coefficient > 0.25."""

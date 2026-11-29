@@ -947,3 +947,27 @@ class TestColumnTransportRhsSync:
         expected_product = speciated_acid * -np.expm1(-col.dt)
         assert_allclose(col.species['P']['concentration'][[0, -1], 1],
                         expected_product, rtol=1e-9, atol=0)
+
+
+class TestColumnVariablePorosity:
+    def test_closed_column_keeps_uniform_profile_and_mass(self):
+        col = Column(length=10, dx=0.25, tend=2.0, dt=0.005)
+        theta = 0.5 + 0.4 * np.exp(-col.x / 3)
+        col.add_species(theta=theta, name='C', D=1.0, w=0.0, init_conc=1.0,
+                        bc_top_value=0, bc_top_type='flux',
+                        bc_bot_value=0, bc_bot_type='flux')
+        col.solve(verbose=False)
+
+        concentration = col.species['C']['concentration']
+        weights = np.ones(col.N)
+        weights[[0, -1]] = 0.5
+        mass = col.dx * (weights * theta) @ concentration
+        assert_allclose(concentration, 1.0, rtol=0, atol=1e-12)
+        assert_allclose(mass / mass[0], 1.0, rtol=0, atol=1e-12)
+
+    def test_single_node_column_rejected(self):
+        col = Column(length=0, dx=0.1, tend=1.0, dt=0.1)
+        with pytest.raises(ValueError, match='N must be an integer >= 2'):
+            col.add_species(theta=0.9, name='C', D=1.0, init_conc=1.0,
+                            bc_top_value=0, bc_top_type='flux',
+                            bc_bot_value=0, bc_bot_type='flux')
