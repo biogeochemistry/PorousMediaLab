@@ -1,5 +1,7 @@
 """Tests for Column model (1D advection-diffusion-reaction)."""
 
+import warnings
+
 import pytest
 import numpy as np
 from numpy.testing import assert_allclose
@@ -607,6 +609,104 @@ class TestColumnAcidBase:
         # depth-1 pH lies OUTSIDE the +/-0.1 window centred on depth-0's pH, so a
         # local scan alone could not yield it: the full-solve fallback must fire.
         assert pH[1] > pH[0] + 0.1
+
+    @pytest.fixture
+    def acetate_column(self):
+        col = Column(length=2, dx=1, tend=0.02, dt=0.01, w=0)
+        for name, initial in [('HA', 0.1), ('A', 0), ('Na', 0.05)]:
+            col.add_species(theta=1, name=name, D=0, init_conc=initial,
+                            bc_top_value=0, bc_top_type='dirichlet',
+                            bc_bot_value=0, bc_bot_type='dirichlet',
+                            int_transport=False)
+        col.add_acid(['HA', 'A'], pKa=[4.76])
+        col.add_ion('Na', charge=1)
+        col.create_acid_base_system()
+        return col
+
+    def test_column_ph_matches_reference_every_node(self, acetate_column):
+        col = acetate_column
+        col.species['HA']['concentration'][:, 1] = [0.1, 0.03, 0.15]
+        col.species['A']['concentration'][:, 1] = [0, 0.02, 0]
+        col.species['Na']['concentration'][:, 1] = [0.001, 0.025, 0.18]
+        col.acid_base_solve_ph(1)
+        # 80-digit bisection of h - Kw/h + Na - total*Ka/(h+Ka) = 0.
+        expected = [3.0466526123130793, 4.76060291630747, 12.477121296376213]
+        assert_allclose(col.species['pH']['concentration'][:, 1], expected, atol=1e-10, rtol=0)
+
+    def test_initial_ph_not_overwritten_by_step_one(self, acetate_column):
+        col = acetate_column
+        col.acid_base_solve_ph(0)
+        ph = col.species['pH']['concentration']
+        initial = ph[:, 0].copy()
+        col.species['HA']['concentration'][:, 1] = [0.1, 0.2, 0.3]
+        col.acid_base_solve_ph(1)
+        assert np.all(np.abs(ph[:, 1] - initial) > 0.1)
+        np.testing.assert_array_equal(ph[:, 0], initial)
+        np.testing.assert_array_equal(col.profiles['pH'], ph[:, 1])
+
+    def test_negative_acid_total_clamped_with_warning(self, acetate_column):
+        col = acetate_column
+        acid = col.species['HA']['concentration']
+        acid[:, 1:] = [[0.1], [-1e-9], [0.1]]
+        # The default filter shows a constant message once per call site.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("default")
+            for i in (1, 2):
+                col.acid_base_solve_ph(i)
+        assert len(caught) == 1 and caught[0].category is RuntimeWarning
+        assert "treated as zero in the pH charge balance" in str(caught[0].message)
+        np.testing.assert_array_equal(col.species['pH']['concentration'][1, 1:], 7.0)
+        np.testing.assert_array_equal(acid[1, 1:], -1e-9)
+
+    @pytest.mark.parametrize("total", [np.nan, np.inf])
+    def test_nonfinite_total_raises_numerical_instability(self, acetate_column, total):
+        from porousmedialab.lab import NumericalInstabilityError
+
+        col = acetate_column
+        col.species['HA']['concentration'][1, 1] = total
+        with pytest.raises(NumericalInstabilityError, match=r"Non-finite total.*HA.*time index 1"):
+            col.acid_base_solve_ph(1)
+
+    def test_overflowing_charge_bounds_raise_numerical_instability(self, acetate_column):
+        from porousmedialab.lab import NumericalInstabilityError
+
+        col = acetate_column
+        # A divalent ion at the largest finite total overflows the charge bound.
+        col.acid_base_components[-1]['pH_object'].charge = 2
+        col.species['Na']['concentration'][:, 1] = [0.05, 1e308, 0.05]
+        with np.errstate(all='raise'):
+            with pytest.raises(NumericalInstabilityError, match=r"charge bounds.*time index 1"):
+                col.acid_base_solve_ph(1)
+
+    def test_system_state_after_run_is_scalar(self):
+        from scipy.optimize import OptimizeResult
+
+        col = Column(length=2, dx=1, tend=0.02, dt=0.01, w=0)
+        # Linear totals between Dirichlet end values stay fixed during the run.
+        profiles = {'HA': [0.1, 0.125, 0.15], 'A': [0, 0, 0], 'Na': [0.001, 0.0905, 0.18]}
+        for name, profile in profiles.items():
+            col.add_species(theta=1, name=name, D=0.01, init_conc=np.array(profile, dtype=float),
+                            bc_top_value=profile[0], bc_top_type='dirichlet',
+                            bc_bot_value=profile[-1], bc_bot_type='dirichlet')
+        col.add_acid(['HA', 'A'], pKa=[4.76])
+        col.add_ion('Na', charge=1)
+        col.solve(verbose=False)
+
+        pH = col.species['pH']['concentration'][:, -1]
+        # 80-digit bisection of h - Kw/h + Na - total*Ka/(h+Ka) = 0.
+        expected = [3.0466526123130793, 5.178944619512967, 12.477121296376213]
+        assert_allclose(pH, expected, atol=1e-10, rtol=0)
+        system = col.acid_base_system
+        acid, ion = system.species
+        assert np.ndim(acid.conc) == np.ndim(ion.conc) == 0
+        assert acid.conc == pytest.approx(0.15, abs=1e-15) and ion.conc == 0.18
+        assert isinstance(system.pH, np.float64) and system.pH == pH[-1]
+        result = system.pHsolution
+        assert isinstance(result, OptimizeResult) and result.success and result.status == 0
+        assert result.x.shape == (1,) and result.x[0] == system.pH
+        assert np.ndim(result.fun) == 0 and result.fun <= 1e-14
+        assert result.nit >= 1
+        assert system._diff_pos_neg(np.linspace(0, 14, 15)).shape == (15,)
 
 
 class TestColumnPlotMethods:

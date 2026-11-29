@@ -298,3 +298,349 @@ class TestAcidBaseIntegration:
         alphas = acid.alpha(pKa - 1)
         ratio = alphas[1] / alphas[0]
         assert_allclose(ratio, 0.1, rtol=0.1)
+
+
+class TestScalarSpeciation:
+    @pytest.mark.parametrize("scalar", [int, float, np.float64, np.float32, np.int64, np.array])
+    def test_numpy_scalar_inputs(self, scalar):
+        value = scalar(7)
+        neutral = Neutral(charge=0, conc=0.1)
+        acid = Acid(pKa=value, charge=0, conc=0.0)
+        assert acid.pKa.shape == (1,)
+        assert Acid(Ka=value, charge=0).Ka.shape == (1,)
+        assert neutral.alpha(value).shape == (1, 1)
+        assert acid.alpha(value).shape == (2,)
+        system = System(neutral, acid)
+        assert np.shape(system._diff_pos_neg(value)) == ()
+        system.pHsolve(guess=value)
+        assert system.pH == 7.0
+
+    @pytest.mark.parametrize("count", [1, 3])
+    def test_array_shapes_preserved(self, count):
+        phs = np.linspace(4.0, 8.0, count)
+        acid = Acid(pKa=[4.76, 8.0], charge=0, conc=0.1)
+        neutral = Neutral(charge=1, conc=0.05)
+        assert acid.alpha(phs).shape == ((3,) if count == 1 else (count, 3))
+        assert neutral.alpha(phs).shape == (count, 1)
+        assert System(acid, neutral)._diff_pos_neg(phs).shape == (count,)
+
+    @pytest.mark.parametrize("pka", [[4.76], [2.148, 7.198, 12.375], [-10, 1.99], [6.35, 10.33]])
+    def test_alpha_matches_legacy_formula(self, pka):
+        acid = Acid(pKa=pka, charge=0)
+        phs = np.linspace(0, 14, 1401)
+        h = 10.0**(-phs[:, None])
+        powers = np.arange(len(pka), -1, -1)
+        weights = h**powers * np.cumprod([1.0, *(10.0**(-np.array(pka)))])
+        expected = weights / weights.sum(axis=1, keepdims=True)
+        assert_allclose(acid.alpha(phs), expected, atol=1e-13, rtol=0)
+
+    def test_alpha_finite_extreme_ph(self):
+        acid = Acid(pKa=np.linspace(-5, 20, 12), charge=0)
+        with np.errstate(invalid='raise', over='raise', divide='raise'):
+            fractions = acid.alpha(np.linspace(-400, 400, 801))
+        assert np.isfinite(fractions).all()
+        assert_allclose(fractions.sum(axis=1), 1.0, atol=1e-12, rtol=0)
+        assert fractions[0, 0] == fractions[-1, -1] == 1.0
+
+    def test_pka_setter_refreshes_alpha(self):
+        acid = Acid(pKa=7, charge=0)
+        acid.pKa = [3]
+        assert_allclose(acid.alpha(3.0), [0.5, 0.5], rtol=0, atol=1e-14)
+        assert_allclose(acid.Ka, [1e-3], rtol=1e-14)
+
+    def test_ka_setter_updates_protonation_states(self):
+        acid = Acid(pKa=7, charge=1)
+        acid.Ka = [1e-8, 1e-4]
+        assert_allclose(acid.pKa, [4, 8], rtol=0, atol=1e-14)
+        assert_allclose(acid.charge, [1, 0, -1])
+        assert_allclose(acid.alpha(6.0), np.array([0.01, 1, 0.01]) / 1.02, rtol=1e-14)
+
+    @pytest.mark.parametrize("attribute", ["Ka", "pKa", "charge"])
+    def test_inplace_constant_mutation_raises(self, attribute):
+        acid = Acid(pKa=7, charge=0)
+        with pytest.raises(ValueError, match="read-only"):
+            getattr(acid, attribute)[0] = 3.0
+
+    def test_charge_reassignment_raises(self):
+        acid = Acid(pKa=[4, 8], charge=1)
+        with pytest.raises(AttributeError):
+            acid.charge = [2, 1, 0]
+        assert_allclose(acid.charge, [1, 0, -1], rtol=0, atol=0)
+
+    @pytest.mark.parametrize("charge", [np.inf, np.nan, [1, 0]])
+    def test_invalid_charge_raises(self, charge):
+        with pytest.raises(ValueError, match="finite scalar"):
+            Acid(pKa=4, charge=charge)
+
+    @pytest.mark.parametrize("constants, message", [
+        ({"Ka": -1e-5}, "positive"), ({"Ka": 0}, "positive"),
+        ({"Ka": float('inf')}, "finite"), ({"Ka": [[1, 2]]}, "one-dimensional"),
+        ({"pKa": float('nan')}, "finite"), ({"pKa": [[1, 2]]}, "one-dimensional"),
+        ({"pKa": -400}, "positive Ka"), ({"pKa": 400}, "positive Ka"),
+    ])
+    def test_invalid_constants_raise(self, constants, message):
+        with np.errstate(over='raise', divide='raise', invalid='raise', under='raise'):
+            with pytest.raises(ValueError, match=message):
+                Acid(charge=0, **constants)
+
+
+def _decimal_ph(components):
+    """Independent 80-digit bisection of the mass-action charge balance."""
+    from decimal import Decimal, localcontext
+
+    with localcontext() as context:
+        context.prec = 80
+        ten = Decimal(10)
+        kw = ten**-14
+        terms = [
+            (tuple(ten**(-Decimal(pka)) for pka in pkas), charge, Decimal(total))
+            for pkas, charge, total in components
+        ]
+
+        def balance(ph):
+            h = ten**(-ph)
+            result = h - kw / h
+            for constants, charge, total in terms:
+                weights = [Decimal(1)]
+                for ka in constants:
+                    weights.append(weights[-1] * ka / h)
+                result += total * sum((charge - k) * w for k, w in enumerate(weights)) / sum(weights)
+            return result
+
+        lo, hi = Decimal(-40), Decimal(40)
+        for _ in range(265):
+            mid = (lo + hi) / 2
+            if balance(mid) > 0:
+                lo = mid
+            else:
+                hi = mid
+        return float((lo + hi) / 2)
+
+
+def _make_system(components):
+    return System(*(
+        Acid(pKa=pkas, charge=charge, conc=total) if pkas else Neutral(charge, total)
+        for pkas, charge, total in components
+    ))
+
+
+_PHOSPHATE = (2.148, 7.198, 12.375)
+
+
+def _seeded_systems():
+    rng = np.random.default_rng(60)
+    for _ in range(300):
+        species = []
+        for _ in range(rng.integers(0, 5)):
+            if rng.random() < 0.6:
+                pka = rng.uniform(-12, 22, rng.integers(1, 5))
+                species.append(Acid(pKa=pka, charge=int(rng.integers(-3, 4)), conc=10**rng.uniform(-9, 1)))
+            else:
+                species.append(Neutral(charge=int(rng.integers(-3, 4)), conc=10**rng.uniform(-9, 1)))
+        yield System(*species), rng.uniform(-5, 20)
+
+
+class TestBracketedPH:
+    @pytest.mark.parametrize("species", [
+        (), (Acid(pKa=4.76, charge=0, conc=0.0), Neutral(1, 0.0)),
+        (Neutral(0, 0.3),), (Neutral(1, 1.0), Neutral(-1, 1.0)),
+    ], ids=["water", "zero-totals", "uncharged", "sodium-chloride"])
+    def test_closed_form_ph_exact_neutral(self, species):
+        system = System(*species)
+        system.pHsolve()
+        assert system.pH == 7.0
+
+    @pytest.mark.parametrize("charge,total", [
+        (-1, 1e-8), (-1, 1e-3), (-1, 10.0), (1, 10.0), (2, 5.0),
+        (-1, 1e155), (1, 1e155), (-1, 1e308), (1, 1e308),
+    ])
+    def test_closed_form_ph(self, charge, total):
+        from decimal import Decimal, localcontext
+
+        with localcontext() as context:
+            context.prec = 80
+            net = Decimal(abs(charge * total))
+            kw = Decimal('1e-14')
+            hydrogen = (net + (net**2 + 4 * kw).sqrt()) / 2
+            if charge > 0:
+                hydrogen = kw / hydrogen
+            expected = float(-hydrogen.log10())
+        system = System(Neutral(charge, total))
+        system.pHsolve()
+        assert system.pHsolution.success
+        assert system.pH == pytest.approx(expected, abs=1e-10, rel=0)
+
+    @pytest.mark.parametrize("components", [
+        (((4.76,), 0, 0.1),),
+        ((_PHOSPHATE, 0, 0.1),),
+        ((_PHOSPHATE, 0, 0.1), ((), 1, 0.1)),
+        ((_PHOSPHATE, 0, 0.1), ((), 1, 0.3)),
+        (((6.35, 10.33), 0, 1e-3), ((), 2, 1e-2)),
+        (((9.25,), 1, 0.1), ((), -1, 0.1)),
+        (((9.25,), 1, 0.1),),
+        (((-10, 1.99), 0, 0.1),),
+        (((13.8,), 1, 0.01),),
+        ((tuple(1.0 + 12.0 * k / 19.0 for k in range(20)), 0, 0.05), ((), 1, 0.4)),
+        (((), 1, -1e-3),),
+        # A dominant neutral species leaves only trace charged fractions.
+        (((0.18,), 1, 1.0),),
+        (((-2.0, 14.0), 1, 1.0),),
+        (((-0.44, -0.43, 0.01, 13.8), 3, 0.13),),
+        (((-2.0,), 1, 10.0),),
+        (((-5.0,), 1, 100.0),),
+    ], ids=[
+        "acetic", "phosphoric", "monosodium-phosphate", "trisodium-phosphate",
+        "carbonate-calcium", "ammonium-chloride", "ammonia", "sulfuric",
+        "sodium-hydroxide", "20-protic", "negative-neutral", "urea", "zwitterion",
+        "polyprotic-cation", "concentrated-weak-base", "very-concentrated-weak-base",
+    ])
+    def test_ph_matches_high_precision_reference(self, components):
+        system = _make_system(components)
+        system.pHsolve()
+        assert system.pHsolution.success
+        assert abs(system.pH - _decimal_ph(components)) <= 1e-10
+
+    @pytest.mark.parametrize("components", [
+        (((), -1, 1.0), ((), 1, 1.0 + 1e-12)),
+        (((), 1, 10.0), ((), -1, 10.0), ((4.76,), 0, 1e-6)),
+        (((-10,), 0, 1.0), ((), 1, 1.0)),
+    ], ids=["near-canceling-ions", "salt-and-dilute-acid", "strong-acid-and-sodium"])
+    def test_ill_conditioned_cases_meet_conditioning_bound(self, components):
+        system = _make_system(components)
+        system.pHsolve()
+        expected = _decimal_ph(components)
+        h, oh = 10.0**(-expected), 10.0**(expected - 14.0)
+        scale = h + oh + sum(abs(total) * max(abs(charge), abs(charge - len(pkas)))
+                             for pkas, charge, total in components)
+        _, slope = system._charge_balance(expected, system._concentrations())
+        tolerance = 1e-10 + 8 * np.finfo(float).eps * scale / abs(slope)
+        assert system.pHsolution.success
+        assert abs(system.pH - expected) <= tolerance
+
+    def test_bracket_signs_and_monotonicity(self):
+        from scipy.optimize import brentq
+
+        for system, guess in _seeded_systems():
+            concs = system._concentrations()
+            lo, hi = system._bracket(concs)
+            balance, _ = system._charge_balance(np.linspace(lo, hi, 31), concs)
+            assert balance[0] > 0 > balance[-1]
+            assert np.all(np.diff(balance) < 0)
+            expected = brentq(lambda ph: system._charge_balance(ph, concs)[0], lo, hi, xtol=1e-14)
+            system.pHsolve(guess=guess)
+            assert abs(system.pH - expected) <= 1e-11
+
+    def test_iteration_count_regression(self):
+        iterations = []
+        for system, guess in _seeded_systems():
+            system.pHsolve(guess=guess)
+            assert system.pHsolution.success
+            iterations.append(system.pHsolution.nit)
+        assert np.mean(iterations) <= 8
+        assert max(iterations) <= 25
+
+    def test_warm_start_does_not_change_root(self):
+        system = _make_system(((_PHOSPHATE, 0, 0.1), ((), 1, 0.15)))
+        phs = []
+        for guess in [-50, 0, 7, 14, 100, np.nan, np.inf]:
+            system.pHsolve(guess=guess)
+            assert system.pHsolution.success
+            phs.append(system.pH)
+        assert max(phs) - min(phs) <= 1e-12
+
+    @pytest.mark.filterwarnings("error")
+    def test_tight_tolerance_converges_without_warning(self):
+        components = ((_PHOSPHATE, 0, 0.1), ((), 1, 0.15))
+        system = _make_system(components)
+        system.pHsolve(tol=1e-16)
+        assert system.pHsolution.success
+        assert abs(system.pH - _decimal_ph(components)) <= 1e-12
+
+    @pytest.mark.parametrize("tol", [0, -1e-5, np.inf, np.nan])
+    def test_invalid_tol_raises(self, tol):
+        with pytest.raises(ValueError, match="tol must be positive and finite"):
+            System().pHsolve(tol=tol)
+
+    @pytest.mark.parametrize("components, guess, tol", [
+        ((((10.0,), 0, 1.0),), 0.0, 0.5),
+        ((((7.0,) * 10, 0, 1.0),), 7.0, 0.25),
+    ], ids=["monoprotic", "polyprotic"])
+    def test_coarse_tolerance_bounds_error(self, components, guess, tol):
+        # A Newton step shorter than tol does not bound the error far from the root.
+        system = _make_system(components)
+        system.pHsolve(guess=guess, tol=tol)
+        assert system.pHsolution.success
+        assert abs(system.pH - _decimal_ph(components)) <= tol
+
+    @pytest.mark.parametrize("species", [
+        (Neutral(2, 1e308),), (Neutral(-2, 1e308),),
+        (Neutral(1, 1e308), Neutral(1, 1e308)), (Acid(pKa=4, charge=2, conc=1e308),),
+    ], ids=["positive-product", "negative-product", "sum", "acid-charge"])
+    def test_overflowing_charge_bounds_raise(self, species):
+        with np.errstate(all='raise'):
+            with pytest.raises(ValueError, match="charge bounds must be finite"):
+                System(*species).pHsolve()
+
+    def test_max_iterations_warns_and_returns_estimate(self):
+        system = System(Acid(pKa=4.76, charge=0, conc=0.1))
+        expected = _decimal_ph((((4.76,), 0, 0.1),))
+        with pytest.warns(RuntimeWarning, match="did not converge"):
+            estimate, iterations, converged = system._solve_ph(guess=7.0, maxiter=1)
+        assert not converged
+        assert iterations == 1
+        assert abs(estimate[0] - expected) < abs(7.0 - expected)
+
+    def test_negative_acid_concentration_raises(self):
+        system = System(Acid(pKa=7, charge=0, conc=-1e-3), Neutral(-1, 5e-4))
+        with pytest.raises(ValueError, match="Acid concentrations must be non-negative"):
+            system.pHsolve()
+
+    @pytest.mark.parametrize("total", [np.nan, np.inf, -np.inf])
+    def test_nonfinite_concentration_raises(self, total):
+        with pytest.raises(ValueError, match="concentrations must be finite"):
+            System(Neutral(-1, total)).pHsolve()
+
+
+class TestPHsolveCompatibility:
+    def test_pHsolution_fields(self):
+        from scipy.optimize import OptimizeResult
+
+        system = System(Neutral(-1, 10.0))
+        assert system.pHsolve() is None
+        result = system.pHsolution
+        assert isinstance(result, OptimizeResult)
+        assert result.x.shape == (1,)
+        assert isinstance(system.pH, np.float64)
+        assert result.x[0] == system.pH
+        assert result.fun == pytest.approx(abs(10.0**(-system.pH) - 10.0**(system.pH - 14) - 10),
+                                           abs=1e-14, rel=0)
+        assert result.success and result.status == 0 and result.message
+        assert result.nit > 0 and result.nfev >= result.nit
+
+    @pytest.mark.parametrize("guess_est", [False, True])
+    def test_method_argument_is_deprecated(self, guess_est):
+        system = System(Acid(pKa=4.76, charge=0, conc=0.1))
+        with pytest.warns(DeprecationWarning, match=r"pHsolve\(method"):
+            system.pHsolve(guess=np.float32(7), guess_est=guess_est, est_num=100, method='Powell')
+        assert system.pHsolution.success
+        assert isinstance(system.pH, np.float64)
+
+    def test_guess_est_is_deprecated_noop(self):
+        system = System(Acid(pKa=4.76, charge=0, conc=0.1))
+        system.pHsolve()
+        expected = system.pH
+        with pytest.warns(DeprecationWarning, match="guess_est=True"):
+            system.pHsolve(guess_est=True, est_num=None)
+        assert system.pH == expected
+
+    def test_legacy_failure_warns_instead_of_printing(self, monkeypatch, capsys):
+        import porousmedialab.phcalc as phcalc
+
+        def unsuccessful(*args, **kwargs):
+            return phcalc.spo.OptimizeResult(x=np.array([7.0]), success=False, message="test failure")
+
+        monkeypatch.setattr(phcalc.spo, "minimize", unsuccessful)
+        with pytest.warns(DeprecationWarning, match="deprecated"):
+            with pytest.warns(RuntimeWarning, match="Unsuccessful pH optimization: test failure"):
+                System().pHsolve(method="Nelder-Mead")
+        assert capsys.readouterr() == ("", "")

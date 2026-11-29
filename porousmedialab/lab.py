@@ -287,47 +287,52 @@ class Lab:
                 if self.species[elem]['int_transport']:
                     self.update_matrices_due_to_bc(elem, i)
 
+    def _acid_base_totals(self, i):
+        """Return the total concentration of each acid-base component at time index i."""
+        totals = []
+        for component in self.acid_base_components:
+            names = component['species']
+            # Report invalid totals with the component and time index.
+            with np.errstate(invalid='ignore', over='ignore'):
+                total = sum(self.species[name]['concentration'][:, i] for name in names)
+            if not np.all(np.isfinite(total)):
+                raise NumericalInstabilityError(
+                    f"Non-finite total concentration of acid-base component {names} "
+                    f"at time index {i}.")
+            acid_or_ion = component['pH_object']
+            if isinstance(acid_or_ion, phcalc.Acid) and np.any(total < 0):
+                # Attribute the warning to the caller of acid_base_solve_ph.
+                warnings.warn("Negative total concentration of an acid-base component "
+                              "was treated as zero in the pH charge balance.",
+                              RuntimeWarning, stacklevel=3)
+                total = np.maximum(total, 0.0)
+            totals.append(total)
+        return totals
+
     def acid_base_solve_ph(self, i):
-        """solves acid base reactions
+        """Solve the acid-base charge balance at every node for time index i.
 
-        solves acid-base using function from phcalc. First, it sums the total
-        concentration for particular species, then, estimates pH. if it idx=0,
-        then it uses "greedy" algorithm, else, uses +-0.1 of previous pH and
-        finds minimum around it.
-
-        Arguments:
-            i {[type]} -- [description]
+        The acid-base system keeps the last node's totals and pH. At the final
+        time index, its pHsolution also describes the last node.
         """
-
-        # initial guess from previous time-step
-        res = self.species['pH']['concentration'][0, i - 1]
-        for idx_j in range(self.N):
-            for c in self.acid_base_components:
-                init_conc = 0
-                for element in c['species']:
-                    init_conc += self.species[element]['concentration'][idx_j,
-                                                                        i]
-                c['pH_object'].conc = init_conc
-            if idx_j == 0:
-                # Warm-start the optimizer from the previous timestep's pH when
-                # it is a usable value, falling back to a neutral guess of 7.
-                guess = res if (np.isfinite(res) and 0 < res < 14) else 7.0
-                self.acid_base_system.pHsolve(guess=guess, tol=1e-4)
-                res = self.acid_base_system.pH
-            else:
-                phs = np.linspace(res - 0.1, res + 0.1, 201)
-                idx = self.acid_base_system._diff_pos_neg(phs).argmin()
-                if idx == 0 or idx == phs.size - 1:
-                    # The minimum sits on the scan-window edge, so the true pH
-                    # moved more than the +/-0.1 half-width between depths; a
-                    # local scan would be silently wrong. Fall back to a full
-                    # solve seeded at the previous depth's pH.
-                    self.acid_base_system.pHsolve(guess=res, tol=1e-4)
-                    res = self.acid_base_system.pH
-                else:
-                    res = phs[idx]
-            self.species['pH']['concentration'][idx_j, i] = res
-            self.profiles['pH'][idx_j] = res
+        totals = self._acid_base_totals(i)
+        concentrations = self.species['pH']['concentration']
+        guess = concentrations[:, i - 1] if i > 0 else None
+        system = self.acid_base_system
+        try:
+            pH, nit, converged = system._solve_ph(guess, concs=totals)
+        except phcalc._ChargeBoundsError as error:
+            raise NumericalInstabilityError(
+                f"Non-finite charge bounds in the acid-base system at time index {i}."
+            ) from error
+        for component, total in zip(self.acid_base_components, totals):
+            component['pH_object'].conc = total[-1]
+        system.pH = pH[-1]
+        if i == len(self.time) - 1:
+            # Evaluate the residual once per run rather than at every step.
+            system._set_solution(pH[-1:], nit, converged)
+        concentrations[:, i] = pH
+        self.profiles['pH'] = concentrations[:, i]
 
     def add_partition_equilibrium(self, aq, gas, Hcc):
         """ For partition reactions between 2 species
@@ -367,17 +372,25 @@ class Lab:
         })
 
     def add_acid(self, species, pKa, charge=0):
-        """add acid in acid-base system
+        """Register an acid with one species name per protonation state.
 
-        Arguments:
-            species {list} -- list of species, e.g. ['H3PO4', 'H2PO4', 'HPO4', 'PO4']
-            pKa {list} -- list of floats with pKs, e.g. [2.148, 7.198, 12.375]
-
-        Keyword Arguments:
-            charge {float} -- highest charge in the acid  (default: {0})
+        List species from most to least protonated, and supply finite pKa
+        values in ascending order. Each pKa[k] describes dissociation from
+        species[k] to species[k + 1]. A scalar pKa is valid for two species.
+        Charge is the charge of the fully protonated species.
         """
-
-        acid = phcalc.Acid(pKa=pKa, charge=charge, conc=np.nan)
+        constants = np.array(pKa, dtype=float, ndmin=1)
+        if constants.ndim != 1:
+            raise ValueError("add_acid: pKa must be a scalar or one-dimensional sequence.")
+        if isinstance(species, (str, bytes)) or len(species) != constants.size + 1:
+            raise ValueError(
+                "add_acid: species must be a sequence with one name per protonation state "
+                f"(len(species) == len(pKa) + 1). Got {species!r} and {constants.size} pKa value(s).")
+        if not np.all(np.isfinite(constants)):
+            raise ValueError("add_acid: pKa values must be finite.")
+        if np.any(constants[1:] < constants[:-1]):
+            raise ValueError("add_acid: pKa must be in ascending order.")
+        acid = phcalc.Acid(pKa=constants, charge=charge, conc=np.nan)
         self.acid_base_components.append({
             'species': species,
             'pH_object': acid
