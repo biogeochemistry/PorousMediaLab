@@ -448,6 +448,33 @@ class TestColumnChangeBoundaryConditions:
         assert col.species['C']['bc_bot_type'] == 'flux'
 
 
+def _flux_profile_column(length, dx, theta, profile, D=2.0, w=0.5, n_times=3):
+    """Return an unsolved column holding profile(x) scaled by 1, 1.5, 2, ..."""
+    col = Column(length=length, dx=dx, tend=0.1 * (n_times - 1), dt=0.1, w=w)
+    col.add_species(
+        theta=1, name='C', D=D, init_conc=0,
+        bc_top_value=0, bc_top_type='dirichlet',
+        bc_bot_value=0, bc_bot_type='dirichlet',
+        w=w, int_transport=False
+    )
+    col.species['C']['theta'] = np.asarray(theta(col.x), dtype=float)
+    scale = 1.0 + 0.5 * np.arange(n_times)
+    col.species['C']['concentration'] = profile(col.x)[:, None] * scale
+    return col, scale
+
+
+def _solved_flux_column(theta, top, bottom, tend, D=1.0, dx=0.1, dt=0.0025):
+    """Return a solved diffusion column of length 1 with w = 0."""
+    col = Column(length=1, dx=dx, tend=tend, dt=dt, w=0)
+    col.add_species(
+        theta=theta, name='C', D=D, init_conc=0,
+        bc_top_value=top[1], bc_top_type=top[0],
+        bc_bot_value=bottom[1], bc_bot_type=bottom[0]
+    )
+    col.solve(verbose=False)
+    return col
+
+
 class TestColumnFluxEstimation:
     """Tests for flux estimation methods."""
 
@@ -496,93 +523,173 @@ class TestColumnFluxEstimation:
         assert_allclose(col.estimate_flux_at_bottom('C', idx=idx, order=1),
                         [10.0, 12.0])
 
-    def test_flux_estimators_reject_invalid_order(self):
-        """Only implemented finite-difference orders should be accepted."""
-        col = Column(length=10, dx=1, tend=0.1, dt=0.1, w=0)
-        col.add_species(
-            theta=1, name='C', D=0, init_conc=0,
-            bc_top_value=0, bc_top_type='dirichlet',
-            bc_bot_value=0, bc_bot_type='dirichlet',
-            int_transport=False
-        )
-        with pytest.raises(ValueError, match="order must be"):
-            col.estimate_flux_at_top('C', order=5)
+    @pytest.mark.parametrize('order', [0, 5, True, np.bool_(True), 4.0, '4'])
+    def test_flux_estimators_reject_invalid_order(self, order):
+        """Only the integers 1 to 4 are accepted as order."""
+        col, _ = _flux_profile_column(3.0, 0.5, np.ones_like, lambda x: x)
+        with pytest.raises(ValueError,
+                           match="order must be one of 1, 2, 3, or 4"):
+            col.estimate_flux_at_top('C', order=order)
 
-    def test_flux_estimators_match_prerefactor_snapshot(self):
-        """Lock exact finite-difference flux outputs (orders 1-4, top & bottom)
-        on a fixture with D!=0, w!=0 and non-uniform theta, so the flux
-        de-duplication cannot change numerical behavior. Snapshot captured from
-        the pre-refactor implementation."""
-        col = Column(length=6, dx=1.0, tend=0.2, dt=0.1, w=0.5)
-        col.add_species(
-            theta=1, name='C', D=2.0, init_conc=0,
-            bc_top_value=0, bc_top_type='dirichlet',
-            bc_bot_value=0, bc_bot_type='dirichlet',
-            w=0.5, int_transport=False
-        )
-        col.species['C']['theta'] = np.array(
-            [1.0, 0.9, 0.8, 0.85, 0.95, 0.7, 0.75])
-        col.species['C']['concentration'] = (
-            (np.arange(7)[:, None] + 1.0) + np.array([0.0, 0.5, 1.0])[None, :])
+    def test_flux_estimators_accept_numpy_integer_order(self):
+        """A NumPy integer order selects the same stencil as the int."""
+        col, _ = _flux_profile_column(3.0, 0.5, np.ones_like, lambda x: x**3)
+        assert_allclose(col.estimate_flux_at_top('C', order=np.int64(3)),
+                        col.estimate_flux_at_top('C', order=3), rtol=0)
 
-        expected_top = {
-            1: [0.9000000000000004, 0.5500000000000003, 0.20000000000000018],
-            2: [0.30000000000000115, -0.12499999999999867, -0.5500000000000007],
-            3: [0.26666666666666805, -0.19166666666666643, -0.650000000000001],
-            4: [1.3666666666666714, 0.9833333333333403, 0.6000000000000023],
-        }
-        expected_bottom = {
-            1: [2.125, 2.4124999999999996, 2.6999999999999993],
-            2: [5.625000000000002, 6.237500000000001, 6.85],
-            3: [7.124999999999997, 7.87083333333333, 8.616666666666667],
-            4: [8.224999999999998, 9.045833333333327, 9.86666666666666],
-        }
+    def test_flux_estimators_report_unknown_species_first(self):
+        """An unknown species raises KeyError even with an invalid order."""
+        col, _ = _flux_profile_column(3.0, 0.5, np.ones_like, lambda x: x)
+        with pytest.raises(KeyError):
+            col.estimate_flux_at_top('missing', order=5)
+
+    def test_flux_estimators_need_order_plus_one_nodes(self):
+        """order needs order + 1 nodes; fewer raise ValueError at both ends."""
+        for order in (1, 2, 3, 4):
+            enough, _ = _flux_profile_column(
+                float(order), 1.0, np.ones_like, lambda x: x)
+            assert enough.N == order + 1
+            assert np.isfinite(
+                enough.estimate_flux_at_top('C', order=order)).all()
+            assert np.isfinite(
+                enough.estimate_flux_at_bottom('C', order=order)).all()
+            short, _ = _flux_profile_column(
+                float(order - 1), 1.0, np.ones_like, lambda x: x)
+            assert short.N == order
+            message = f"order={order} needs at least {order + 1} grid nodes"
+            for estimate in (short.estimate_flux_at_top,
+                             short.estimate_flux_at_bottom):
+                with pytest.raises(ValueError, match=message):
+                    estimate('C', order=order)
+
+    @pytest.mark.parametrize('order', [1, 2, 3, 4])
+    def test_flux_stencils_recover_polynomials_at_boundary_nodes(self, order):
+        """Order p returns theta_b*(D*dC/dx -/+ w*C) exactly for degree p."""
+        poly = np.polynomial.Polynomial(
+            [1.3, -0.7, 0.45, -0.21, 0.05][:order + 1])
+        col, scale = _flux_profile_column(
+            3.0, 0.5, lambda x: 1.0 - 0.1 * x + 0.03 * x**2, poly)
+        theta, D, w, length = col.species['C']['theta'], 2.0, 0.5, 3.0
+        top = theta[0] * (D * poly.deriv()(0.0) - w * poly(0.0)) * scale
+        bottom = theta[-1] * (
+            -D * poly.deriv()(length) + w * poly(length)) * scale
+        assert_allclose(col.estimate_flux_at_top('C', order=order), top,
+                        rtol=1e-12)
+        assert_allclose(col.estimate_flux_at_bottom('C', order=order), bottom,
+                        rtol=1e-12)
         idx = slice(1, None)
+        assert_allclose(col.estimate_flux_at_top('C', idx=idx, order=order),
+                        top[1:], rtol=1e-12)
+        assert_allclose(col.estimate_flux_at_bottom('C', idx=idx, order=order),
+                        bottom[1:], rtol=1e-12)
+
+    def test_flux_stencils_are_anchored_at_boundary_nodes(self):
+        """A parabola with zero slope at the boundary gives the one-cell
+        difference dx for order 1 and zero for orders 2 to 4."""
+        dx = 0.1
+        top, scale = _flux_profile_column(
+            1.0, dx, np.ones_like, lambda x: x**2, D=1.0, w=0.0)
+        bottom, _ = _flux_profile_column(
+            1.0, dx, np.ones_like, lambda x: (1.0 - x)**2, D=1.0, w=0.0)
+        assert_allclose(top.estimate_flux_at_top('C', order=1), dx * scale,
+                        rtol=1e-12)
+        assert_allclose(bottom.estimate_flux_at_bottom('C', order=1),
+                        dx * scale, rtol=1e-12)
+        for order in (2, 3, 4):
+            assert_allclose(top.estimate_flux_at_top('C', order=order), 0.0,
+                            atol=1e-12)
+            assert_allclose(bottom.estimate_flux_at_bottom('C', order=order),
+                            0.0, atol=1e-12)
+
+    @pytest.mark.parametrize('order', [1, 2, 3, 4])
+    def test_flux_vanishes_for_uniform_concentration_with_variable_theta(
+            self, order):
+        """A uniform profile has no diffusive flux, whatever theta(x) is."""
+        col, _ = _flux_profile_column(
+            1.0, 0.1, lambda x: 0.9 - 0.4 * x,
+            lambda x: np.full_like(x, 0.3), D=1.0, w=0.0)
+        assert_allclose(col.estimate_flux_at_top('C', order=order), 0.0,
+                        atol=1e-12)
+        assert_allclose(col.estimate_flux_at_bottom('C', order=order), 0.0,
+                        atol=1e-12)
+
+    def test_steady_state_flux_matches_linear_profile(self):
+        """Steady diffusion with constant theta carries
+        D*theta*(C_top - C_bot)/L in at the top and out at the bottom."""
+        col = _solved_flux_column(
+            0.8, ('dirichlet', 1.0), ('dirichlet', 0.25), tend=3.0)
+        downward = 1.0 * 0.8 * (1.0 - 0.25) / 1.0
         for order in (1, 2, 3, 4):
-            assert_allclose(col.estimate_flux_at_top('C', order=order),
-                            expected_top[order])
-            assert_allclose(col.estimate_flux_at_bottom('C', order=order),
-                            expected_bottom[order])
-            # idx slicing must select the matching time columns.
-            assert_allclose(col.estimate_flux_at_top('C', idx=idx, order=order),
-                            expected_top[order][1:])
+            assert_allclose(col.estimate_flux_at_top('C', idx=-1, order=order),
+                            -downward, rtol=1e-9)
             assert_allclose(
-                col.estimate_flux_at_bottom('C', idx=idx, order=order),
-                expected_bottom[order][1:])
+                col.estimate_flux_at_bottom('C', idx=-1, order=order),
+                downward, rtol=1e-9)
 
-    def test_flux_estimators_match_prerefactor_snapshot_non_unit_dx(self):
-        """Same flux characterization at dx=0.5, so the /self.dx factor is
-        actually exercised (the dx=1.0 snapshot cannot catch a dropped or
-        misplaced dx). Snapshot captured from the refactored implementation."""
-        col = Column(length=3, dx=0.5, tend=0.2, dt=0.1, w=0.5)
+    def test_steady_state_flux_with_depth_varying_theta(self):
+        """Steady diffusion with theta(x) carries
+        D*(C_top - C_bot)/integral(dx/theta). The solved profile and the
+        stencils of order 2 to 4 reproduce it to O(dx**2)."""
+        col = Column(length=1, dx=0.05, tend=2.0, dt=0.0005, w=0)
         col.add_species(
-            theta=1, name='C', D=2.0, init_conc=0,
-            bc_top_value=0, bc_top_type='dirichlet',
-            bc_bot_value=0, bc_bot_type='dirichlet',
-            w=0.5, int_transport=False
+            theta=0.4 + 0.5 * np.exp(-col.x), name='C', D=1.2, init_conc=0,
+            bc_top_value=2.0, bc_top_type='dirichlet',
+            bc_bot_value=0.5, bc_bot_type='dirichlet'
         )
-        col.species['C']['theta'] = np.array(
-            [1.0, 0.9, 0.8, 0.85, 0.95, 0.7, 0.75])
-        col.species['C']['concentration'] = (
-            (np.arange(7)[:, None] + 1.0) + np.array([0.0, 0.5, 1.0])[None, :])
+        col.solve(verbose=False)
+        # integral of dx/(0.4 + 0.5*exp(-x)) from 0 to 1
+        resistance = (1.0 + np.log((0.4 + 0.5 * np.exp(-1.0)) / 0.9)) / 0.4
+        downward = 1.2 * (2.0 - 0.5) / resistance
+        for order in (2, 3, 4):
+            assert_allclose(col.estimate_flux_at_top('C', idx=-1, order=order),
+                            -downward, rtol=1e-3)
+            assert_allclose(
+                col.estimate_flux_at_bottom('C', idx=-1, order=order),
+                downward, rtol=1e-3)
 
-        expected_top = {
-            1: [2.3000000000000007, 1.8500000000000005, 1.4000000000000004],
-            2: [1.1000000000000023, 0.5000000000000027, -0.10000000000000142],
-            3: [1.033333333333336, 0.36666666666666714, -0.30000000000000193],
-            4: [3.2333333333333427, 2.7166666666666806, 2.2000000000000046],
-        }
-        expected_bottom = {
-            1: [1.625, 2.0124999999999993, 2.3999999999999986],
-            2: [8.625000000000004, 9.662500000000001, 10.7],
-            3: [11.624999999999995, 12.92916666666666, 14.233333333333334],
-            4: [13.824999999999996, 15.279166666666656, 16.73333333333332],
-        }
+    def test_flux_estimates_are_positive_out_of_the_column(self):
+        """A steady diffusive inflow of 0.5 through one end is reported as
+        -0.5 there and as +0.5 at the other end, where it leaves."""
+        inflow_top = _solved_flux_column(
+            0.8, ('flux', 0.5), ('dirichlet', 0.0), tend=8.0)
+        inflow_bottom = _solved_flux_column(
+            0.8, ('dirichlet', 0.0), ('flux', 0.5), tend=8.0)
         for order in (1, 2, 3, 4):
-            assert_allclose(col.estimate_flux_at_top('C', order=order),
-                            expected_top[order])
-            assert_allclose(col.estimate_flux_at_bottom('C', order=order),
-                            expected_bottom[order])
+            kwargs = dict(idx=-1, order=order)
+            assert_allclose(inflow_top.estimate_flux_at_top('C', **kwargs),
+                            -0.5, rtol=1e-6)
+            assert_allclose(inflow_top.estimate_flux_at_bottom('C', **kwargs),
+                            0.5, rtol=1e-6)
+            assert_allclose(
+                inflow_bottom.estimate_flux_at_bottom('C', **kwargs),
+                -0.5, rtol=1e-6)
+            assert_allclose(inflow_bottom.estimate_flux_at_top('C', **kwargs),
+                            0.5, rtol=1e-6)
+
+    def test_flux_estimators_index_time_and_use_boundary_w(self):
+        """An array w contributes its boundary value at every stored time,
+        also when the grid and the time axis have the same length."""
+        col, scale = _flux_profile_column(
+            3.0, 0.5, np.ones_like, lambda x: 1.0 + x, D=1.0, n_times=7)
+        assert col.N == col.time.size == 7
+        col.species['C']['w'] = np.linspace(0.5, 1.5, col.N)
+        top = (1.0 - 0.5 * 1.0) * scale      # theta*(D*dC/dx - w[0]*C[0])
+        bottom = (-1.0 + 1.5 * 4.0) * scale  # theta*(-D*dC/dx + w[-1]*C[-1])
+        assert_allclose(col.estimate_flux_at_top('C', order=2), top,
+                        rtol=1e-12)
+        assert_allclose(col.estimate_flux_at_bottom('C', order=2), bottom,
+                        rtol=1e-12)
+        last = col.estimate_flux_at_top('C', idx=-1, order=2)
+        assert np.ndim(last) == 0
+        assert_allclose(last, top[-1], rtol=1e-12)
+        assert_allclose(col.estimate_flux_at_top('C', idx=[0, 2], order=2),
+                        top[[0, 2]], rtol=1e-12)
+        mask = np.arange(7) % 3 == 0
+        assert_allclose(col.estimate_flux_at_top('C', idx=mask, order=2),
+                        top[mask], rtol=1e-12)
+        col.species['C']['w'] = [0.5, 1.5]
+        with pytest.raises(ValueError):
+            col.estimate_flux_at_top('C', order=2)
 
 
 class TestColumnAcidBase:

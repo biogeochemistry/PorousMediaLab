@@ -125,8 +125,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Breaking (SemVer major).** Metric formulas, species registration rules,
   calibration validation, the default random stream, HDF5 string loading,
-  the `Column` equilibrium ordering, and advective transport at flux
-  boundaries change as described below.
+  the `Column` equilibrium ordering, advective transport at flux boundaries,
+  and the `Column` boundary flux estimates change as described below.
 - **Advective transport at flux boundaries.** With any nonzero velocity,
   nonzero `'flux'`/`'neumann'` values at either boundary produce different
   results. Earlier releases scaled the forcing by `1 - w*dx/(2D)`, reversing
@@ -147,6 +147,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   half step applies acid-base speciation and defers Henry partitioning until
   after the first transport step. An invalid Henry constant raises
   `ValueError` when the equilibrium is registered.
+- **Column flux estimates:** `estimate_flux_at_top` and
+  `estimate_flux_at_bottom` evaluate a one-sided derivative at the boundary
+  node and use it in the outward diffusive plus advective flux, with `theta`
+  and `w` taken at that node. Previously the methods differentiated `theta*C`
+  and orders 2 to 4 evaluated the derivative one node inside the column.
+  Results change for profiles with curvature near the boundary and for
+  depth-varying `theta`. Positive values still leave the column. `order` must
+  be an integer from 1 to 4.
+  Booleans and floats raise `ValueError`. A grid with fewer than `order + 1`
+  nodes raises `ValueError` instead of `IndexError`, and a grid with exactly
+  `order + 1` nodes is now accepted. An array `w` uses its boundary value.
+  The estimate uses stored profiles after reactions and equilibrium and can
+  differ from the flux through the boundary during transport. With kinetic
+  reactions, reduce `dt` along with `dx` to limit the splitting error.
 - **HDF5 string loading:** `saver.load_dict_from_hdf5()` returns `str` for
   UTF-8 string datasets, such as the `rates` and `parameters` entries of
   result files. Previously it returned `bytes` under h5py 3. Remove
