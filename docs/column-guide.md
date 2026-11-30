@@ -161,7 +161,11 @@ column.plot_times('O2', [0.1, 0.5, 1.0])  # Times
 
 ## Flux Estimation
 
-Estimate diffusive + advective flux at boundaries:
+`estimate_flux_at_top` and `estimate_flux_at_bottom` return the diffusive plus
+advective flux `J = theta*(-D*dC/dx + w*C)` at the boundary node, signed
+positive **out of the column**: `-J` at the top (upward) and `J` at the bottom
+(downward). Inflow is negative. `theta` and `w` are the values at the boundary
+node. The unit is concentration × length / time per unit bulk area.
 
 ```python
 # Flux at top boundary over time
@@ -173,9 +177,25 @@ flux_bot = column.estimate_flux_at_bottom('O2')
 # With specific time indices
 flux_top_subset = column.estimate_flux_at_top('O2', idx=slice(0, 100))
 
-# Higher order accuracy (default is 4)
+# Last stored time only (returns one value)
+flux_top_last = column.estimate_flux_at_top('O2', idx=-1)
+
+# Lower order derivative (default is 4)
 flux_top = column.estimate_flux_at_top('O2', order=2)
 ```
+
+The derivative is a one-sided difference over the `order + 1` nodes next to
+the boundary (`order` 1 to 4, default 4), so the grid needs at least
+`order + 1` nodes. It assumes that the profile and `theta` are smooth across
+these nodes. A porosity step between two of them, or a front thinner than
+about three cells, can bias every order by tens of percent. Reduce `dx` until
+such features lie outside the stencil.
+
+The estimate uses the stored profile, which is the state after reactions and
+equilibrium. In a column with reactions or equilibrium it can differ from the
+flux that the transport step moved across the boundary, and it need not be
+zero at a zero-flux boundary. With kinetic reactions the difference is
+proportional to `dt/dx`, so reduce the time step together with `dx`.
 
 ## Saving and Loading Profiles
 

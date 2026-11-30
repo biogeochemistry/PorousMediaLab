@@ -9,21 +9,16 @@ from porousmedialab.lab import Lab, build_regular_grid
 from porousmedialab.plotting_mixins import ColumnPlottingMixin
 
 
-# Finite-difference flux stencils keyed by derivative order. Each entry is
-# (indices, coefficients, divisor) for the diffusive term. Top and bottom share
-# the coefficients/divisor but mirror the index map; order 1 uses an irregular
-# stencil that skips the first interior point.
-_FLUX_STENCIL_TOP = {
-    4: ((1, 2, 3, 4, 5), (-25, 48, -36, 16, -3), 12),
-    3: ((1, 2, 3, 4), (-11, 18, -9, 2), 6),
-    2: ((1, 2, 3), (-3, 4, -1), 2),
-    1: ((0, 2), (-1, 1), 2),
-}
-_FLUX_STENCIL_BOTTOM = {
-    4: ((-2, -3, -4, -5, -6), (-25, 48, -36, 16, -3), 12),
-    3: ((-2, -3, -4, -5), (-11, 18, -9, 2), 6),
-    2: ((-2, -3, -4), (-3, 4, -1), 2),
-    1: ((-1, -3), (-1, 1), 2),
+# One-sided first-derivative stencils at a boundary node, keyed by accuracy
+# order: (coefficients, divisor). Coefficient k multiplies the k-th node
+# counted inward from the boundary, so the weighted sum divided by
+# divisor * dx is dC/dx at the top and -dC/dx at the bottom. Order p is exact
+# for polynomials of degree p and needs p + 1 nodes.
+_FLUX_STENCILS = {
+    1: ((-1, 1), 1),
+    2: ((-3, 4, -1), 2),
+    3: ((-11, 18, -9, 2), 6),
+    4: ((-25, 48, -36, 16, -3), 12),
 }
 
 
@@ -400,41 +395,60 @@ class Column(ColumnPlottingMixin, Lab):
                          "phase volume fractions from species theta")
 
     def _estimate_flux(self, elem, idx, order, at_top):
-        """Finite-difference flux estimator shared by the top and bottom BCs.
+        """Return the outward boundary flux of the stored profile.
 
-        ``estimate_flux_at_top`` and ``estimate_flux_at_bottom`` differ only in
-        the stencil index map and the sign of the advective term, so both
-        delegate here. The diffusive sum keeps the original scalar
-        multiply / left-to-right addition order to avoid floating-point drift.
+        The flux is theta_b * (D * dC/dn -/+ w_b * C_b), where b is the
+        boundary node and dC/dn is a one-sided difference along the inward
+        direction, anchored at b.
         """
-        C = self.species[elem]['concentration']
-        D = self.species[elem]['D']
-        theta = self.species[elem]['theta']
-        w = self.species[elem]['w']
-
-        stencils = _FLUX_STENCIL_TOP if at_top else _FLUX_STENCIL_BOTTOM
-        if order not in stencils:
-            raise ValueError("order must be one of 1, 2, 3, or 4")
-        indices, coeffs, divisor = stencils[order]
-        bc_index, advective_sign = (0, -1) if at_top else (-1, 1)
-
-        diffusive = D * sum(
-            coeff * theta[k] * C[k, idx]
-            for coeff, k in zip(coeffs, indices)) / self.dx / divisor
-        advective = theta[bc_index] * w * C[bc_index, idx]
-        return diffusive + advective_sign * advective
+        species = self.species[elem]
+        if (isinstance(order, bool) or not isinstance(order, (int, np.integer))
+                or order not in _FLUX_STENCILS):
+            raise ValueError(
+                f"order must be one of 1, 2, 3, or 4, got {order!r}")
+        if self.N <= order:
+            raise ValueError(
+                f"order={order} needs at least {order + 1} grid nodes, "
+                f"the column has {self.N}")
+        C, theta = species['concentration'], species['theta']
+        coeffs, divisor = _FLUX_STENCILS[order]
+        node, step, advective_sign = (0, 1, -1) if at_top else (-1, -1, 1)
+        gradient = sum(coeff * C[node + step * k, idx]
+                       for k, coeff in enumerate(coeffs)) / (divisor * self.dx)
+        # w is a scalar or a per-node array, as in the transport matrices.
+        w_node = np.broadcast_to(species['w'], theta.shape)[node]
+        return (theta[node] * species['D'] * gradient
+                + advective_sign * theta[node] * w_node * C[node, idx])
 
     def estimate_flux_at_top(self, elem, idx=slice(None, None, None), order=4):
-        """
-        Function estimates flux at the top BC
+        """Estimate the flux leaving the column through the top boundary.
+
+        Returns -J(0) with J = theta * (-D * dC/dx + w * C), the diffusive
+        plus advective flux, positive in +x (downward). Positive values leave
+        the column (upward) and inflow is negative. theta and w are the values
+        at node 0. dC/dx is a one-sided finite difference of the stored
+        profile over the order + 1 nodes next to the boundary. Units:
+        concentration * length / time, per unit bulk area.
+
+        Reactions and equilibrium can change the stored profile and make
+        the estimate differ from the flux through the boundary during
+        transport. With kinetic reactions, reduce dt along with dx to limit
+        the splitting error.
 
         Args:
-            elem (TYPE): name of the element
-            order (int, optional): order of the Derivative
+            elem (str): name of the species
+            idx (int, slice or array): index into the time axis of the
+                stored concentrations (default: all stored times)
+            order (int): accuracy order of the derivative, 1 to 4
+                (default: 4)
 
         Returns:
-            TYPE: estimated flux in time
+            numpy scalar or array with the shape of concentration[0, idx]
 
+        Raises:
+            KeyError: elem is not a registered species.
+            ValueError: order is not an integer from 1 to 4, or the grid has
+                fewer than order + 1 nodes.
         """
         return self._estimate_flux(elem, idx, order, at_top=True)
 
@@ -442,15 +456,12 @@ class Column(ColumnPlottingMixin, Lab):
                                 elem,
                                 idx=slice(None, None, None),
                                 order=4):
-        """
-        Function estimates flux at the bottom BC
+        """Estimate the flux leaving the column through the bottom boundary.
 
-        Args:
-            elem (TYPE): name of the element
-            order (int, optional): order of the Derivative
-
-        Returns:
-            TYPE: estimated flux in time
-
+        Returns J(L) with J = theta * (-D * dC/dx + w * C), the diffusive
+        plus advective flux, positive in +x (downward). Positive values leave
+        the column (downward) and inflow is negative. theta and w are the
+        values at the last node. See estimate_flux_at_top for the derivative,
+        the units, the arguments and the errors.
         """
         return self._estimate_flux(elem, idx, order, at_top=False)
