@@ -45,7 +45,9 @@ class Column(ColumnPlottingMixin, Lab):
     in porous media"""
 
     def __init__(self, length, dx, tend, dt, w=0, ode_method='scipy',
-                 numexpr_threads=None, *, tstart=0, splitting='lie'):
+                 numexpr_threads=None, *, tstart=0, splitting='lie',
+                 rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
+                 scipy_method='LSODA', non_negative_rates=True):
         """ initializing the domain of the column model
 
         Arguments:
@@ -67,6 +69,15 @@ class Column(ColumnPlottingMixin, Lab):
                 take effect one step earlier than with 'lie'. The 'rk4' and
                 'butcher5' solvers store the mean of the two half-step rates
                 in rates and estimated_rates.
+            rtol {float} -- relative tolerance of the 'scipy' and
+                'scipy_sequential' reaction solvers (default: {1e-3})
+            atol {float} -- absolute tolerance of the same solvers, in
+                concentration units (default: {1e-6})
+            scipy_method {str} -- solve_ivp method of ode_method='scipy':
+                'LSODA' (default), 'BDF', 'Radau', 'RK45', 'RK23' or
+                'DOP853'. 'scipy_sequential' supports 'LSODA' only.
+            non_negative_rates {bool} -- True (default) sets negative rate
+                values to zero. False keeps them, for reversible kinetics.
         """
         self.splitting = splitting
         if numexpr_threads is not None:
@@ -75,13 +86,17 @@ class Column(ColumnPlottingMixin, Lab):
                     f"numexpr_threads must be positive, got {numexpr_threads}"
                 )
             ne.set_num_threads(numexpr_threads)
-        super().__init__(tend, dt, tstart=tstart)
+        super().__init__(tend, dt, tstart=tstart, rtol=rtol, atol=atol,
+                         scipy_method=scipy_method,
+                         non_negative_rates=non_negative_rates)
         self.x = build_regular_grid(0, length, dx, "space")
         self.N = self.x.size
         self.length = length
         self.dx = dx
         self.w = w
         self.ode_method = ode_method
+        if ode_method == 'scipy_sequential':
+            self._check_sequential_method()
 
     @property
     def splitting(self):

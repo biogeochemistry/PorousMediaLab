@@ -2,6 +2,7 @@
 pH equlibrium simulations
 """
 import numpy as np
+import porousmedialab.desolver as desolver
 import porousmedialab.phcalc as phcalc
 from porousmedialab.dotdict import DotDict
 from porousmedialab.lab import Lab
@@ -23,18 +24,33 @@ class Batch(BatchPlottingMixin, Lab):
         plot_rates (TYPE): Description
     """
 
-    def __init__(self, tend, dt, ode_method='scipy', *, tstart=0):
-        """Summary
+    def __init__(self, tend, dt, ode_method='scipy', *, tstart=0,
+                 rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
+                 scipy_method='LSODA', non_negative_rates=True):
+        """Initialize a closed reactor without spatial transport.
 
         Args:
-            tend (TYPE): Description
-            dt (TYPE): Description
+            tend (float): end time of the simulation
+            dt (float): timestep
             ode_method (str): ODE solver method
             tstart (float): start time of the simulation (default: 0)
+            rtol (float): relative tolerance of the 'scipy' and
+                'scipy_sequential' solvers (default: 1e-3)
+            atol (float): absolute tolerance of the same solvers, in
+                concentration units (default: 1e-6)
+            scipy_method (str): solve_ivp method of ode_method='scipy'.
+                Choices are 'LSODA' (default), 'BDF', 'Radau', 'RK45', 'RK23'
+                and 'DOP853'. 'scipy_sequential' supports 'LSODA' only.
+            non_negative_rates (bool): True (default) sets negative rate
+                values to zero. False keeps them for reversible kinetics.
         """
-        super().__init__(tend, dt, tstart=tstart)
+        super().__init__(tend, dt, tstart=tstart, rtol=rtol, atol=atol,
+                         scipy_method=scipy_method,
+                         non_negative_rates=non_negative_rates)
         self.N = 1
         self.ode_method = ode_method
+        if ode_method == 'scipy_sequential':
+            self._check_sequential_method()
 
     def add_species(self, name, init_conc, allow_negative=False):
         """Register a chemical species in the batch model.
