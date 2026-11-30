@@ -20,6 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks the discrete water balance.
 - `vg.storageFun` evaluates total water storage, the antiderivative of
   `vg.CFun`. `RichardsConvergenceError` reports substep failures.
+- `Column(splitting='strang')` integrates the reactions over half steps
+  before and after each transport step. Transport with kinetics is then
+  second order in time. Coupling through Henry or acid-base equilibrium
+  stays first order. The default `'lie'` keeps one reaction step.
+  Boundary values assigned directly to a species take effect one step
+  earlier under `'strang'` than under `'lie'`. With `'strang'`, the
+  `'rk4'` and `'butcher5'` solvers store the mean of the two half-step
+  rates in `rates` and `estimated_rates`.
+- `add_partition_equilibrium` and `henry_equilibrium` accept a keyword-only
+  `gas_water_ratio` for `Batch`: the volume of the gas or sorbed phase per
+  volume of water. `equilibriumsolver.solve_partition_equilibrium`
+  partitions two phases with given volume fractions.
 
 ### Fixed
 - Calibration scores matched observation pairs at every registered depth,
@@ -28,6 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Black-box search handles zero objective values, small sample sizes, and
   singular fits. It bounds optimizer retries and reuses the batch executor.
 - Column simulations preserve the initial pH profile at the first time step.
+- Henry and partition equilibria conserve the bulk mass
+  `theta_aq*C_aq + theta_gas*C_gas`. `Column` takes the volume fractions from
+  species `theta`. Results change where the two `theta` differ.
+- `Column` stores species with `int_transport=False` at every time step.
+  Henry and acid-base steps previously read zeros for these species in
+  columns with and without reactions.
+- `Column.change_boundary_conditions` no longer overwrites the boundary
+  values of the previous stored time step.
 - `phcalc` accepts NumPy scalars and zero-dimensional arrays as scalar inputs.
 - The pH solver accounts for trace charged species in solutions dominated by
   neutral species, such as concentrated weak bases and zwitterions.
@@ -76,8 +96,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Breaking (SemVer major).** Metric formulas, species registration rules,
-  calibration validation, the default random stream, and HDF5 string loading
-  change as described below.
+  calibration validation, the default random stream, HDF5 string loading,
+  and the `Column` equilibrium ordering change as described below.
+- **Column equilibrium ordering:** `Column` applies Henry partitioning
+  followed by acid-base speciation after the reaction step, as in `Batch`.
+  Stored results change for columns that combine reactions with either
+  equilibrium. Stored values at Dirichlet nodes also change for Henry pairs
+  in reaction-free columns. For species in either equilibrium, transport
+  enforces the prescribed Dirichlet values, and storage records the resulting
+  equilibrium concentrations. Reaction integration passes the reacted
+  boundary concentrations to the next equilibrium step. The initial Strang
+  half step applies acid-base speciation and defers Henry partitioning until
+  after the first transport step. An invalid Henry constant raises
+  `ValueError` when the equilibrium is registered.
 - **HDF5 string loading:** `saver.load_dict_from_hdf5()` returns `str` for
   UTF-8 string datasets, such as the `rates` and `parameters` entries of
   result files. Previously it returned `bytes` under h5py 3. Remove

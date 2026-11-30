@@ -151,6 +151,9 @@ batch.add_species(name='CO2_gas', init_conc=0)
 
 # Set Henry equilibrium (Hcc is dimensionless Henry constant)
 batch.henry_equilibrium(aq='CO2_aq', gas='CO2_gas', Hcc=0.83)
+
+# For a headspace whose volume is 25% of the water volume, use this call instead:
+# batch.henry_equilibrium(aq='CO2_aq', gas='CO2_gas', Hcc=0.83, gas_water_ratio=0.25)
 ```
 
 ## Advanced: Acid-Base Equilibrium

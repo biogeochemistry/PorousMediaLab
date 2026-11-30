@@ -405,5 +405,8 @@ def test_later_depth_failure_keeps_reaction_history_unwritten(monkeypatch):
     with pytest.raises(desolver.ODESolverError, match="second depth failed"):
         column.solve(verbose=False)
 
-    assert_allclose(column.species['A']['concentration'], history_before)
-    assert_allclose(column.profiles['A'], history_before[:, 0])
+    # No depth holds an integrated value. The failed step keeps the input profile.
+    input_profile = history_before[:, 0]
+    assert_allclose(column.species['A']['concentration'],
+                    np.repeat(input_profile[:, None], 2, axis=1))
+    assert_allclose(column.profiles['A'], input_profile)

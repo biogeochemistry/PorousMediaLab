@@ -45,7 +45,7 @@ class Column(ColumnPlottingMixin, Lab):
     in porous media"""
 
     def __init__(self, length, dx, tend, dt, w=0, ode_method='scipy',
-                 numexpr_threads=None, *, tstart=0):
+                 numexpr_threads=None, *, tstart=0, splitting='lie'):
         """ initializing the domain of the column model
 
         Arguments:
@@ -59,7 +59,16 @@ class Column(ColumnPlottingMixin, Lab):
             ode_method {str} -- method to solve ode (default: {'scipy'})
             numexpr_threads {int} -- optional numexpr thread count
             tstart {float} -- start time of the simulation (default: {0})
+            splitting {str} -- 'lie' (default) applies equilibrium after
+                transport and after the reaction step. 'strang' uses half
+                reaction steps around transport and is second order in time
+                for transport with kinetics alone. With 'strang', directly
+                assigned boundary values (such as species['A'].bc_top_value)
+                take effect one step earlier than with 'lie'. The 'rk4' and
+                'butcher5' solvers store the mean of the two half-step rates
+                in rates and estimated_rates.
         """
+        self.splitting = splitting
         if numexpr_threads is not None:
             if numexpr_threads <= 0:
                 raise ValueError(
@@ -73,6 +82,17 @@ class Column(ColumnPlottingMixin, Lab):
         self.dx = dx
         self.w = w
         self.ode_method = ode_method
+
+    @property
+    def splitting(self):
+        """Operator splitting scheme for transport and reactions."""
+        return self._splitting
+
+    @splitting.setter
+    def splitting(self, value):
+        if not isinstance(value, str) or value not in ('lie', 'strang'):
+            raise ValueError(f"splitting must be 'lie' or 'strang', got {value!r}")
+        self._splitting = value
 
     def add_species(self,
                     theta,
@@ -182,7 +202,10 @@ class Column(ColumnPlottingMixin, Lab):
             self.species[element].bc_bot_type = bc_bot_type.lower()
             self.species[element].bc_bot_value = bc_bot_value
             self.template_AL_AR(element)
-            self.update_matrices_due_to_bc(element, i)
+            if self.splitting == 'strang':
+                self._refresh_transport_after_reaction(element, i)
+            else:
+                self.update_matrices_due_to_bc(element, i)
 
     def template_AL_AR(self, element):
         """creates the templates of matrices for linear algebra solutions
@@ -209,17 +232,16 @@ class Column(ColumnPlottingMixin, Lab):
             element {str} -- name of the element
             i {int} -- number of the step
         """
-        self.profiles[element], self.species[
-            element]['B'] = desolver.update_matrices_due_to_bc(
-                self.species[element]['AR'], self.profiles[element],
-                self.species[element]['theta'], self.species[element]['D'],
-                self.species[element]['w'],
-                self.species[element]['bc_top_type'],
-                self.species[element]['bc_top_value'],
-                self.species[element]['bc_bot_type'],
-                self.species[element]['bc_bot_value'], self.dt, self.dx, self.N)
+        species = self.species[element]
+        # Dirichlet conditions modify the profile. It may be a view of history.
+        profile, species['B'] = desolver.update_matrices_due_to_bc(
+            species['AR'], self.profiles[element].copy(), species['theta'],
+            species['D'], species['w'], species['bc_top_type'],
+            species['bc_top_value'], species['bc_bot_type'],
+            species['bc_bot_value'], self.dt, self.dx, self.N)
 
-        self.species[element]['concentration'][:, i] = self.profiles[element]
+        self.profiles[element] = profile
+        species['concentration'][:, i] = profile
 
     def _update_transport_rhs(self, element):
         """Rebuild the transport right-hand side without changing concentrations."""
@@ -266,27 +288,26 @@ class Column(ColumnPlottingMixin, Lab):
             _is_zero_dcdt(expression) for expression in self.dcdt.values())
 
     def integrate_one_timestep(self, i):
+        """Advance one step and apply equilibrium to the stored result."""
         if i < 2:
             self.pre_run_methods()
+        reacting = self._has_reactions()
+        if reacting and self.splitting == 'strang':
+            self._strang_step(i)
+            return
         self.transport_integrate(i)
-        if self.henry_law_equations:
-            self.henry_equilibrium_integrate(i)
-        if self.acid_base_components:
-            self.acid_base_equilibrium_solve(i)
-        if self._has_reactions():
-            if self.ode_method == 'scipy':
-                self.reactions_integrate_vectorized(i)  # Use vectorized by default
-            elif self.ode_method == 'scipy_sequential':
-                self.reactions_integrate_scipy(i)  # Keep for backward compat
-            else:
-                self.reactions_integrate(i)
+        self._equilibrate(i)
+        if reacting:
+            self._integrate_reactions(i)
+            self._equilibrate(i)
 
     def transport_integrate(self, i):
-        """ Integrates transport equations
-        """
-        for element in self.species:
-            if self.species[element]['int_transport']:
+        """Integrate transport and carry immobile species into this step."""
+        for element, species in self.species.items():
+            if species['int_transport']:
                 self.transport_integrate_one_element(element, i)
+            else:
+                species['concentration'][:, i] = self.profiles[element]
 
     def transport_integrate_one_element(self, element, i):
         # Reuse the cached LU factorization of AL (see template_AL_AR) instead of
@@ -295,6 +316,63 @@ class Column(ColumnPlottingMixin, Lab):
             self.species[element]['B'])
         self.species[element]['concentration'][:, i] = self.profiles[element]
         self.update_matrices_due_to_bc(element, i)
+
+    def _equilibrate(self, i, *, henry=True):
+        """Apply Henry partitioning followed by acid-base speciation."""
+        if henry and self.henry_law_equations:
+            self.henry_equilibrium_integrate(i)
+        if self.acid_base_components:
+            self.acid_base_equilibrium_solve(i)
+
+    def _integrate_reactions(self, i):
+        if self.ode_method == 'scipy':
+            self.reactions_integrate_vectorized(i)
+        elif self.ode_method == 'scipy_sequential':
+            self.reactions_integrate_scipy(i)
+        else:
+            self.reactions_integrate(i)
+
+    def _strang_step(self, i):
+        """Use two half reaction steps around one full transport step."""
+        self._half_reaction_step(i, initial=(i == 1))
+        first_half = [rate.copy() for rate in self._reaction_rate_columns(i)]
+        self.transport_integrate(i)
+        self._equilibrate(i)
+        self._half_reaction_step(i)
+        # Store the average reaction rate over the full step.
+        for rate, first in zip(self._reaction_rate_columns(i), first_half):
+            rate += first
+            rate /= 2
+
+    def _half_reaction_step(self, i, *, initial=False):
+        """Integrate half a reaction step and restore equilibrium."""
+        dt = self.dt
+        self.dt = dt / 2
+        try:
+            self._integrate_reactions(i)
+        finally:
+            self.dt = dt
+        # Reaction integration refreshed the transport RHS with the half step.
+        for element, species in self.species.items():
+            if species['int_transport']:
+                self._update_transport_rhs(element)
+        # Defer the initial Henry partitioning until after the first transport step.
+        self._equilibrate(i, henry=not initial)
+
+    def _reaction_rate_columns(self, i):
+        """Return views of the rate columns the explicit solvers write."""
+        if self.ode_method in ('scipy', 'scipy_sequential'):
+            return []
+        return ([species['rates'][:, i] for species in self.species.values()]
+                + [rate[:, i - 1] for rate in self.estimated_rates.values()])
+
+    def _phase_fractions(self, eq):
+        """Return the species theta arrays for a partition equation."""
+        return self.species[eq['aq']]['theta'], self.species[eq['gas']]['theta']
+
+    def _validate_gas_water_ratio(self, ratio):
+        raise ValueError("gas_water_ratio applies to Batch; Column takes the "
+                         "phase volume fractions from species theta")
 
     def _estimate_flux(self, elem, idx, order, at_top):
         """Finite-difference flux estimator shared by the top and bottom BCs.
