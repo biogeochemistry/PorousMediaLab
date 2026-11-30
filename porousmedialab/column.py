@@ -124,15 +124,25 @@ class Column(ColumnPlottingMixin, Lab):
         """add chemical compund to the column model with boundary
         conditions
 
+        A 'neumann' or 'flux' inlet (top w > 0 or bottom w < 0) can grow
+        spuriously at cell Pe = |w|*dx/D > 2 with a Dirichlet or closed
+        outlet. Use 'danckwerts' for inlets.
+
         Arguments:
             theta {numpy.array} -- porosity or 1 minus porosity
             name {str} -- name of the element. 'TIME' is reserved by the solver.
             D {float} -- total diffusion
             init_conc {float or numpy.array} -- initial concentration
-            bc_top_value {float} -- top boundary value
+            bc_top_value {float} -- concentration for 'dirichlet'/'constant',
+                inward diffusive flux (-theta*D*dC/dx) for 'neumann'/'flux',
+                or inward total flux (-theta*D*dC/dx + theta*w*C) for
+                'danckwerts'/'total_flux'. Depth x increases downward.
             bc_top_type {str or None} -- top boundary type. None is valid
                 only with int_transport=False.
-            bc_bot_value {float} -- bottom boundary value
+            bc_bot_value {float} -- concentration or inward flux as above.
+                Inward flux at the bottom is positive upward. Zero Neumann
+                flux allows advective exchange. Zero Danckwerts flux closes
+                the boundary.
             bc_bot_type {str or None} -- bottom boundary type. None is valid
                 only with int_transport=False.
 

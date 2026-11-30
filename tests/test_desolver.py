@@ -4,6 +4,8 @@ import pytest
 import numpy as np
 from numpy.testing import assert_allclose
 from scipy.sparse import issparse, spdiags
+from scipy.sparse.linalg import spsolve
+from scipy.special import erfc, erfcx
 
 from porousmedialab.desolver import (
     create_template_AL_AR,
@@ -350,8 +352,9 @@ class TestConservativeVariablePorosity:
         errors = np.asarray(errors)
         assert np.all(np.log2(errors[:-1] / errors[1:]) > 1.9)
 
-    @pytest.mark.parametrize('top,bot', boundary_pairs)
-    @pytest.mark.parametrize('w', [0.0, 0.7])
+    @pytest.mark.parametrize('top,bot,w', [
+        (top, bot, 0.0) for top, bot in boundary_pairs
+    ] + [('dirichlet', 'dirichlet', 0.7)])
     def test_constant_porosity_matrices_match_legacy_formula(self, top, bot, w):
         n, diffusion, dt, dx = 9, 1.3, 0.004, 0.2
         phi = np.full(n, 0.37)
@@ -385,6 +388,217 @@ class TestConservativeVariablePorosity:
             bc_top=1.0, bc_bot=1.0, w=0.35 / phi
         )
         assert_allclose(concentration, 1.0, rtol=0, atol=1e-12)
+
+
+ADVECTIVE_FLUX_PAIRS = [
+    ('danckwerts', 'danckwerts'), ('neumann', 'neumann'),
+    ('danckwerts', 'neumann'), ('neumann', 'danckwerts'),
+]
+POROSITY_PROFILES = {
+    'constant': lambda x: np.full_like(x, 0.6),
+    'compaction': lambda x: 0.3 + 0.6 * np.exp(-x / 3),
+}
+
+
+def _cell_widths(n, dx):
+    h = np.full(n, dx)
+    h[[0, -1]] /= 2
+    return h
+
+
+def _transport_history(phi, D, w, top, g_top, bot, g_bot, dt, dx, c0, steps):
+    n = phi.size
+    AL, AR = create_template_AL_AR(phi, D, w, top, bot, dt, dx, n)
+    lu = factorize_transport_matrix(AL)
+    c = np.array(c0, dtype=float)
+    history = [c.copy()]
+    for _ in range(steps):
+        c, B = update_matrices_due_to_bc(AR, c, phi, D, w, top, g_top, bot, g_bot, dt, dx, n)
+        c = lu.solve(B)
+        history.append(c.copy())
+    return np.array(history).T
+
+
+def _steady_transport(phi, D, w, top, g_top, bot, g_bot, dx):
+    """Solve AL c = AR c + forcing directly (dt cancels)."""
+    n = phi.size
+    AL, AR = create_template_AL_AR(phi, D, w, top, bot, 1.0, dx, n)
+    _, forcing = update_matrices_due_to_bc(
+        AR * 0, np.zeros(n), phi, D, w, top, g_top, bot, g_bot, 1.0, dx, n)
+    K = (AL - AR).tolil()
+    for kind, node, value in ((top, 0, g_top), (bot, -1, g_bot)):
+        if kind == 'dirichlet':
+            K[node, :] = 0
+            K[node, node] = 1
+            forcing[node] = value
+    return spsolve(K.tocsr(), forcing)
+
+
+class TestAdvectiveFluxBoundaries:
+
+    @pytest.mark.parametrize('w,kind,reference', [
+        pytest.param(0.0, 'danckwerts', 'neumann', id='zero-advection'),
+        (0.7, 'flux', 'neumann'),
+        (0.7, 'total_flux', 'danckwerts'),
+        (0.7, 'DANCKWERTS', 'danckwerts'),
+    ])
+    def test_equivalent_flux_conditions(self, w, kind, reference):
+        x = np.linspace(0, 4, 17)
+        phi = POROSITY_PROFILES['compaction'](x)
+        systems = []
+        for boundary in (kind, reference):
+            AL, AR = create_template_AL_AR(
+                phi, 1.3, w, boundary, boundary, 0.01, 0.25, x.size
+            )
+            _, B = update_matrices_due_to_bc(
+                AR, np.cos(x), phi, 1.3, w, boundary, 0.3, boundary, -0.1, 0.01, 0.25, x.size
+            )
+            systems.append((AL.toarray(), AR.toarray(), B))
+        for actual, expected in zip(*systems):
+            np.testing.assert_array_equal(actual, expected)
+
+    @pytest.mark.parametrize('w_scale', [0.7, -0.7, 8.0])
+    @pytest.mark.parametrize('theta', sorted(POROSITY_PROFILES))
+    def test_closed_danckwerts_weighted_column_sums(self, theta, w_scale):
+        x = np.linspace(0, 4, 17)
+        phi = POROSITY_PROFILES[theta](x)
+        w = w_scale * (1 + 0.5 * np.sin(3 * x))
+        AL, AR = create_template_AL_AR(phi, 1.0, w, 'danckwerts', 'danckwerts', 0.01, 0.25, 17)
+        h = _cell_widths(17, 0.25)
+        assert_allclose(h @ AL.toarray(), h * phi, rtol=0, atol=1e-14)
+        assert_allclose(h @ AR.toarray(), h * phi, rtol=0, atol=1e-14)
+
+    @pytest.mark.parametrize('top,bot', ADVECTIVE_FLUX_PAIRS)
+    @pytest.mark.parametrize('peclet', [0.5, 2.5, -2.5])
+    @pytest.mark.parametrize('theta,n,steps', [
+        ('constant', 41, 200), ('compaction', 41, 200), ('compaction', 2, 50),
+    ])
+    def test_discrete_mass_identity(self, theta, n, steps, peclet, top, bot):
+        dx, dt, D = 0.25, 0.01, 1.0
+        x = np.arange(n) * dx
+        phi = POROSITY_PROFILES[theta](x)
+        w = peclet * D / dx * (1 + 0.3 * np.sin(x))
+        g_top, g_bot = 0.3, -0.1
+        C = _transport_history(phi, D, w, top, g_top, bot, g_bot, dt, dx, 1 + np.cos(x) ** 2, steps)
+        mass = (_cell_widths(n, dx) * phi) @ C
+        influx = np.full(steps, g_top + g_bot)
+        if top == 'neumann':
+            influx += phi[0] * w[0] * (C[0, 1:] + C[0, :-1]) / 2
+        if bot == 'neumann':
+            influx -= phi[-1] * w[-1] * (C[-1, 1:] + C[-1, :-1]) / 2
+        assert_allclose(np.diff(mass), dt * influx, rtol=0, atol=1e-12 * mass[0])
+
+    @pytest.mark.parametrize('peclet', [0.5, 2.5, -2.5])
+    def test_open_neumann_boundaries_pass_a_uniform_profile(self, peclet):
+        x = np.linspace(0, 10, 41)
+        phi = POROSITY_PROFILES['compaction'](x)
+        w = peclet / 0.25 / phi * phi[0]          # constant theta*w
+        C = _transport_history(phi, 1.0, w, 'neumann', 0.0, 'neumann', 0.0, 0.01, 0.25, np.ones(41), 500)
+        assert_allclose(C[:, -1], 1.0, rtol=0, atol=1e-12)
+
+    @pytest.mark.parametrize('peclet', [0.03, 1.25, 12.5])
+    def test_danckwerts_inlet_with_neumann_outlet_has_a_uniform_steady_state(self, peclet):
+        dx, theta, D, g = 0.25, 0.8, 1.0, 10.0
+        w = peclet * D / dx
+        c = _steady_transport(np.full(41, theta), D, w, 'danckwerts', g, 'neumann', 0.0, dx)
+        assert_allclose(c, g / (theta * w), rtol=1e-10)
+
+    @pytest.mark.parametrize('kind,w', [('danckwerts', 0.5), ('danckwerts', -0.5),
+                                        ('neumann', 0.5), ('neumann', -0.5)])
+    def test_constant_theta_steady_state_is_second_order(self, kind, w):
+        L, D, theta, g = 2.0, 1.0, 0.8, 1.0
+        errors = []
+        for n in (21, 41, 81):
+            x = np.linspace(0, L, n)
+            c = _steady_transport(np.full(n, theta), D, w, kind, g, 'dirichlet', 0.0, x[1])
+            if kind == 'danckwerts':
+                exact = g / (theta * w) * (1 - np.exp(w * (x - L) / D))
+            else:
+                exact = g / (theta * w) * (np.exp(w * L / D) - np.exp(w * x / D))
+            errors.append(np.max(np.abs(c - exact)) / np.max(np.abs(exact)))
+        orders = np.log2(np.array(errors[:-1]) / np.array(errors[1:]))
+        assert np.all(orders > 1.9), (errors, orders)
+        assert errors[-1] < 1e-4
+
+    @pytest.mark.parametrize('kind', ['neumann', 'danckwerts'])
+    @pytest.mark.parametrize('w', [-0.5, 3.0])
+    @pytest.mark.parametrize('g', [0.0, 0.4])
+    def test_variable_theta_steady_state_is_second_order(self, kind, w, g):
+        """theta*w varies at the boundary: a ghost-node row is first order here."""
+        L, D, a, b, c_bot = 4.0, 1.0, 0.9, 0.5, 1.0
+        k = b - w / D
+
+        def integral(s):
+            return np.expm1(k * s) / (a * k)
+
+        advected = a * w if kind == 'neumann' else 0.0     # J = g + advected * C(0)
+        c_top = ((c_bot * np.exp(-w * L / D) + g * integral(L) / D)
+                 / (1 - advected * integral(L) / D))
+        errors = []
+        for n in (41, 81, 161):
+            x = np.linspace(0, L, n)
+            exact = np.exp(w * x / D) * (c_top - (g + advected * c_top) / D * integral(x))
+            c = _steady_transport(a * np.exp(-b * x), D, w, kind, g, 'dirichlet', c_bot, x[1])
+            errors.append(np.max(np.abs(c - exact)) / np.max(np.abs(exact)))
+        orders = np.log2(np.array(errors[:-1]) / np.array(errors[1:]))
+        assert np.all(orders > 1.9), (errors, orders)
+
+    @pytest.mark.parametrize('top,bot', ADVECTIVE_FLUX_PAIRS + [
+        ('dirichlet', 'neumann'), ('danckwerts', 'dirichlet'),
+    ])
+    def test_top_and_bottom_are_mirror_images(self, top, bot):
+        x = np.linspace(0, 5, 21)
+        phi = POROSITY_PROFILES['compaction'](x)
+        w = 1.5 * (1 + 0.3 * np.sin(x))
+        c0 = 1 + np.cos(x) ** 2
+        a = _transport_history(phi, 1.0, w, top, 0.3, bot, 0.2, 0.01, 0.25, c0, 100)[:, -1]
+        b = _transport_history(
+            phi[::-1], 1.0, -w[::-1], bot, 0.2, top, 0.3, 0.01, 0.25, c0[::-1], 100
+        )[:, -1]
+        assert_allclose(a, b[::-1], rtol=0, atol=1e-13)
+
+    @pytest.mark.parametrize('w,D', [(1.0, 0.5), (1.0, 0.04)])
+    def test_third_type_inlet_transient(self, w, D):
+        """Compare to case A2 of van Genuchten and Alves (1982), up to cell Pe 2.5."""
+        L, tend, theta, c_in = 20.0, 5.0, 0.6, 1.0
+        errors = []
+        for n in (201, 401, 801):
+            x = np.linspace(0, L, n)
+            dx = x[1]
+            steps = int(round(tend / (0.25 * dx / w)))
+            dt = tend / steps
+            g = theta * w * c_in
+            C = _transport_history(
+                np.full(n, theta), D, w, 'danckwerts', g, 'neumann', 0.0, dt, dx, np.zeros(n), steps
+            )
+            z = (x + w * tend) / (2 * np.sqrt(D * tend))
+            gauss = np.exp(-(x - w * tend) ** 2 / (4 * D * tend))
+            exact = c_in * (0.5 * erfc((x - w * tend) / (2 * np.sqrt(D * tend)))
+                            + np.sqrt(w * w * tend / (np.pi * D)) * gauss
+                            - 0.5 * (1 + w * x / D + w * w * tend / D) * gauss * erfcx(z))
+            errors.append(np.max(np.abs(C[:, -1] - exact)))
+            mass = (_cell_widths(n, dx) * theta) @ C[:, -1]
+            assert_allclose(mass, g * tend, rtol=1e-11)
+        orders = np.log2(np.array(errors[:-1]) / np.array(errors[1:]))
+        assert np.all(orders > 1.9), (errors, orders)
+
+    def test_time_stepping_is_second_order_with_advection(self):
+        x = np.linspace(0, 5, 41)
+        phi = POROSITY_PROFILES['compaction'](x)
+        c0 = np.exp(-(x - 1.5) ** 2)
+        runs = {
+            n: _transport_history(
+                phi, 1.0, 1.0, 'danckwerts', 0.5, 'neumann', 0.0, 1.0 / n, 0.125, c0, n
+            )[:, -1]
+            for n in (16, 32, 64, 1024)
+        }
+        errors = [np.max(np.abs(runs[n] - runs[1024])) for n in (16, 32, 64)]
+        orders = np.log2(np.array(errors[:-1]) / np.array(errors[1:]))
+        assert np.all(orders > 1.9), (errors, orders)
+
+    def test_invalid_type_message_lists_the_total_flux_kind(self):
+        with pytest.raises(InvalidBoundaryConditionError, match="'danckwerts', 'total_flux'"):
+            create_template_AL_AR(np.ones(5), 1.0, 0.0, 'robin', 'flux', 0.01, 0.1, 5)
 
 
 class TestUpdateMatricesDueToBc:
@@ -1034,20 +1248,17 @@ class TestInputValidation:
 
 
 class TestBoundaryConditionCombinations:
-    """Parametrized coverage of the 4-way (top, bottom) boundary-condition
-    combinations exercised through the BoundaryConditionType enum dispatch."""
+    """Check boundary coupling and RHS values across the three boundary kinds."""
 
     BC_COMBINATIONS = [
-        ('dirichlet', 'dirichlet'),
-        ('dirichlet', 'neumann'),
-        ('neumann', 'dirichlet'),
-        ('neumann', 'neumann'),
+        (top, bot)
+        for top in ('dirichlet', 'neumann', 'danckwerts')
+        for bot in ('dirichlet', 'neumann', 'danckwerts')
     ]
 
     @pytest.mark.parametrize("bc_top_type,bc_bot_type", BC_COMBINATIONS)
-    def test_create_template_four_way(self, bc_top_type, bc_bot_type):
-        """Each combination builds matrices with the correct boundary coupling:
-        Dirichlet rows decouple from the neighbour, Neumann rows stay coupled."""
+    def test_create_template_combinations(self, bc_top_type, bc_bot_type):
+        """Dirichlet rows decouple from the neighbour. Flux rows stay coupled."""
         phi = np.ones(5)
         AL, AR = create_template_AL_AR(
             phi, diff_coef=1.0, adv_coef=0.0,
@@ -1065,10 +1276,8 @@ class TestBoundaryConditionCombinations:
             assert AL_dense[-1, -2] != 0
 
     @pytest.mark.parametrize("bc_top_type,bc_bot_type", BC_COMBINATIONS)
-    def test_update_matrices_four_way(self, bc_top_type, bc_bot_type):
-        """Each combination returns a length-N B vector and writes Dirichlet
-        boundary values into the profile endpoints. Explicitly covers the
-        neumann/dirichlet and dirichlet/neumann update arms."""
+    def test_update_matrices_combinations(self, bc_top_type, bc_bot_type):
+        """Apply prescribed concentrations and fluxes independently at each end."""
         N = 5
         phi = np.ones(N)
         AL, AR = create_template_AL_AR(
@@ -1084,10 +1293,15 @@ class TestBoundaryConditionCombinations:
             dt=0.01, dx=0.1, N=N
         )
         assert len(B) == N
-        if bc_top_type == 'dirichlet':
-            assert profile[0] == bc_top
-        if bc_bot_type == 'dirichlet':
-            assert profile[-1] == bc_bot
+        expected_profile = np.zeros(N)
+        expected_influx = np.zeros(N)
+        for kind, node, value in ((bc_top_type, 0, bc_top), (bc_bot_type, -1, bc_bot)):
+            if kind == 'dirichlet':
+                expected_profile[node] = value
+            else:
+                expected_influx[node] = 2 * 0.01 / 0.1 * value
+        assert_allclose(profile, expected_profile)
+        assert_allclose(B - AR.dot(profile), expected_influx)
 
     @pytest.mark.parametrize("alias,canonical", [
         ('constant', 'dirichlet'),

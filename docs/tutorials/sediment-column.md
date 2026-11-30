@@ -72,38 +72,41 @@ sediment.add_species(theta=phi, name='TRS', D=284, init_conc=0,
 
 ## Step 3: Add Solid Species
 
-Solid species use (1-φ) and have lower "diffusion" (bioturbation mixing):
+Solid species use (1-φ) and have lower diffusion due to bioturbation mixing.
+A Danckwerts top boundary sets the total deposition flux. A value of zero
+closes that boundary for minerals without deposition. At the bottom, burial
+carries solids out through the zero-diffusive-flux boundary.
 
 ```python
 # Organic matter - two pools with different reactivity
 sediment.add_species(
     theta=1-phi, name='OM1', D=20, init_conc=15,
-    bc_top_value=180, bc_top_type='flux',  # Deposition flux
+    bc_top_value=180, bc_top_type='danckwerts',  # Total deposition flux
     bc_bot_value=0, bc_bot_type='flux'
 )
 
 sediment.add_species(
     theta=1-phi, name='OM2', D=20, init_conc=5,
-    bc_top_value=40, bc_top_type='flux',
+    bc_top_value=40, bc_top_type='danckwerts',
     bc_bot_value=0, bc_bot_type='flux'
 )
 
 # Metal oxides
 sediment.add_species(theta=1-phi, name='MnO2', D=20, init_conc=0,
-    bc_top_value=40, bc_top_type='flux', bc_bot_value=0, bc_bot_type='flux')
+    bc_top_value=40, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
 
 sediment.add_species(theta=1-phi, name='FeOH3', D=20, init_conc=0,
-    bc_top_value=75, bc_top_type='flux', bc_bot_value=0, bc_bot_type='flux')
+    bc_top_value=75, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
 
 # Authigenic minerals
 sediment.add_species(theta=1-phi, name='MnCO3', D=20, init_conc=0,
-    bc_top_value=0, bc_top_type='flux', bc_bot_value=0, bc_bot_type='flux')
+    bc_top_value=0, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
 
 sediment.add_species(theta=1-phi, name='FeCO3', D=20, init_conc=0,
-    bc_top_value=0, bc_top_type='flux', bc_bot_value=0, bc_bot_type='flux')
+    bc_top_value=0, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
 
 sediment.add_species(theta=1-phi, name='FeS', D=20, init_conc=0,
-    bc_top_value=0, bc_top_type='flux', bc_bot_value=0, bc_bot_type='flux')
+    bc_top_value=0, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
 ```
 
 ## Step 4: Define Constants
