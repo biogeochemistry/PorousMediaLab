@@ -61,8 +61,8 @@ column.add_species(
     init_conc=0,            # Initial concentration
     bc_top_value=1.0,       # Top boundary value
     bc_top_type='dirichlet',# Constant concentration at top
-    bc_bot_value=0,         # Bottom boundary value
-    bc_bot_type='flux'      # Zero flux at bottom
+    bc_bot_value=0,         # Zero diffusive flux at the bottom
+    bc_bot_type='flux'      # Advection can carry concentration out
 )
 
 # Run simulation

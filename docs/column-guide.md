@@ -50,27 +50,37 @@ column.add_species(
 - `D` (float): Effective diffusion coefficient
 - `init_conc` (float or array): Initial concentration profile
 - `bc_top_value`, `bc_bot_value`: Boundary values
-- `bc_top_type`, `bc_bot_type`: `'dirichlet'`/`'constant'` or `'neumann'`/`'flux'`
+- `bc_top_type`, `bc_bot_type`: See the boundary types below.
 - `w` (float): Species-specific advection velocity (uses column default if not set)
 - `int_transport` (bool): `True` for species with transport, `False` for immobile species
 
 ## Boundary Conditions
 
-### Dirichlet (Constant Concentration)
-```python
-bc_top_type='dirichlet',
-bc_top_value=1.0,  # Concentration fixed at 1.0
-```
-Use when the boundary concentration is known and constant (e.g., bottom water).
+Depth `x` and velocity `w` are positive downward. Flux values are measured per
+unit bulk area and are positive into the column at either end, downward at the
+top and upward at the bottom. In the table, `g` is the prescribed boundary value.
 
-### Neumann (Flux)
-```python
-bc_top_type='flux',
-bc_top_value=100,  # Flux of 100 units/area/time
-```
-Use for:
-- Zero flux: `bc_value=0` (no exchange across boundary)
-- Known deposition flux (e.g., organic matter settling)
+| Type strings (case-insensitive) | Top | Bottom | Typical use |
+| --- | --- | --- | --- |
+| `'dirichlet'`, `'constant'` | `C = g` | `C = g` | Known concentration |
+| `'neumann'`, `'flux'` | `-theta*D*dC/dx = g` | `+theta*D*dC/dx = g` | Zero-gradient outflow or burial |
+| `'danckwerts'`, `'total_flux'` | `-theta*D*dC/dx + theta*w*C = g` | `+theta*D*dC/dx - theta*w*C = g` | Deposition, an inlet feed, or a closed boundary |
+
+Advection carries the boundary concentration through a Neumann boundary. A
+value of zero gives a zero gradient. A Danckwerts boundary includes both
+diffusion and advection in the prescribed flux and closes at a value of zero.
+Without advection, the two flux conditions give the same result.
+
+For a feed with concentration `C_in` and downward velocity `w`, prescribe
+`theta*w*C_in` at a Danckwerts top boundary. Use zero Neumann flux at the
+bottom for a free outlet. A deposition flux also uses `'danckwerts'`.
+
+Use `'danckwerts'` for inlets. With a `'flux'` or `'neumann'` inlet
+(top `w > 0` or bottom `w < 0`) and a Dirichlet or closed outlet,
+concentrations can grow spuriously at cell Péclet numbers
+`Pe = |w|*dx/D > 2`. For uniform porosity, the inlet diagonal
+contribution `s_b*(1 - Pe/2)` becomes negative and anti-diffusive,
+where `s_b = theta*D*dt/dx**2`.
 
 ## Dissolved vs. Solid Species
 
@@ -87,8 +97,8 @@ column.add_species(theta=1-phi, name='ite=OM', D=20, ...)
 
 Solids typically have:
 - Lower diffusion (bioturbation/mixing): D ≈ 10-50 cm²/yr
-- Flux boundary at top (deposition)
-- Flux boundary at bottom (zero flux)
+- Danckwerts boundary at the top (prescribed deposition)
+- Zero diffusive flux at the bottom (solids leave by burial)
 
 ## Defining Reactions
 
@@ -241,8 +251,8 @@ sediment.add_species(
     name='OM',
     D=20,                     # Bioturbation
     init_conc=10,
-    bc_top_value=100,         # Deposition flux
-    bc_top_type='flux',
+    bc_top_value=100,         # Total deposition flux
+    bc_top_type='danckwerts',
     bc_bot_value=0,
     bc_bot_type='flux'
 )

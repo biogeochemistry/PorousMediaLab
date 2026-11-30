@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Boundary type `'danckwerts'` (alias `'total_flux'`,
+  `BoundaryConditionType.DANCKWERTS`) prescribes total inward flux, including
+  diffusion and advection. A value of zero closes the boundary. With this type
+  at both ends, transport changes bulk mass by `dt` times the sum of the two
+  prescribed fluxes, to round-off.
 - `Batch`, `Column` and `Lab` accept keyword-only `rtol`, `atol`, `scipy_method`
   and `non_negative_rates`. These settings can also be assigned after construction.
   The SciPy reaction solvers use `rtol=1e-3` and `atol=1e-6` by default.
@@ -91,10 +96,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   round-off. With zero advection and flux conditions at both ends, bulk mass
   changes by the time-integrated sum of the boundary fluxes. Transport
   results can change for non-uniform `theta`.
-  Constant-`theta` Column runs retain bit-for-bit parity. `theta[i]` gives the
-  porosity of the control volume around node `i`. A step between two nodes
-  represents a material interface halfway between them. Flux-boundary
-  advection still uses the existing treatment.
+  The diffusion discretization retains bit-for-bit parity for constant
+  `theta`. `theta[i]` gives the porosity of the control volume around node
+  `i`. A step between two nodes represents a material interface halfway
+  between them.
+- **Advection at flux boundaries.** The half-cell balance includes advection
+  through the inner face and, for `'flux'`/`'neumann'`, through the boundary.
+  The prescribed diffusive flux contributes with the same inward-positive
+  sign at either boundary, including at cell Péclet numbers above two.
+  The spatial discretization is second order when `theta*w` varies smoothly
+  at the boundary.
 - Models without named rates support `save_results_in_hdf5()` and
   `reconstruct_rates()` with every `ode_method`. Result files always contain
   the `estimated_rates`, `rates`, and `parameters` groups, including empty
@@ -114,7 +125,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Breaking (SemVer major).** Metric formulas, species registration rules,
   calibration validation, the default random stream, HDF5 string loading,
-  and the `Column` equilibrium ordering change as described below.
+  the `Column` equilibrium ordering, and advective transport at flux
+  boundaries change as described below.
+- **Advective transport at flux boundaries.** With any nonzero velocity,
+  nonzero `'flux'`/`'neumann'` values at either boundary produce different
+  results. Earlier releases scaled the forcing by `1 - w*dx/(2D)`, reversing
+  its sign when `w*dx/D > 2`. Results also change at Neumann boundaries
+  where `theta*w` varies with depth. A `'flux'`/`'neumann'` inlet (top
+  `w > 0` or bottom `w < 0`) can cause spurious growth at cell Péclet numbers
+  `Pe = |w|*dx/D > 2` with a Dirichlet or closed outlet. Use `'danckwerts'`
+  for inlets and to prescribe total deposition. Zero-advection and
+  two-Dirichlet runs retain bit-for-bit parity with the previous treatment.
 - **Column equilibrium ordering:** `Column` applies Henry partitioning
   followed by acid-base speciation after the reaction step, as in `Batch`.
   Stored results change for columns that combine reactions with either

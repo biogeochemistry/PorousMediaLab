@@ -50,23 +50,32 @@ class InvalidBoundaryConditionError(ValueError):
 
 
 class BoundaryConditionType(enum.Enum):
-    """Canonical boundary-condition kinds for the transport solver.
+    """Boundary-condition kinds for the transport solver.
 
-    Each kind has two accepted user-facing aliases (see ``_BC_ALIASES``):
-    'constant' is an alias of Dirichlet, 'flux' is an alias of Neumann.
+    Flux values are positive into the column at both ends. DIRICHLET fixes
+    the concentration. NEUMANN prescribes the diffusive flux and lets
+    advection carry the boundary concentration across the boundary. A value
+    of zero gives a zero gradient. DANCKWERTS prescribes the sum of diffusive
+    and advective fluxes. A value of zero closes the boundary.
+
+    A Neumann ('neumann' or 'flux') inlet (top w > 0 or bottom w < 0)
+    can grow spuriously at cell Pe = |w|*dx/D > 2 with a Dirichlet or
+    closed outlet. For uniform porosity, the inlet diagonal contribution
+    s_b*(1 - Pe/2) becomes anti-diffusive. Use 'danckwerts' for inlets.
     """
     DIRICHLET = 'dirichlet'
     NEUMANN = 'neumann'
+    DANCKWERTS = 'danckwerts'
 
 
-# User-facing boundary-condition type strings (case-insensitive) mapped to the
-# canonical kind. Keeps the public string API ('dirichlet'/'constant'/
-# 'neumann'/'flux') while letting the solver branch on enum identity.
+# Case-insensitive boundary-condition strings and their canonical kinds.
 _BC_ALIASES = {
     'dirichlet': BoundaryConditionType.DIRICHLET,
     'constant': BoundaryConditionType.DIRICHLET,
     'neumann': BoundaryConditionType.NEUMANN,
     'flux': BoundaryConditionType.NEUMANN,
+    'danckwerts': BoundaryConditionType.DANCKWERTS,
+    'total_flux': BoundaryConditionType.DANCKWERTS,
 }
 
 
@@ -74,8 +83,8 @@ def _parse_bc_type(value, descriptor):
     """Resolve a boundary-condition type string to a BoundaryConditionType.
 
     Arguments:
-        value: boundary condition type ('dirichlet', 'constant', 'neumann', or
-            'flux'; matched case-insensitively).
+        value: boundary condition type ('dirichlet', 'constant', 'neumann',
+            'flux', 'danckwerts', or 'total_flux'), matched case-insensitively.
         descriptor: boundary name used in the error message, e.g.
             'top boundary' or 'bottom boundary'.
 
@@ -87,9 +96,10 @@ def _parse_bc_type(value, descriptor):
     """
     canonical = _BC_ALIASES.get(str(value).lower())
     if canonical is None:
+        valid_types = ', '.join(repr(name) for name in _BC_ALIASES)
         raise InvalidBoundaryConditionError(
             f"Invalid {descriptor} condition type: '{value}'. "
-            "Valid types are: 'dirichlet', 'constant', 'neumann', 'flux'"
+            f"Valid types are: {valid_types}"
         )
     return canonical
 
@@ -119,13 +129,34 @@ def _validate_diffusion_coefficient(diff_coef):
         raise ValueError(f"Diffusion coefficient must be positive and finite, got {diff_coef}")
 
 
+def _boundary_row(kind, phi_b, s_b, q_b, q_n, inward):
+    """Return the diagonal and neighbour entries of AL, then AR.
+
+    For flux boundaries, integrate the balance over a half cell and scale it
+    by 2*dt/dx. The inner face carries harmonic-face diffusion, with
+    s_b = phi_face*D*dt/dx**2, and central advection, with q = phi*w*dt/dx
+    at the boundary (q_b) and neighbouring node (q_n). A Neumann boundary also
+    advects the boundary node through the outer face. The inward direction is
+    +1 at the top and -1 at the bottom.
+    """
+    if kind is BoundaryConditionType.DIRICHLET:
+        return phi_b, 0, phi_b, 0
+    advection = inward * q_b / 2
+    if kind is BoundaryConditionType.NEUMANN:
+        advection = -advection
+    diagonal = s_b + advection
+    neighbour = -s_b + inward * q_n / 2
+    return phi_b + diagonal, neighbour, phi_b - diagonal, -neighbour
+
+
 def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
                           dt, dx, N):
     """Build the Crank-Nicolson matrices AL and AR for transport.
 
     The equation is d(phi*C)/dt = d/dx(phi*D*dC/dx - phi*w*C).
     Interior control volumes have width dx, and boundary control volumes
-    have width dx/2.
+    have width dx/2. Dirichlet fixes the concentration, Neumann prescribes
+    the diffusive flux, and Danckwerts prescribes the total flux.
 
     Args:
         phi (array-like): Length-N array with the porosity of each control
@@ -194,63 +225,42 @@ def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
 
     top_type, bot_type = _validate_bc_combination(bc_top_type, bc_bot_type)
 
-    if top_type is BoundaryConditionType.DIRICHLET:
-        AL[0, 0] = phi[0]
-        AL[0, 1] = 0
-        AR[0, 0] = phi[0]
-        AR[0, 1] = 0
-    else:  # NEUMANN: half control volume [0, dx/2]
-        AL[0, 0] = phi[0] + s_face[0]
-        AL[0, 1] = -s_face[0]
-        AR[0, 0] = phi[0] - s_face[0]
-        AR[0, 1] = s_face[0]
-
-    if bot_type is BoundaryConditionType.DIRICHLET:
-        AL[-1, -1] = phi[-1]
-        AL[-1, -2] = 0
-        AR[-1, -1] = phi[-1]
-        AR[-1, -2] = 0
-    else:  # NEUMANN: half control volume [L - dx/2, L]
-        AL[-1, -1] = phi[-1] + s_face[-1]
-        AL[-1, -2] = -s_face[-1]
-        AR[-1, -1] = phi[-1] - s_face[-1]
-        AR[-1, -2] = s_face[-1]
+    AL[0, 0], AL[0, 1], AR[0, 0], AR[0, 1] = _boundary_row(
+        top_type, phi[0], s_face[0], q[0], q[1], 1)
+    AL[-1, -1], AL[-1, -2], AR[-1, -1], AR[-1, -2] = _boundary_row(
+        bot_type, phi[-1], s_face[-1], q[-1], q[-2], -1)
     return AL, AR
+
+
+def _flux_forcing(value, s_b, phi_b, diff_coef, dx):
+    """Return 2*dt/dx*value in the arithmetic order used for zero advection."""
+    return 2 * 2 * value * (s_b / 2) * dx / phi_b / diff_coef
 
 
 def update_matrices_due_to_bc(AR, profile, phi, diff_coef, adv_coef,
                               bc_top_type, bc_top, bc_bot_type, bc_bot, dt, dx,
                               N):
-    s = phi * diff_coef * dt / dx / dx
-    q = phi * adv_coef * dt / dx
+    """Apply boundary values and return the updated profile and transport RHS.
 
+    Dirichlet values are written into the profile. The transport matrices
+    carry the advection terms, so adv_coef and N are retained for callers.
+    Both flux kinds add
+    2*dt/dx times the prescribed inward flux to the boundary row. With flux
+    conditions at both ends, the trapezoidal bulk mass changes by dt times
+    the sum of the inward fluxes. For Neumann, that sum also includes the
+    inward advective flux of the boundary node, averaged over the step.
+    """
     top_type, bot_type = _validate_bc_combination(bc_top_type, bc_bot_type)
-    top_dirichlet = top_type is BoundaryConditionType.DIRICHLET
-    bot_dirichlet = bot_type is BoundaryConditionType.DIRICHLET
-
-    if top_dirichlet and bot_dirichlet:
-        profile[0], profile[-1] = bc_top, bc_bot
-        B = AR.dot(profile)
-
-    elif top_dirichlet:  # bottom is Neumann
+    if top_type is BoundaryConditionType.DIRICHLET:
         profile[0] = bc_top
-        B = AR.dot(profile)
-        B[-1] = B[-1] + 2 * 2 * bc_bot * (
-            s[-1] / 2 - q[-1] / 4) * dx / phi[-1] / diff_coef
-
-    elif bot_dirichlet:  # top is Neumann
+    if bot_type is BoundaryConditionType.DIRICHLET:
         profile[-1] = bc_bot
-        B = AR.dot(profile)
-        B[0] = B[0] + 2 * 2 * bc_top * (
-            s[0] / 2 - q[0] / 4) * dx / phi[0] / diff_coef
-
-    else:  # both Neumann
-        B = AR.dot(profile)
-        B[0] = B[0] + 2 * 2 * bc_top * (
-            s[0] / 2 - q[0] / 4) * dx / phi[0] / diff_coef
-        B[-1] = B[-1] + 2 * 2 * bc_bot * (
-            s[-1] / 2 - q[-1] / 4) * dx / phi[-1] / diff_coef
-
+    B = AR.dot(profile)
+    s = phi * diff_coef * dt / dx / dx
+    if top_type is not BoundaryConditionType.DIRICHLET:
+        B[0] = B[0] + _flux_forcing(bc_top, s[0], phi[0], diff_coef, dx)
+    if bot_type is not BoundaryConditionType.DIRICHLET:
+        B[-1] = B[-1] + _flux_forcing(bc_bot, s[-1], phi[-1], diff_coef, dx)
     return profile, B
 
 

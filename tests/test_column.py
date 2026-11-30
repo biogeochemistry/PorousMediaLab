@@ -337,6 +337,94 @@ class TestColumnBoundaryConditions:
         # Bottom BC should be maintained
         assert_allclose(col.species['C']['concentration'][-1, -1], 0.0)
 
+    @staticmethod
+    def _inventory(col):
+        species = col.species['C']
+        widths = np.full(col.N, col.dx)
+        widths[[0, -1]] *= 0.5
+        return (widths * species['theta']) @ species['concentration']
+
+    def _deposition_column(self, w, top, g_top, bot, g_bot):
+        col = Column(length=10, dx=0.5, tend=0.5, dt=0.01, w=w)
+        col.add_species(theta=1, name='C', D=1.0, init_conc=0,
+                        bc_top_value=g_top, bc_top_type=top, bc_bot_value=g_bot, bc_bot_type=bot)
+        return col
+
+    def test_danckwerts_deposition_adds_the_prescribed_mass_at_peclet_above_two(self):
+        # Cell Péclet number is 2.5.
+        col = self._deposition_column(5, 'danckwerts', 10.0, 'danckwerts', 0.0)
+        col.solve(verbose=False)
+        C = col.species['C']['concentration']
+        assert_allclose(self._inventory(col), 10.0 * col.time, rtol=0, atol=1e-12)
+        assert C.min() > -1e-12
+
+    def test_reset_restarts_total_flux_transport_from_initial_profile(self):
+        col = self._deposition_column(1, 'total_flux', 0.3, 'danckwerts', 0.0)
+        col.integrate_one_timestep(1)
+        first_step = col.profiles['C'].copy()
+        col.integrate_one_timestep(2)
+
+        col.reset()
+        assert_allclose(col.profiles['C'], 0.0, rtol=0, atol=0)
+        col.integrate_one_timestep(1)
+
+        assert_allclose(self._inventory(col)[1], 0.3 * col.dt, rtol=0, atol=1e-12)
+        assert_allclose(col.profiles['C'], first_step, rtol=0, atol=1e-12)
+
+    def test_strang_switches_to_a_closed_outlet_mid_run(self):
+        col = Column(length=2, dx=0.5, tend=0.03, dt=0.01, w=1,
+                     splitting='strang', ode_method='rk4')
+        col.add_species(theta=1, name='C', D=1.0, init_conc=1.0,
+                        bc_top_value=0.3, bc_top_type='total_flux',
+                        bc_bot_value=0, bc_bot_type='neumann')
+        col.dcdt['C'] = '0.2'
+        col.integrate_one_timestep(1)
+        col.integrate_one_timestep(2)
+        col.change_boundary_conditions('C', 2, 0.5, 'danckwerts', 0, 'total_flux')
+        col.integrate_one_timestep(3)
+
+        # The two half source steps cancel in the average outlet concentration.
+        outlet = col.species['C']['concentration'][-1, :3]
+        open_outflow = col.w * (outlet[1:] + outlet[:-1]) / 2
+        source = 0.2 * col.length
+        mass_change = np.diff(self._inventory(col))
+        assert_allclose(mass_change[:2], col.dt * (0.3 + source - open_outflow),
+                        rtol=0, atol=1e-12)
+        assert_allclose(mass_change[2], col.dt * (0.5 + source), rtol=0, atol=1e-12)
+
+    def test_flux_deposition_keeps_its_sign_at_peclet_above_two(self):
+        """'flux' is the diffusive flux: mass grows by the flux plus the advective inflow."""
+        col = self._deposition_column(5, 'flux', 10.0, 'flux', 0.0)
+        col.solve(verbose=False)
+        C = col.species['C']['concentration']
+        mass = self._inventory(col)
+        top = (C[0, 1:] + C[0, :-1]) / 2
+        bottom = (C[-1, 1:] + C[-1, :-1]) / 2
+        influx = 10.0 + 5 * (top - bottom)
+        assert_allclose(np.diff(mass), col.dt * influx, rtol=0, atol=1e-11)
+        assert C.min() > -1e-12
+        assert C[0, -1] > 1.0
+
+    @pytest.mark.parametrize('w', [2.0, -2.0])
+    def test_closed_danckwerts_column_conserves_a_pulse(self, w):
+        col = Column(length=20, dx=0.5, tend=1.0, dt=0.01, w=w)
+        x = col.x
+        init = np.exp(-(x - 1) ** 2 / 0.5) + np.exp(-(x - 19) ** 2 / 0.5)
+        col.add_species(theta=0.7, name='C', D=2.0, init_conc=init, bc_top_value=0, bc_top_type='danckwerts',
+                        bc_bot_value=0, bc_bot_type='danckwerts')
+        col.solve(verbose=False)
+        mass = self._inventory(col)
+        assert_allclose(mass, mass[0], rtol=1e-12)
+
+    @pytest.mark.parametrize('kind,exact,rtol', [('danckwerts', 2 * (1 - np.exp(-1)), 1e-4),
+                                                 ('flux', 2 * (np.e - 1), 2.5e-4)])
+    def test_steady_state_separates_total_and_diffusive_flux(self, kind, exact, rtol):
+        col = Column(length=2, dx=0.05, tend=40, dt=0.02, w=0.5)
+        col.add_species(theta=1, name='C', D=1.0, init_conc=0, bc_top_value=1.0, bc_top_type=kind,
+                        bc_bot_value=0, bc_bot_type='dirichlet')
+        col.solve(verbose=False)
+        assert_allclose(col.species['C']['concentration'][0, -1], exact, rtol=rtol)
+
 
 class TestColumnChangeBoundaryConditions:
     """Tests for dynamic boundary condition changes."""
