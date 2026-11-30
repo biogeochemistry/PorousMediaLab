@@ -16,12 +16,10 @@ benchmark-ode:
 build:
 	poetry build
 
-# Publish to PyPI (requires configured token)
-publish:
-	poetry publish
-
-# Build and publish in one step
-release: build publish
+# Show the GitHub Release publishing instructions
+publish release:
+	@echo 'Publish a matching version tag as a GitHub Release to trigger PyPI Trusted Publishing.'
+	@echo 'See the README release instructions for the one-time setup.'
 
 # Clean build artifacts
 clean:
