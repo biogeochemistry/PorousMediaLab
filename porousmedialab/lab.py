@@ -267,27 +267,32 @@ class Lab:
                                 time.localtime(time.time() + total_t)))
 
     def henry_equilibrium_integrate(self, i):
-        """integrates Henry equlibrium reactions
-
-        Estimates the destribution of species using functions from
-        equilibriumsolver, and, then, updated the profiles with new
-        concentrations
-
-        Arguments:
-            i {int} -- index of time
-        """
-
+        """Partition the stored concentrations and refresh transport inputs."""
         for eq in self.henry_law_equations:
-            self.species[eq['gas']]['concentration'][:, i], self.species[eq[
-                'aq']][
-                    'concentration'][:, i] = equilibriumsolver.solve_henry_law(
-                        self.species[eq['aq']]['concentration'][:, i] +
-                        self.species[eq['gas']]['concentration'][:, i],
-                        eq['Hcc'])
-            for elem in [eq['gas'], eq['aq']]:
+            aq, gas = self.species[eq['aq']], self.species[eq['gas']]
+            theta_aq, theta_gas = self._phase_fractions(eq)
+            aq['concentration'][:, i], gas['concentration'][:, i] = (
+                equilibriumsolver.solve_partition_equilibrium(
+                    aq['concentration'][:, i], gas['concentration'][:, i],
+                    eq['Hcc'], theta_aq, theta_gas))
+            for elem in (eq['gas'], eq['aq']):
                 self.profiles[elem] = self.species[elem]['concentration'][:, i]
                 if self.species[elem]['int_transport']:
-                    self.update_matrices_due_to_bc(elem, i)
+                    # The next transport step enforces the boundary condition.
+                    self._update_transport_rhs(elem)
+
+    def _phase_fractions(self, eq):
+        """Return the aqueous and gas volume weights for a partition equation."""
+        return 1.0, eq.get('gas_water_ratio', 1.0)
+
+    def _validate_gas_water_ratio(self, ratio):
+        """Return a finite non-negative scalar as a float."""
+        if (isinstance(ratio, bool)
+                or not isinstance(ratio, (int, float, np.integer, np.floating))
+                or not 0 <= ratio < np.inf):
+            raise ValueError(
+                f"gas_water_ratio must be a finite non-negative number, got {ratio!r}")
+        return float(ratio)
 
     def _acid_base_totals(self, i):
         """Return the total concentration of each acid-base component at time index i."""
@@ -336,28 +341,33 @@ class Lab:
         concentrations[:, i] = pH
         self.profiles['pH'] = concentrations[:, i]
 
-    def add_partition_equilibrium(self, aq, gas, Hcc):
-        """ For partition reactions between 2 species
+    def add_partition_equilibrium(self, aq, gas, Hcc, *, gas_water_ratio=None):
+        """Register equilibrium between aqueous and gas or sorbed species.
+
+        The partition conserves theta_aq * C_aq + theta_gas * C_gas in
+        Column, and C_aq + gas_water_ratio * C_gas in Batch.
 
         Args:
-            aq (string): name of aquatic species
-            gas (string): name of gaseous species
-            Hcc (double): Henry Law Constant
+            aq (str): Name of the aqueous species.
+            gas (str): Name of the gas or sorbed species.
+            Hcc (float or array): Dimensionless equilibrium constant, C_aq / C_gas.
+            gas_water_ratio (float or None): Batch only. Volume of the gas or
+                sorbed phase per volume of water. None means equal volumes.
+                Zero represents no gas or sorbed phase volume.
         """
-        self.henry_law_equations.append({'aq': aq, 'gas': gas, 'Hcc': Hcc})
+        equilibriumsolver._checked(Hcc, "Henry's constant")
+        equation = {'aq': aq, 'gas': gas, 'Hcc': Hcc}
+        if gas_water_ratio is not None:
+            equation['gas_water_ratio'] = self._validate_gas_water_ratio(gas_water_ratio)
+        self.henry_law_equations.append(equation)
 
-    def henry_equilibrium(self, aq, gas, Hcc):
-        """Backward-compatible alias for :meth:`add_partition_equilibrium`.
+    def henry_equilibrium(self, aq, gas, Hcc, *, gas_water_ratio=None):
+        """Alias for :meth:`add_partition_equilibrium`, with Hcc = C_aq / C_gas.
 
-        Kept because example notebooks call it directly; prefer
-        ``add_partition_equilibrium`` in new code.
-
-        Args:
-            aq (string): name of aquatic species
-            gas (string): name of gaseous species
-            Hcc (double): Henry Law Constant
+        Uses species volume fractions in Column and the optional
+        gas_water_ratio in Batch to conserve bulk mass.
         """
-        self.add_partition_equilibrium(aq, gas, Hcc)
+        self.add_partition_equilibrium(aq, gas, Hcc, gas_water_ratio=gas_water_ratio)
 
     def add_ion(self, name, charge):
         """add non-dissociative ion in acid-base system
@@ -528,8 +538,28 @@ class Lab:
             new_profile {np.array} -- vector of new concetrations
         """
 
-        self.profiles[element] = new_profile
-        self.update_matrices_due_to_bc(element, i)
+        species = self.species[element]
+        if species['int_transport'] and self._is_equilibrium_species(element):
+            species['concentration'][:, i] = new_profile
+            self.profiles[element] = species['concentration'][:, i]
+            self._update_transport_rhs(element)
+        else:
+            self.profiles[element] = new_profile
+            self.update_matrices_due_to_bc(element, i)
+
+    def _is_equilibrium_species(self, element):
+        return (any(element in (eq['aq'], eq['gas']) for eq in self.henry_law_equations)
+                or any(element in component['species']
+                       for component in self.acid_base_components))
+
+    def _refresh_transport_after_reaction(self, element, i):
+        if not self.species[element]['int_transport']:
+            return
+        if self._is_equilibrium_species(element):
+            # Preserve the reacted boundary concentration for the next projection.
+            self._update_transport_rhs(element)
+        else:
+            self.update_matrices_due_to_bc(element, i)
 
     def reactions_integrate(self, i):
         C_new, rates_per_elem, rates_per_rate = desolver.ode_integrate(
@@ -558,8 +588,7 @@ class Lab:
                 element]
             self.species[element]['rates'][:, i] = rates_per_elem[
                 element] / self.dt
-            if self.species[element]['int_transport']:
-                self.update_matrices_due_to_bc(element, i)
+            self._refresh_transport_after_reaction(element, i)
 
     def reactions_integrate_scipy(self, i):
         """integrates ODE of reactions
@@ -590,8 +619,7 @@ class Lab:
         for idx, element in enumerate(species_names):
             self.species[element]['concentration'][:, i] = result[idx]
             self.profiles[element] = self.species[element]['concentration'][:, i]
-            if self.species[element]['int_transport']:
-                self.update_matrices_due_to_bc(element, i)
+            self._refresh_transport_after_reaction(element, i)
 
     def reactions_integrate_vectorized(self, i):
         """Integrates ODE of reactions using vectorized solver.
@@ -624,8 +652,7 @@ class Lab:
         for idx, name in enumerate(species_names):
             self.species[name]['concentration'][:, i] = result[idx, :]
             self.profiles[name] = result[idx, :]
-            if self.species[name]['int_transport']:
-                self.update_matrices_due_to_bc(name, i)
+            self._refresh_transport_after_reaction(name, i)
 
     def _clip_reaction_concentrations(self, species_names, concentrations):
         """Clip the SciPy result while preserving signed species."""

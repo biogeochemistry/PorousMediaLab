@@ -942,7 +942,7 @@ class TestColumnTransportRhsSync:
         col.dcdt['P'] = 'R'
         col.solve(verbose=False)
 
-        pH = col.species['pH']['concentration'][[0, -1], 1]
+        pH = col.species['pH']['concentration'][[0, -1], 0]
         speciated_acid = 0.1 / (1 + 10 ** (pH - 4.76))
         expected_product = speciated_acid * -np.expm1(-col.dt)
         assert_allclose(col.species['P']['concentration'][[0, -1], 1],
