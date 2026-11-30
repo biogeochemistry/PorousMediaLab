@@ -1,0 +1,168 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install Poetry
+        uses: snok/install-poetry@v1
+        with:
+          version: 2.5.1
+
+      - name: Verify release tag and source versions
+        id: release
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          python - <<'PY'
+          import ast
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          with Path("pyproject.toml").open("rb") as project:
+              version = tomllib.load(project)["tool"]["poetry"]["version"]
+
+          source = ast.parse(Path("porousmedialab/__init__.py").read_text(encoding="utf-8"))
+          fallbacks = [
+              node.value.value
+              for node in ast.walk(source)
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "__version__"
+                      for target in node.targets)
+              and isinstance(node.value, ast.Constant)
+              and isinstance(node.value.value, str)
+          ]
+          if fallbacks != [version]:
+              raise SystemExit(f"Source fallback {fallbacks!r} does not match Poetry version {version!r}")
+
+          tag = os.environ["RELEASE_TAG"]
+          expected_tag = f"v{version}"
+          if tag != expected_tag or os.environ["GITHUB_REF"] != f"refs/tags/{expected_tag}":
+              raise SystemExit(f"Release tag {tag!r} and ref {os.environ['GITHUB_REF']!r} must match {expected_tag!r}")
+
+          public_version = version.partition("+")[0]
+          is_prerelease = bool(re.search(r"(?:(?:a|b|rc)\d+(?:\.post\d+)?|\.dev\d+)$", public_version))
+          if (os.environ["RELEASE_PRERELEASE"] == "true") != is_prerelease:
+              raise SystemExit(f"GitHub prerelease flag does not match Poetry version {version!r}")
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print(f"version={version}", file=output)
+          PY
+
+      - name: Check and build distributions
+        run: |
+          poetry check --lock
+          poetry build
+
+      - name: Verify distributions
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          python - <<'PY'
+          import os
+          import tarfile
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          dist = Path("dist").resolve()
+          wheels = list(dist.glob("*.whl"))
+          sdist = dist / f"porousmedialab-{version}.tar.gz"
+          if (
+              len(wheels) != 1
+              or not wheels[0].is_file()
+              or not wheels[0].name.startswith(f"porousmedialab-{version}-")
+              or not sdist.is_file()
+              or set(dist.iterdir()) != {wheels[0], sdist}
+          ):
+              raise SystemExit(f"Expected exactly one wheel and sdist for {version} in {dist}")
+
+          required = {"pyproject.toml", "README.md", "LICENSE", "porousmedialab/__init__.py"}
+          root = f"porousmedialab-{version}/"
+          with tarfile.open(sdist, "r:gz") as archive:
+              files = {member.name for member in archive.getmembers() if member.isfile()}
+          missing = {name for name in required if root + name not in files}
+          if missing:
+              raise SystemExit(f"Missing files in {sdist.name}: {', '.join(sorted(missing))}")
+          PY
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Download distributions
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
+      - name: Smoke-test the installed wheel
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          cd "$RUNNER_TEMP"
+          python -m venv pml-smoke
+          pml-smoke/bin/python -I -m pip install "$GITHUB_WORKSPACE"/dist/*.whl
+          pml-smoke/bin/python -I - "$RELEASE_VERSION" <<'PY'
+          import sys
+
+          import porousmedialab
+          from porousmedialab import Batch, Calibrator, Column
+          import porousmedialab.lab
+          import porousmedialab.richardsmodel
+
+          assert porousmedialab.__version__ == sys.argv[1], porousmedialab.__version__
+          PY
+
+  publish:
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/porousmedialab
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish distributions
+        uses: pypa/gh-action-pypi-publish@release/v1

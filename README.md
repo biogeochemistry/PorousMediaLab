@@ -10,15 +10,24 @@
 
 The toolbox for batch and 1D reactive transport modelling in porous media aimed at the easiness of use for the user without computational background.
 
+## What's New in v4.0.0
+
+- Column transport conserves mass with depth-varying porosity and accounts for advection at flux boundaries. Existing `flux` and `neumann` runs can produce different results. Use the new `danckwerts` boundary type to prescribe total inward flux.
+- Column boundary flux estimates now use gradients at the boundary nodes. Columns apply Henry partitioning and acid-base speciation after reactions, which can change stored concentrations.
+- Calibration scores matched observations at every registered depth. Metric formulas, input validation, and seeded random sequences have changed. Species registration rejects invalid or duplicate names, and HDF5 loading returns UTF-8 strings as `str`.
+- Richards flow conserves water on non-uniform grids, and column models can opt into Strang splitting. SciPy solvers accept configurable tolerances, and reaction solvers support signed rates.
+
+See the [changelog](https://github.com/biogeochemistry/PorousMediaLab/blob/master/CHANGELOG.md) for all changes and migration details.
+
 ## What's New in v3.0.0
 
-**Numerical-correctness fixes and a leaner, faster solver** (major release — see the [CHANGELOG](CHANGELOG.md) for behavior changes):
+**Numerical-correctness fixes and a leaner, faster solver**
 
 - Restored true 4th/5th-order accuracy for the `rk4` and `butcher5` ODE solvers — a stage-arithmetic bug had silently reduced both to first-order (Euler) accuracy
 - Unified negative-value clipping across all ODE paths via a per-species `allow_negative` flag (`Temperature` auto-enrolled), so legitimately negative variables survive on the default solver
 - ~4x faster column transport via cached LU factorization; vectorized van Genuchten functions and rate reconstruction
 - Dropped the `scikit-learn` dependency; accessing an unknown species/attribute now raises `AttributeError`
-- Test suite expanded to 411 tests
+- Expanded regression coverage for the numerical solvers
 
 ## What's New in v2.2.0
 
@@ -90,10 +99,24 @@ make test          # Run test suite
 make benchmark     # Run performance optimization benchmark
 make benchmark-ode # Run ODE solver benchmark
 make build         # Build package
-make publish       # Publish to PyPI
-make release       # Build and publish
+make release       # Show GitHub Release publishing instructions
 make clean         # Clean build artifacts
 ```
+
+## Publishing a Release
+
+Set up a [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) for the existing `porousmedialab` project once with these GitHub Actions settings.
+
+| PyPI field | Value |
+|---|---|
+| Owner | `biogeochemistry` |
+| Repository name | `PorousMediaLab` |
+| Workflow name | `publish.yml` |
+| Environment name | `pypi` |
+
+In GitHub, create the `pypi` environment and select **Selected branches and tags** under **Deployment branches and tags**. Add a **Tag** rule with the pattern `v*`.
+
+After CI passes on the release commit on `master`, publish a GitHub Release with a matching version tag such as `v4.0.0`. Set the GitHub pre-release flag for pre-release versions such as `v4.1.0rc1`. The workflow builds the distributions, smoke-tests the installed wheel, and uploads the distributions to PyPI using OIDC.
 
 # Manual installation
 
@@ -109,7 +132,7 @@ make clean         # Clean build artifacts
 To run the test suite:
 
 ```bash
-pip install pytest pytest-cov
+pip install pytest pytest-cov pyyaml
 pytest tests/ -v
 ```
 
