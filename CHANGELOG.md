@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Batch`, `Column` and `Lab` accept keyword-only `rtol`, `atol`, `scipy_method`
+  and `non_negative_rates`. These settings can also be assigned after construction.
+  The SciPy reaction solvers use `rtol=1e-3` and `atol=1e-6` by default.
+  `ode_method='scipy'` supports `'LSODA'` (default), `'BDF'`, `'Radau'`,
+  `'RK45'`, `'RK23'` and `'DOP853'`. `'scipy_sequential'` supports only
+  `'LSODA'`. Set `non_negative_rates=False` to keep signed rates in all
+  solvers and in `reconstruct_rates()` for reversible reactions.
+  The settings `rtol`, `atol`, `scipy_method` and `non_negative_rates` take
+  precedence over same-named species in attribute lookup, so access those
+  species through `species[...]`.
+- `desolver.ode_integrate` accepts `non_negative_rates`. `desolver.create_solver`
+  accepts `rtol` and `atol`. `desolver.ode_integrate_vectorized` accepts
+  `rtol`, `atol` and `jac_sparsity`.
 - `desolver.create_vectorized_ode_function` accepts a keyword-only
   `layout='point'` that orders the state as `(N, S)`.
   `desolver.ode_integrate_vectorized` accepts keyword-only `lband` and `uband`
@@ -194,7 +207,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `dcdt` and `functions` must be pointwise. Indexing or reducing over depth,
   such as `A[0]` or `np.sum(A)`, is not supported and can make stiff steps
   slower. Stiff results can differ from earlier releases within the solver
-  tolerances (`rtol=1e-3`, `atol=1e-6`). Non-stiff runs and `Batch` results
+  tolerances (`rtol=1e-3`, `atol=1e-6` by default). Non-stiff runs and `Batch` results
   are unchanged.
 - `Lab.dynamic_functions` holds the ODE functions of the active `ode_method`
   only. `'dydt_vectorized_str'` contains the point-major source.

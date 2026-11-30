@@ -2,6 +2,7 @@
 """
 
 import keyword
+from numbers import Real
 import time
 import warnings
 
@@ -28,6 +29,18 @@ class NumericalInstabilityError(RuntimeError):
     """Raised when a simulation hits a floating point instability."""
 
 
+def _positive_finite(value, name):
+    """Return a positive finite scalar as a float."""
+    if isinstance(value, Real) and not isinstance(value, (bool, np.timedelta64)):
+        try:
+            tolerance = float(value)
+        except OverflowError:
+            tolerance = np.inf
+        if 0 < tolerance < np.inf:
+            return tolerance
+    raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+
+
 def build_regular_grid(start, end, step, name):
     """Create an inclusive regular grid and reject silently shifted spacing."""
     if step <= 0:
@@ -52,7 +65,15 @@ def build_regular_grid(start, end, step, name):
 class Lab:
     """The batch experiments simulations"""
 
-    def __init__(self, tend, dt, tstart=0):
+    # Models pickled before these settings existed read the defaults.
+    _rtol = desolver._SCIPY_RTOL
+    _atol = desolver._SCIPY_ATOL
+    _scipy_method = 'LSODA'
+    _non_negative_rates = True
+
+    def __init__(self, tend, dt, tstart=0, *, rtol=desolver._SCIPY_RTOL,
+                 atol=desolver._SCIPY_ATOL, scipy_method='LSODA',
+                 non_negative_rates=True):
         """ init function
 
         initialize the lab class
@@ -63,6 +84,15 @@ class Lab:
 
         Keyword Arguments:
             tstart {float} -- start time of computation (default: {0})
+            rtol {float} -- relative tolerance of the 'scipy' and
+                'scipy_sequential' reaction solvers (default: {1e-3})
+            atol {float} -- absolute tolerance of the same solvers, in
+                concentration units (default: {1e-6})
+            scipy_method {str} -- solve_ivp method of ode_method='scipy':
+                'LSODA' (default), 'BDF', 'Radau', 'RK45', 'RK23' or
+                'DOP853'. 'scipy_sequential' supports 'LSODA' only.
+            non_negative_rates {bool} -- True (default) sets negative rate
+                values to zero. False keeps them, for reversible kinetics.
         """
 
         self.tend = tend
@@ -80,8 +110,69 @@ class Lab:
         self.acid_base_components = []
         self.acid_base_system = phcalc.System()
         self.ode_method = 'scipy'
+        self.rtol = rtol
+        self.atol = atol
+        self.scipy_method = scipy_method
+        self.non_negative_rates = non_negative_rates
         # Default spatial resolution; subclasses (Column, Batch) override this.
         self.N = 1
+
+    @property
+    def rtol(self):
+        """Relative tolerance of the 'scipy' and 'scipy_sequential' solvers."""
+        return self._rtol
+
+    @rtol.setter
+    def rtol(self, value):
+        self._rtol = _positive_finite(value, 'rtol')
+        self._drop_compiled(('solver',))
+
+    @property
+    def atol(self):
+        """Absolute tolerance of the 'scipy' and 'scipy_sequential' solvers."""
+        return self._atol
+
+    @atol.setter
+    def atol(self, value):
+        self._atol = _positive_finite(value, 'atol')
+        self._drop_compiled(('solver',))
+
+    @property
+    def scipy_method(self):
+        """solve_ivp method used by ode_method='scipy'."""
+        return self._scipy_method
+
+    @scipy_method.setter
+    def scipy_method(self, value):
+        if not isinstance(value, str) or value not in desolver._SCIPY_METHODS:
+            raise ValueError(
+                f"scipy_method must be one of {desolver._SCIPY_METHODS}, got {value!r}")
+        self._scipy_method = value
+        self._drop_compiled(('solver',))
+
+    @property
+    def non_negative_rates(self):
+        """Whether negative rate values are set to zero."""
+        return self._non_negative_rates
+
+    @non_negative_rates.setter
+    def non_negative_rates(self, value):
+        if not isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"non_negative_rates must be True or False, got {value!r}")
+        self._non_negative_rates = bool(value)
+        self._drop_compiled()
+
+    def _drop_compiled(self, keys=_ODE_FUNCTION_KEYS):
+        """Drop compiled ODE entries so the next step compiles the current settings."""
+        functions = self.__dict__.get('dynamic_functions', {})
+        for key in keys:
+            functions.pop(key, None)
+
+    def _check_sequential_method(self):
+        if self.scipy_method != 'LSODA':
+            raise ValueError(
+                "ode_method='scipy_sequential' supports scipy_method='LSODA' only, "
+                f"got {self.scipy_method!r}. Use ode_method='scipy' for other SciPy methods.")
 
     def __getattr__(self, attr):
         """dot-notation access to registered species (e.g. ``lab.O2``).
@@ -490,8 +581,7 @@ class Lab:
         mid-run method switch, missing entries compile from the current model
         state and existing entries are reused.
         """
-        for key in _ODE_FUNCTION_KEYS:
-            self.dynamic_functions.pop(key, None)
+        self._drop_compiled()
         if self.ode_method == 'scipy':
             self._compile_vectorized_function()
         elif self.ode_method == 'scipy_sequential':
@@ -499,13 +589,15 @@ class Lab:
 
     def _compile_sequential_functions(self):
         """Compile the single-point ODE function and its LSODA solver."""
+        self._check_sequential_method()
         func_str = desolver.create_ode_function(
             self.species, self.functions, self.constants, self.rates, self.dcdt,
+            non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species())
         self.dynamic_functions['dydt_str'] = func_str
         self.dynamic_functions['dydt'] = self._exec_ode_function(func_str, 'f')
         self.dynamic_functions['solver'] = desolver.create_solver(
-            self.dynamic_functions['dydt'])
+            self.dynamic_functions['dydt'], rtol=self.rtol, atol=self.atol)
         self.dynamic_functions['depth_constants'] = desolver._depth_constants(
             self.constants, self.N)
 
@@ -513,7 +605,8 @@ class Lab:
         """Compile the point-major ODE function for all N points."""
         vec_func_str = desolver.create_vectorized_ode_function(
             self.species, self.functions, self.constants, self.rates, self.dcdt,
-            self.N, allow_negative=self._allow_negative_species(), layout='point')
+            self.N, non_negative_rates=self.non_negative_rates,
+            allow_negative=self._allow_negative_species(), layout='point')
         self.dynamic_functions['dydt_vectorized_str'] = vec_func_str
         self.dynamic_functions['dydt_vectorized'] = self._exec_ode_function(
             vec_func_str, 'f_vectorized')
@@ -589,7 +682,8 @@ class Lab:
             self.constants,
             self.dt,
             solver=self.ode_method,
-            functions=self.functions)
+            functions=self.functions,
+            non_negative_rates=self.non_negative_rates)
 
         # init_rates_arrays() (run in pre_run_methods before the first
         # integration) pre-allocates estimated_rates for every rate, so these
@@ -644,11 +738,12 @@ class Lab:
     def reactions_integrate_vectorized(self, i):
         """Integrates ODE of reactions using vectorized solver.
 
-        Solves all N spatial points in one LSODA call from 0 to the current
-        ``self.dt``. The state is point-major: entry ``p * S + s`` holds
-        species ``s`` at point ``p``. Expressions in rates, dcdt and functions
-        must be pointwise, so the Jacobian is block diagonal and LSODA
-        uses the bandwidth ``S - 1`` for multi-point columns.
+        Solves all N spatial points in one solve_ivp call from 0 to the
+        current ``self.dt``. The state is point-major: entry ``p * S + s``
+        holds species ``s`` at point ``p``. Expressions in rates, dcdt and
+        functions must be pointwise, so the Jacobian is block diagonal. For
+        multi-point columns LSODA uses the bandwidth ``S - 1``, and BDF and
+        Radau use the block sparsity pattern.
 
         Arguments:
             i: step in time
@@ -658,9 +753,9 @@ class Lab:
         initial_conc = np.empty((self.N, len(species_names)))
         for idx, name in enumerate(species_names):
             initial_conc[:, idx] = self.profiles[name]
-        bandwidth = self._reaction_bandwidth()
         result_flat = desolver.ode_integrate_vectorized(
-            dydt, initial_conc.ravel(), self.dt, lband=bandwidth, uband=bandwidth)
+            dydt, initial_conc.ravel(), self.dt, method=self.scipy_method,
+            rtol=self.rtol, atol=self.atol, **self._reaction_jacobian_options())
 
         # (N, S) result viewed as (S, N) for the per-species clip and storage.
         result = self._clip_reaction_concentrations(
@@ -681,6 +776,20 @@ class Lab:
         if self.N > 1 and self.species:
             return len(self.species) - 1
         return None
+
+    def _reaction_jacobian_options(self):
+        """Jacobian structure of the point-major reaction system.
+
+        LSODA takes the band. BDF and Radau take the block sparsity pattern.
+        Explicit methods use no Jacobian.
+        """
+        bandwidth = self._reaction_bandwidth()
+        if self.scipy_method == 'LSODA':
+            return {'lband': bandwidth, 'uband': bandwidth}
+        if bandwidth is not None and self.scipy_method in ('BDF', 'Radau'):
+            return {'jac_sparsity': desolver._pointwise_jac_sparsity(
+                self.N, bandwidth + 1)}
+        return {}
 
     def _clip_reaction_concentrations(self, species_names, concentrations):
         """Clip the SciPy result while preserving signed species."""
@@ -711,7 +820,7 @@ class Lab:
         # Use vectorized rate function - processes all N spatial points at once
         rates_vec_str = desolver.create_vectorized_rate_function(
             self.species, self.functions, self.constants, self.rates,
-            self.N, non_negative_rates=True,
+            self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species())
         self.dynamic_functions['rates_vectorized_str'] = rates_vec_str
         self.dynamic_functions['rates_vectorized'] = self._exec_ode_function(
@@ -746,7 +855,8 @@ class Lab:
     def _reconstruct_rates_numexpr(self):
         """Reconstruct rates for the explicit (rk4 / butcher5) solvers by
         evaluating each rate expression with numexpr over the full (N, T)
-        concentration arrays at once, clamped to non-negative.
+        concentration arrays at once, clamped to non-negative when
+        ``non_negative_rates`` is True.
 
         numexpr evaluates the whole time axis in one call per rate, replacing the
         previous nested timestep/rate Python loop that rebuilt the concentration
@@ -757,6 +867,7 @@ class Lab:
             constants[name] = values[:, None]
         conc = {name: species['concentration'] for name, species in self.species.items()}
         functions = desolver._ordered_functions(self.functions)
-        rates = desolver._evaluate_rates(functions, self.rates, {**constants, **conc})
+        rates = desolver._evaluate_rates(
+            functions, self.rates, {**constants, **conc}, self.non_negative_rates)
         for name, rate in rates.items():
             self.estimated_rates[name][:, :] = rate

@@ -13,6 +13,15 @@ batch = Batch(tend=40, dt=1)
 **Parameters:**
 - `tend` (float): End time of simulation (in your chosen time units)
 - `dt` (float): Timestep for integration
+- `ode_method` (str): Reaction solver. Options are `'scipy'` (default),
+  `'scipy_sequential'`, `'rk4'` and `'butcher5'`.
+- `rtol`, `atol` (float): Relative and absolute tolerances for the SciPy solvers.
+  Defaults are `1e-3` and `1e-6`. Absolute tolerance is in concentration units.
+- `scipy_method` (str): Integrator for `ode_method='scipy'`. Options are
+  `'LSODA'` (default), `'BDF'`, `'Radau'`, `'RK45'`, `'RK23'` and `'DOP853'`.
+  `'scipy_sequential'` supports only `'LSODA'`.
+- `non_negative_rates` (bool): `True` (default) sets negative rates to zero.
+  Set it to `False` to keep both signs.
 
 ## Adding Species
 
@@ -82,6 +91,37 @@ batch.solve(verbose=True)
 
 **Parameters:**
 - `verbose` (bool): If `True`, prints progress and time estimates
+
+## Solver settings
+
+Pass `rtol`, `atol`, `scipy_method` and `non_negative_rates` by keyword or assign
+them on an existing model. Changes take effect at the next reaction step.
+
+- **Trace species.** The default `atol=1e-6` may be too large to resolve trace
+  concentrations. Choose an absolute tolerance below the smallest concentration
+  you need to resolve, for example `Batch(tend, dt, atol=1e-12)`. PorousMediaLab
+  floors concentrations for species that disallow negative values at `1e-16`
+  with the SciPy engines and at `0` with `'rk4'` and `'butcher5'`.
+  With LSODA, avoid `rtol < 100 * eps` (where `eps` is machine epsilon) and
+  extreme values such as `atol <= 1e-155` when any state component starts at
+  zero, since these settings can cause solver warnings, a return code of `-3`
+  in `'scipy_sequential'`, or a stalled integration.
+- **Reversible reactions.** With `non_negative_rates=False`, a rate such as
+  `k*(C_sat - C)` or `k*(Omega - 1)` can describe a reaction in both directions.
+  If the reverse (dissolution) rate persists after the consumed phase `M` is
+  depleted, the concentration floor hides the overshoot and silently creates mass.
+  The indicator `(M > 0)` stays true at the SciPy engines' `1e-16` floor, so
+  multiply the dissolution branch by a smooth factor that vanishes as `M`
+  approaches zero, such as `M` on any engine or `M/(M + eps)` with a small
+  positive `eps` on adaptive SciPy solvers (use a sufficiently small `dt` for
+  this second factor with `'rk4'` or `'butcher5'`).
+  Review models that rely on the default rate clamp before enabling signed rates.
+  To keep a particular rate one-directional, write its expression as
+  `(x)*((x) > 0)` or `where(x > 0, x, 0)`, replacing `x` with that rate expression.
+  Reconstructed rates also keep their sign.
+- **Method.** `'BDF'` and `'Radau'` suit stiff systems. `'RK45'`, `'RK23'` and
+  `'DOP853'` suit non-stiff systems. The `'rk4'` and `'butcher5'` engines ignore
+  `rtol`, `atol` and `scipy_method`. Their accuracy and stability depend on `dt`.
 
 ## Accessing Results
 

@@ -6,6 +6,7 @@ from graphlib import TopologicalSorter
 
 import numexpr as ne
 import numpy as np
+from scipy.sparse import eye, kron
 from scipy.sparse import linalg
 from scipy.sparse import spdiags
 from scipy.integrate import ode, solve_ivp
@@ -16,6 +17,8 @@ CONCENTRATION_CLIP_MIN = 1e-16
 CONCENTRATION_CLIP_MAX = 1e+16
 _SCIPY_RTOL = 1e-3
 _SCIPY_ATOL = 1e-6
+# solve_ivp methods selectable through Lab.scipy_method. LSODA is the default.
+_SCIPY_METHODS = ('LSODA', 'BDF', 'Radau', 'RK45', 'RK23', 'DOP853')
 
 
 def expression_namespace(constants=None):
@@ -408,11 +411,13 @@ def _butcher5_step(C_0, stage):
     return C_new, rates_per_element, rates_per_rate
 
 
-def ode_integrate(C0, dcdt, rates, coef, dt, solver='rk4', *, functions=None):
+def ode_integrate(C0, dcdt, rates, coef, dt, solver='rk4', *, functions=None,
+                  non_negative_rates=True):
     """Integrate one explicit Runge-Kutta step.
 
     Optional auxiliary functions use the same numexpr syntax as rates and can
-    reference constants, species and other auxiliary functions.
+    reference constants, species and other auxiliary functions. With
+    ``non_negative_rates=False`` negative rate values are kept.
     """
     if solver == 'rk4':
         step = _rk4_step
@@ -421,6 +426,7 @@ def ode_integrate(C0, dcdt, rates, coef, dt, solver='rk4', *, functions=None):
     else:
         raise ValueError(f"Unknown solver: '{solver}'. Valid options are 'rk4' and 'butcher5'.")
     stage = partial(_k_loop, rates=rates, dcdt=dcdt, coef=coef, dt=dt,
+                    non_negative_rates=non_negative_rates,
                     functions=_ordered_functions(functions))
     return step(C0, stage)
 
@@ -705,8 +711,9 @@ def create_vectorized_rate_function(species,
     return body
 
 
-def create_solver(dydt):
-    return ode(dydt).set_integrator('lsoda', rtol=_SCIPY_RTOL, atol=_SCIPY_ATOL)
+def create_solver(dydt, *, rtol=_SCIPY_RTOL, atol=_SCIPY_ATOL):
+    """Return the single-point LSODA solver with the given tolerances."""
+    return ode(dydt).set_integrator('lsoda', rtol=rtol, atol=atol)
 
 
 def ode_integrate_scipy(solver, yinit, timestep):
@@ -727,8 +734,18 @@ class ODESolverError(RuntimeError):
     pass
 
 
+def _pointwise_jac_sparsity(num_points, num_species):
+    """Jacobian sparsity of pointwise reactions for a point-major state.
+
+    One dense block of ``num_species`` rows and columns per point.
+    """
+    return kron(eye(num_points, dtype=np.int8, format='csc'),
+                np.ones((num_species, num_species), dtype=np.int8), format='csc')
+
+
 def ode_integrate_vectorized(dydt_func, initial_state, timestep, method='LSODA',
-                             *, lband=None, uband=None):
+                             *, lband=None, uband=None, rtol=_SCIPY_RTOL,
+                             atol=_SCIPY_ATOL, jac_sparsity=None):
     """Integrates vectorized ODE using scipy.integrate.solve_ivp.
 
     Arguments:
@@ -738,6 +755,9 @@ def ode_integrate_vectorized(dydt_func, initial_state, timestep, method='LSODA',
         method: solver method (default 'LSODA' which auto-detects stiffness)
         lband, uband: lower and upper Jacobian bandwidths passed to LSODA;
             None for both (default) keeps the dense Jacobian
+        rtol, atol: relative and absolute tolerances (default 1e-3 and 1e-6)
+        jac_sparsity: sparsity pattern of the Jacobian for 'BDF' and 'Radau'.
+            None (default) keeps the dense Jacobian
 
     Returns:
         Final state array, shape (N*S,)
@@ -745,16 +765,18 @@ def ode_integrate_vectorized(dydt_func, initial_state, timestep, method='LSODA',
     Raises:
         ODESolverError: if the solver fails to converge
     """
-    band = {} if lband is None and uband is None else {'lband': lband, 'uband': uband}
+    options = {} if lband is None and uband is None else {'lband': lband, 'uband': uband}
+    if jac_sparsity is not None:
+        options['jac_sparsity'] = jac_sparsity
     solution = solve_ivp(
         dydt_func,
         t_span=(0.0, timestep),
         y0=initial_state,
         method=method,
         t_eval=[timestep],
-        rtol=_SCIPY_RTOL,
-        atol=_SCIPY_ATOL,
-        **band
+        rtol=rtol,
+        atol=atol,
+        **options
     )
     if not solution.success:
         raise ODESolverError(

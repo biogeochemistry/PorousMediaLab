@@ -16,7 +16,16 @@ column = Column(length=25, dx=0.2, tend=1, dt=0.001, w=0.2)
 - `tend` (float): End time of simulation
 - `dt` (float): Timestep
 - `w` (float): Default advection velocity (burial rate)
-- `ode_method` (str): ODE solver method - `'scipy'` (default, fastest), `'scipy_sequential'`, or `'rk4'`
+- `ode_method` (str): Reaction solver. Options are `'scipy'` (default),
+  `'scipy_sequential'`, `'rk4'` and `'butcher5'`.
+- `rtol`, `atol` (float): Relative and absolute tolerances for the SciPy solvers.
+  Defaults are `1e-3` and `1e-6`. Absolute tolerance is in concentration units.
+- `scipy_method` (str): Integrator for `ode_method='scipy'`. Options are
+  `'LSODA'` (default), `'BDF'`, `'Radau'`, `'RK45'`, `'RK23'` and `'DOP853'`.
+  `'scipy_sequential'` supports only `'LSODA'`.
+- `non_negative_rates` (bool): `True` (default) sets negative rates to zero.
+  Set it to `False` to keep both signs. See [Solver settings](batch-guide.md#solver-settings)
+  for tolerance limits and how to preserve mass when the dissolving phase is depleted.
 
 ## Adding Species
 
