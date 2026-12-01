@@ -400,7 +400,7 @@ class TestColumnBoundaryConditions:
     def test_invalid_bottom_flux_preserves_rhs_and_boundary_values(self):
         col = Column(length=2, dx=1, tend=0.02, dt=0.01)
         col.add_species(theta=1, name='C', D=1.0, init_conc=1.0,
-                        bc_top_type='flux', bc_top_value=0,
+                        bc_top_type='flux', bc_top_value=0.3,
                         bc_bot_type='flux', bc_bot_value=0)
         rhs = col.C.B
         previous_rhs = rhs.copy()
@@ -408,9 +408,10 @@ class TestColumnBoundaryConditions:
             col.change_boundary_conditions('C', 0, 1.0, 'flux', 'bad', 'flux')
         assert col.C.B is rhs
         np.testing.assert_array_equal(rhs, previous_rhs)
-        assert (col.C.bc_top_value, col.C.bc_bot_value) == (0.0, 0.0)
+        assert (col.C.bc_top_value, col.C.bc_bot_value) == (0.3, 0.0)
+        expected = np.linalg.solve(col.C.AL.toarray(), previous_rhs)
         col.transport_integrate_one_element('C', 1)
-        assert_allclose(col.profiles['C'], 1.0, rtol=0, atol=1e-14)
+        assert_allclose(col.profiles['C'], expected, rtol=0, atol=1e-14)
 
     @pytest.mark.parametrize('warnings_as_errors', [False, True])
     def test_singular_boundary_change_warns_before_factorization(self, warnings_as_errors):

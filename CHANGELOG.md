@@ -12,8 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `desolver.transport_diagnostics(...)` returns `TransportDiagnostics` with
   face and boundary Peclet numbers, the Courant number, and the effective
-  Fourier number. `TransportDiagnostics.loses_positivity` checks whether
-  the implicit transport solve preserves nonnegative inputs.
+  Fourier number. `TransportDiagnostics.loses_positivity` is set when the
+  implicit matrix fails the nonsingular M-matrix check. Passing the check
+  guarantees a nonnegative implicit solution for a nonnegative right-hand side
+  up to roundoff.
   `TransportStabilityWarning` also reports anti-diffusive boundary growth
   risk, which can occur while the implicit solve preserves positivity. (#65)
 
@@ -21,7 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Column.change_boundary_conditions(..., verbose=False)` is quiet by default.
   Set `verbose=True` to print boundary changes. After directly editing a
   species' `theta`, `D` or `w`, call `template_AL_AR(element)` and
-  `update_matrices_due_to_bc(element, i)` to refresh its matrices and RHS. (#65)
+  `update_matrices_due_to_bc(element, i)` to refresh its matrices and RHS.
+  `template_AL_AR(element)` clears `species['B']` until the RHS is refreshed. (#65)
+- `desolver.create_template_AL_AR` and `desolver.transport_diagnostics` reject
+  nonfinite `dx`, `adv_coef` and `dt`, and require scalar `dt`. (#65)
+- `Column.add_species` registers a transported species only after its transport
+  matrices have been assembled and factorized successfully. (#65)
 - Compatible CSR transport steps reuse and overwrite `species['B']` in
   place. Copy the array to keep a snapshot. (#65)
 
