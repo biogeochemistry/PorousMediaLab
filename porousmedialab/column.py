@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+
 import numpy as np
 import numexpr as ne
 from pathlib import Path
@@ -38,6 +40,8 @@ def _is_zero_dcdt(expression):
 class Column(ColumnPlottingMixin, Lab):
     """Column module solves Advection-Diffusion-Reaction Equation
     in porous media"""
+
+    _defer_transport_rhs = False
 
     def __init__(self, length, dx, tend, dt, w=0, ode_method='scipy',
                  numexpr_threads=None, *, tstart=0, splitting='lie',
@@ -119,9 +123,13 @@ class Column(ColumnPlottingMixin, Lab):
         """add chemical compund to the column model with boundary
         conditions
 
-        A 'neumann' or 'flux' inlet (top w > 0 or bottom w < 0) can grow
-        spuriously at cell Pe = |w|*dx/D > 2 with a Dirichlet or closed
-        outlet. Use 'danckwerts' for inlets.
+        Face Peclet numbers above 2 allow central advection to oscillate.
+        With uniform porosity the threshold is |w|*dx/D > 2. A 'neumann'
+        or 'flux' inlet and a 'danckwerts' or 'total_flux' outlet (even a
+        closed one) become anti-diffusive above a boundary Peclet of 2.
+        TransportStabilityWarning reports these risks. Use 'danckwerts'
+        at inlets. Courant informs temporal resolution. Keep the effective
+        Fourier number at most 1 to avoid negative explicit diagonals.
 
         Arguments:
             theta {numpy.array} -- porosity or 1 minus porosity
@@ -206,26 +214,44 @@ class Column(ColumnPlottingMixin, Lab):
                 self.update_matrices_due_to_bc(elem, 0)
 
     def change_boundary_conditions(self, element, i, bc_top_value, bc_top_type,
-                                   bc_bot_value, bc_bot_type):
-        """Methods checks if boundary conditions are changed and if yes
-        generates new matrices for solving PDE
-        """
+                                   bc_bot_value, bc_bot_type, *, verbose=False):
+        """Set boundary values and rebuild matrices if a boundary kind changes.
 
-        if (self.species[element].bc_top_type != bc_top_type.lower()
-                or self.species[element].bc_top_value != bc_top_value
-                or self.species[element].bc_bot_type != bc_bot_type.lower()
-                or self.species[element].bc_bot_value != bc_bot_value):
-            print("Boundary conditions changed for {} at time {}".format(
-                element, self.time[i]))
-            self.species[element].bc_top_type = bc_top_type.lower()
-            self.species[element].bc_top_value = bc_top_value
-            self.species[element].bc_bot_type = bc_bot_type.lower()
-            self.species[element].bc_bot_value = bc_bot_value
+        Set verbose=True to print the species and time of a change.
+        """
+        species = self.species[element]
+        top_type, bot_type = _lower_bc_type(bc_top_type), _lower_bc_type(bc_bot_type)
+        transported = species['int_transport']
+        rebuild = False
+        if transported:
+            new_kinds = desolver._validate_bc_combination(top_type, bot_type)
+            rebuild = self._needs_transport_matrix(species, new_kinds)
+        if not (species.bc_top_type != top_type or species.bc_top_value != bc_top_value
+                or species.bc_bot_type != bot_type or species.bc_bot_value != bc_bot_value):
+            return
+        if verbose:
+            print(f"Boundary conditions changed for {element} at time {self.time[i]}")
+        species.bc_top_type, species.bc_top_value = top_type, bc_top_value
+        species.bc_bot_type, species.bc_bot_value = bot_type, bc_bot_value
+        if not transported:
+            return
+        if rebuild:
             self.template_AL_AR(element)
-            if self.splitting == 'strang':
-                self._refresh_transport_after_reaction(element, i)
-            else:
-                self.update_matrices_due_to_bc(element, i)
+        if self.splitting == 'strang':
+            self._refresh_transport_after_reaction(element, i)
+        else:
+            self.update_matrices_due_to_bc(element, i)
+
+    def _needs_transport_matrix(self, species, new_kinds):
+        if 'AL_lu' not in species:
+            return True
+        try:
+            current_kinds = self._bc_kinds(species)
+        except desolver.InvalidBoundaryConditionError:
+            # A directly assigned invalid kind can be repaired here.
+            return True
+        # A direct edit to a boundary string refreshes the parser cache only.
+        return new_kinds != species.get('_matrix_bc_kinds', current_kinds)
 
     def template_AL_AR(self, element):
         """creates the templates of matrices for linear algebra solutions
@@ -233,17 +259,37 @@ class Column(ColumnPlottingMixin, Lab):
         Arguments:
             element {str} -- name of the element for which it creates AL,AR
         """
-        self.species[element]['AL'], self.species[
-            element]['AR'] = desolver.create_template_AL_AR(
-                self.species[element]['theta'], self.species[element]['D'],
-                self.species[element]['w'],
-                self.species[element]['bc_top_type'],
-                self.species[element]['bc_bot_type'], self.dt, self.dx, self.N)
+        species = self.species[element]
+        arguments = (species['theta'], species['D'], species['w'],
+                     species['bc_top_type'], species['bc_bot_type'], self.dt, self.dx)
+        species['AL'], species['AR'] = desolver._assemble_AL_AR(*arguments, self.N)
         # Cache the LU factorization of the (now-constant) AL. This single
         # rebuild point is reached by add_species, load_initial_conditions, and
         # change_boundary_conditions, so the cache stays consistent with AL.
-        self.species[element]['AL_lu'] = desolver.factorize_transport_matrix(
-            self.species[element]['AL'])
+        species['AL_lu'] = desolver.factorize_transport_matrix(species['AL'])
+        species['_matrix_bc_kinds'] = self._bc_kinds(species)
+        desolver._warn_if_unstable(
+            desolver.transport_diagnostics(species['AL'], species['AR'], *arguments),
+            species=element, stacklevel=4)
+
+    def _bc_kinds(self, species):
+        key = (species['bc_top_type'], species['bc_bot_type'])
+        cached = species.get('_bc_kinds')
+        if cached is None or cached[0] != key:
+            cached = (key, desolver._validate_bc_combination(*key))
+            species['_bc_kinds'] = cached
+        return cached[1]
+
+    def _boundary_update(self, element, species, rhs):
+        top, bottom = self._bc_kinds(species)
+        out = species.get('_rhs_buffer')
+        if rhs and out is None:
+            out = species['_rhs_buffer'] = np.empty(self.N)
+        # Dirichlet conditions modify the profile. It may be a view of history.
+        return desolver._apply_boundary_values(
+            species['AR'], self.profiles[element].copy(), top, species['bc_top_value'],
+            bottom, species['bc_bot_value'], species['theta'], species['D'],
+            self.dt, self.dx, rhs=rhs, out=out)
 
     def update_matrices_due_to_bc(self, element, i):
         """updating the matrices due to boundary conditions
@@ -253,26 +299,42 @@ class Column(ColumnPlottingMixin, Lab):
             i {int} -- number of the step
         """
         species = self.species[element]
-        # Dirichlet conditions modify the profile. It may be a view of history.
-        profile, species['B'] = desolver.update_matrices_due_to_bc(
-            species['AR'], self.profiles[element].copy(), species['theta'],
-            species['D'], species['w'], species['bc_top_type'],
-            species['bc_top_value'], species['bc_bot_type'],
-            species['bc_bot_value'], self.dt, self.dx, self.N)
-
+        profile, species['B'] = self._boundary_update(
+            element, species, not self._defer_transport_rhs)
         self.profiles[element] = profile
         species['concentration'][:, i] = profile
 
     def _update_transport_rhs(self, element):
         """Rebuild the transport right-hand side without changing concentrations."""
+        if self._defer_transport_rhs:
+            self.species[element]['B'] = None
+        else:
+            self._build_transport_rhs(element)
+
+    def _build_transport_rhs(self, element):
         species = self.species[element]
-        # Dirichlet conditions pin the input in place. Copy the profile to
-        # preserve speciation and avoid adding mass on mixed-BC re-runs.
-        _, species['B'] = desolver.update_matrices_due_to_bc(
-            species['AR'], self.profiles[element].copy(), species['theta'],
-            species['D'], species['w'], species['bc_top_type'],
-            species['bc_top_value'], species['bc_bot_type'],
-            species['bc_bot_value'], self.dt, self.dx, self.N)
+        _, species['B'] = self._boundary_update(element, species, True)
+
+    @contextmanager
+    def _deferred_transport_rhs(self):
+        if self._defer_transport_rhs:
+            yield
+            return
+        self._defer_transport_rhs = True
+        try:
+            yield
+        except BaseException:
+            # An interrupted stage may have changed profiles before refreshing B.
+            for species in self.species.values():
+                if species.get('int_transport'):
+                    species['B'] = None
+            raise
+        finally:
+            self._defer_transport_rhs = False
+        # Use the full time step and preserve the stored equilibrium profiles.
+        for element, species in self.species.items():
+            if species.get('int_transport'):
+                self._build_transport_rhs(element)
 
     def reset(self):
         """Restore the initial profiles and rebuild the transport right-hand sides."""
@@ -315,11 +377,15 @@ class Column(ColumnPlottingMixin, Lab):
         if reacting and self.splitting == 'strang':
             self._strang_step(i)
             return
-        self.transport_integrate(i)
-        self._equilibrate(i)
-        if reacting:
-            self._integrate_reactions(i)
+        if not (reacting or self.henry_law_equations or self.acid_base_components):
+            self.transport_integrate(i)
+            return
+        with self._deferred_transport_rhs():
+            self.transport_integrate(i)
             self._equilibrate(i)
+            if reacting:
+                self._integrate_reactions(i)
+                self._equilibrate(i)
 
     def transport_integrate(self, i):
         """Integrate transport and carry immobile species into this step."""
@@ -332,9 +398,11 @@ class Column(ColumnPlottingMixin, Lab):
     def transport_integrate_one_element(self, element, i):
         # Reuse the cached LU factorization of AL (see template_AL_AR) instead of
         # re-factorizing every timestep; only the right-hand side B changes.
-        self.profiles[element] = self.species[element]['AL_lu'].solve(
-            self.species[element]['B'])
-        self.species[element]['concentration'][:, i] = self.profiles[element]
+        species = self.species[element]
+        if species['B'] is None:
+            self._build_transport_rhs(element)
+        self.profiles[element] = species['AL_lu'].solve(species['B'])
+        species['concentration'][:, i] = self.profiles[element]
         self.update_matrices_due_to_bc(element, i)
 
     def _equilibrate(self, i, *, henry=True):
@@ -356,9 +424,10 @@ class Column(ColumnPlottingMixin, Lab):
         """Use two half reaction steps around one full transport step."""
         self._half_reaction_step(i, initial=(i == 1))
         first_half = [rate.copy() for rate in self._reaction_rate_columns(i)]
-        self.transport_integrate(i)
-        self._equilibrate(i)
-        self._half_reaction_step(i)
+        with self._deferred_transport_rhs():
+            self.transport_integrate(i)
+            self._equilibrate(i)
+            self._half_reaction_step(i)
         # Store the average reaction rate over the full step.
         for rate, first in zip(self._reaction_rate_columns(i), first_half):
             rate += first
@@ -366,18 +435,15 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _half_reaction_step(self, i, *, initial=False):
         """Integrate half a reaction step and restore equilibrium."""
-        dt = self.dt
-        self.dt = dt / 2
-        try:
-            self._integrate_reactions(i)
-        finally:
-            self.dt = dt
-        # Reaction integration refreshed the transport RHS with the half step.
-        for element, species in self.species.items():
-            if species['int_transport']:
-                self._update_transport_rhs(element)
-        # Defer the initial Henry partitioning until after the first transport step.
-        self._equilibrate(i, henry=not initial)
+        with self._deferred_transport_rhs():
+            dt = self.dt
+            self.dt = dt / 2
+            try:
+                self._integrate_reactions(i)
+            finally:
+                self.dt = dt
+            # Defer the initial Henry partitioning until after the first transport step.
+            self._equilibrate(i, henry=not initial)
 
     def _reaction_rate_columns(self, i):
         """Return views of the rate columns the explicit solvers write."""

@@ -20,7 +20,6 @@ import sys
 import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 
@@ -39,6 +38,7 @@ class TimingResult:
     solve_time: float
     reconstruct_time: float
     total_time: float
+    scenario: str = 'coupled'
 
     @property
     def solve_per_step_ms(self) -> float:
@@ -93,30 +93,39 @@ def create_test_column(N: int, num_species: int, tend: float = 1.0, dt: float = 
     return col
 
 
+def create_pure_transport_column(N: int, tend: float, dt: float) -> Column:
+    """Create a three-species column with advection and variable porosity."""
+    col = Column(length=1.0, dx=1.0 / (N - 1), tend=tend, dt=dt, w=0.5)
+    theta = 0.3 + 0.6 * np.exp(-col.x / 0.3)
+    col.add_species(theta, 'A', 1e-2, 0.0, 1.0, 'dirichlet', 0.0, 'flux')
+    col.add_species(theta, 'B', 2e-2, 0.5, 0.3, 'danckwerts', 0.2, 'dirichlet')
+    col.add_species(theta, 'C', 5e-3, 0.1, 0.01, 'flux', 0.0, 'danckwerts')
+    return col
+
+
 def run_benchmark(N: int, num_species: int, tend: float = 1.0, dt: float = 0.01,
-                  warmup: bool = True) -> TimingResult:
-    """Run a single benchmark measuring solve and reconstruct times."""
+                  warmup: bool = True, *, scenario: str = 'coupled') -> TimingResult:
+    """Time three solves, then measure reconstruction separately."""
+    if scenario == 'pure_transport':
+        col = create_pure_transport_column(N, tend, dt)
+    else:
+        if warmup:
+            warmup_column = create_test_column(N, num_species, tend=0.1, dt=dt)
+            warmup_column.solve(verbose=False)
+        col = create_test_column(N, num_species, tend=tend, dt=dt)
 
-    # Warmup run (for JIT, caches, etc.)
-    if warmup:
-        col = create_test_column(N, num_species, tend=0.1, dt=dt)
+    solve_times = []
+    for _ in range(3):
+        col.reset()
+        start_solve = time.perf_counter()
         col.solve(verbose=False)
-
-    # Create fresh column for timed run
-    col = create_test_column(N, num_species, tend=tend, dt=dt)
-
-    # Time solve()
-    start_total = time.perf_counter()
-    start_solve = time.perf_counter()
-    col.solve(verbose=False)
-    solve_time = time.perf_counter() - start_solve
+        solve_times.append(time.perf_counter() - start_solve)
+    solve_time = min(solve_times)
 
     # Time reconstruct_rates()
     start_reconstruct = time.perf_counter()
     col.reconstruct_rates()
     reconstruct_time = time.perf_counter() - start_reconstruct
-
-    total_time = time.perf_counter() - start_total
 
     return TimingResult(
         N=col.N,
@@ -124,7 +133,8 @@ def run_benchmark(N: int, num_species: int, tend: float = 1.0, dt: float = 0.01,
         num_timesteps=len(col.time) - 1,
         solve_time=solve_time,
         reconstruct_time=reconstruct_time,
-        total_time=total_time
+        total_time=solve_time + reconstruct_time,
+        scenario=scenario,
     )
 
 
@@ -147,27 +157,26 @@ def run_benchmark_suite(quick: bool = False) -> list[dict]:
         ]
         tend = 1.0
 
-    results = []
+    results = [run_benchmark(N, num_species, tend=tend) for N, num_species in configs]
+    dt = 1e-4
+    for N, steps in ((101, 5000), (1001, 2000)):
+        results.append(run_benchmark(N, 3, tend=steps * dt, dt=dt, scenario='pure_transport'))
 
     print("\n" + "=" * 80)
-    print("Performance Optimization Benchmark")
+    print("Performance Optimization Benchmark (best of 3 solves)")
     print("=" * 80)
-    print(f"\n{'N':<8} {'Species':<10} {'Solve(s)':<12} {'Reconstruct(s)':<16} {'Total(s)':<12}")
+    print(f"\n{'Scenario':<16} {'N':<6} {'Species':<8} {'Steps':<8} "
+          f"{'Solve(s)':<12} {'Reconstruct(s)':<16} {'Total(s)'}")
     print("-" * 80)
 
-    for N, num_species in configs:
-        result = run_benchmark(N, num_species, tend=tend)
-        results.append(asdict(result))
-
+    for result in results:
         print(
-            f"{result.N:<8} "
-            f"{result.num_species:<10} "
-            f"{result.solve_time:<12.3f} "
-            f"{result.reconstruct_time:<16.3f} "
-            f"{result.total_time:<12.3f}"
+            f"{result.scenario:<16} {result.N:<6} {result.num_species:<8} "
+            f"{result.num_timesteps:<8} {result.solve_time:<12.6f} "
+            f"{result.reconstruct_time:<16.6f} {result.total_time:.6f}"
         )
 
-    return results
+    return [asdict(result) for result in results]
 
 
 def print_summary(results: list[dict]):
@@ -192,38 +201,40 @@ def compare_results(current: list[dict], baseline: list[dict]):
     print("\n" + "=" * 80)
     print("COMPARISON vs BASELINE")
     print("=" * 80)
-    print(f"\n{'N':<8} {'Species':<10} {'Solve':<14} {'Reconstruct':<16} {'Total':<12}")
+    print(f"\n{'Scenario':<16} {'N':<6} {'Species':<8} {'Solve':<14} {'Reconstruct':<16} {'Total'}")
     print("-" * 80)
 
-    # Match by N and num_species
-    baseline_map = {(r['N'], r['num_species']): r for r in baseline}
+    baseline_map = {benchmark_key(row): row for row in baseline}
+    total_base = total_curr = 0.0
 
     for curr in current:
-        key = (curr['N'], curr['num_species'])
-        if key not in baseline_map:
+        base = baseline_map.get(benchmark_key(curr))
+        if base is None:
             continue
 
-        base = baseline_map[key]
+        total_base += base['total_time']
+        total_curr += curr['total_time']
 
         solve_speedup = base['solve_time'] / curr['solve_time'] if curr['solve_time'] > 0 else float('inf')
         recon_speedup = base['reconstruct_time'] / curr['reconstruct_time'] if curr['reconstruct_time'] > 0 else float('inf')
         total_speedup = base['total_time'] / curr['total_time'] if curr['total_time'] > 0 else float('inf')
 
         print(
-            f"{curr['N']:<8} "
-            f"{curr['num_species']:<10} "
+            f"{curr.get('scenario', 'coupled'):<16} {curr['N']:<6} {curr['num_species']:<8} "
             f"{solve_speedup:>6.2f}x       "
             f"{recon_speedup:>6.2f}x          "
             f"{total_speedup:>6.2f}x"
         )
 
     # Overall speedup
-    total_base = sum(r['total_time'] for r in baseline)
-    total_curr = sum(r['total_time'] for r in current)
     overall_speedup = total_base / total_curr if total_curr > 0 else float('inf')
 
     print("-" * 80)
-    print(f"{'OVERALL':<18} {'':<14} {'':<16} {overall_speedup:>6.2f}x")
+    print(f"{'OVERALL':<32} {'':<14} {'':<16} {overall_speedup:>6.2f}x")
+
+
+def benchmark_key(row):
+    return row.get('scenario', 'coupled'), row['N'], row['num_species'], row['num_timesteps']
 
 
 def main():

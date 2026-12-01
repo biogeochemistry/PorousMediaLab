@@ -1,15 +1,21 @@
 import ast
 import enum
 import warnings
+from dataclasses import dataclass, field
 from functools import partial
 from graphlib import TopologicalSorter
 
 import numexpr as ne
 import numpy as np
-from scipy.sparse import eye, kron
+from scipy.sparse import csr_array, csr_matrix, eye, kron
 from scipy.sparse import linalg
 from scipy.sparse import spdiags
 from scipy.integrate import ode, solve_ivp
+
+try:
+    from scipy.sparse._sparsetools import csr_matvec as _csr_matvec
+except ImportError:
+    _csr_matvec = None
 
 # Concentration clipping bounds applied inside generated ODE/rate functions to
 # keep values within a numerically safe range and avoid overflow/underflow.
@@ -17,6 +23,8 @@ CONCENTRATION_CLIP_MIN = 1e-16
 CONCENTRATION_CLIP_MAX = 1e+16
 _SCIPY_RTOL = 1e-3
 _SCIPY_ATOL = 1e-6
+_PECLET_TOL = 1e-12
+_CSR_INDEX_DTYPES = (np.dtype('int32'), np.dtype('int64'))
 # solve_ivp methods selectable through Lab.scipy_method. LSODA is the default.
 _SCIPY_METHODS = ('LSODA', 'BDF', 'Radau', 'RK45', 'RK23', 'DOP853')
 
@@ -58,14 +66,120 @@ class BoundaryConditionType(enum.Enum):
     of zero gives a zero gradient. DANCKWERTS prescribes the sum of diffusive
     and advective fluxes. A value of zero closes the boundary.
 
-    A Neumann ('neumann' or 'flux') inlet (top w > 0 or bottom w < 0)
-    can grow spuriously at cell Pe = |w|*dx/D > 2 with a Dirichlet or
-    closed outlet. For uniform porosity, the inlet diagonal contribution
-    s_b*(1 - Pe/2) becomes anti-diffusive. Use 'danckwerts' for inlets.
+    Face Peclet numbers above 2 allow central advection to oscillate.
+    With uniform porosity this threshold is |w|*dx/D > 2. Above a
+    boundary Peclet of 2, a Neumann inlet or a Danckwerts outlet (even
+    a closed one) is anti-diffusive and the solution can grow.
+    TransportStabilityWarning reports these risks. Use Danckwerts at
+    inlets. Courant informs temporal resolution. The Fourier diagnostic
+    should stay at or below 1 to keep the explicit diagonal non-negative.
     """
     DIRICHLET = 'dirichlet'
     NEUMANN = 'neumann'
     DANCKWERTS = 'danckwerts'
+
+
+class TransportStabilityWarning(UserWarning):
+    """The implicit transport matrix loses positivity."""
+
+
+@dataclass(frozen=True)
+class TransportDiagnostics:
+    """Dimensionless checks for the assembled Crank-Nicolson matrices."""
+
+    peclet: float  # Largest directional face Peclet over active rows.
+    courant: float  # Maximum absolute Courant number.
+    fourier: float  # Largest normalized explicit diagonal loss.
+    boundary_peclet: tuple  # Top and bottom, zero for inactive directions.
+    anti_diffusive: tuple  # Boundary names with negative transport diagonal.
+    nonpositive_diagonal: tuple  # Boundary names with AL diagonal <= 0.
+    _boundary_kinds: tuple = field(default=(None, None), repr=False, compare=False)
+
+    @property
+    def loses_positivity(self):
+        return bool(self.peclet > 2 * (1 + _PECLET_TOL) or self.anti_diffusive
+                    or self.nonpositive_diagonal)
+
+    def message(self, species=None):
+        """Return the warning text when the implicit matrix loses positivity."""
+        if not self.loses_positivity:
+            return None
+        prefix = "Transport" if species is None else f"Transport for species {species!r}"
+        parts = [f"{prefix} loses positivity."]
+        if self.peclet > 2 * (1 + _PECLET_TOL):
+            parts.append(
+                f"The face Peclet number reaches {self.peclet:.6g} (> 2), so central "
+                "advection can oscillate and give negative concentrations. "
+                "Refine the grid until the face Peclet number is at most 2.")
+        for boundary, peclet, kind in zip(
+                ('top', 'bottom'), self.boundary_peclet, self._boundary_kinds):
+            if boundary in self.anti_diffusive:
+                parts.append(_anti_diffusive_message(boundary, peclet, kind))
+        for boundary in self.nonpositive_diagonal:
+            parts.append(f"The {boundary} boundary row has a non-positive implicit diagonal. "
+                         "Reduce dt.")
+        parts.append(
+            f"(Courant |w|*dt/dx = {self.courant:.6g}, "
+            f"effective Fourier number = {self.fourier:.6g}. "
+            "Crank-Nicolson is stable at any dt for pure diffusion.)")
+        return " ".join(parts)
+
+
+def _anti_diffusive_message(boundary, peclet, kind):
+    explanation = f"is anti-diffusive (boundary Peclet {peclet:.6g} > 2) and the solution can grow."
+    if kind is BoundaryConditionType.NEUMANN:
+        return f"The {boundary} 'neumann' inlet row {explanation} Use 'danckwerts' at inlets."
+    if kind is BoundaryConditionType.DANCKWERTS:
+        return f"The {boundary} 'danckwerts' outlet row {explanation} Refine dx near the outlet."
+    return f"The {boundary} boundary row {explanation}"
+
+
+def transport_diagnostics(AL, AR, phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx):
+    """Return advection and time-step diagnostics for matrices from the same grid.
+
+    The face Peclet number accounts for the harmonic face porosity and only
+    uses entries in active rows. The Fourier number is max(1 - diag(AR)/phi),
+    which reaches 1 when an explicit diagonal is zero. Courant and Fourier
+    are informational. Only loss of implicit positivity triggers a warning.
+    """
+    top, bottom = _validate_bc_combination(bc_top_type, bc_bot_type)
+    phi = np.asarray(phi, dtype=float)
+    w = np.broadcast_to(np.asarray(adv_coef, dtype=float), phi.shape)
+    phi_face = 2 * phi[:-1] * (phi[1:] / (phi[:-1] + phi[1:]))
+    scale = dx / (phi_face * diff_coef)
+    pe_up = phi[1:] * w[1:] * scale
+    pe_lo = -phi[:-1] * w[:-1] * scale
+    # Dirichlet rows have no neighbour entry, including on a two-node grid.
+    if top is BoundaryConditionType.DIRICHLET:
+        pe_up = pe_up[1:]
+    if bottom is BoundaryConditionType.DIRICHLET:
+        pe_lo = pe_lo[:-1]
+    peclet = max(float(np.max(pe_up, initial=0.0)), float(np.max(pe_lo, initial=0.0)))
+
+    anti_diffusive, boundary_peclet, nonpositive = [], [], []
+    boundaries = (('top', top, 0, 1), ('bottom', bottom, -1, -1))
+    for name, kind, node, inward in boundaries:
+        if kind is BoundaryConditionType.DIRICHLET:
+            boundary_peclet.append(0.0)
+            continue
+        sigma = 1 if kind is BoundaryConditionType.DANCKWERTS else -1
+        pe = float(-sigma * inward * phi[node] * w[node] * scale[node])
+        boundary_peclet.append(max(pe, 0.0))
+        if pe > 2 * (1 + _PECLET_TOL):
+            anti_diffusive.append(name)
+        if AL[node, node] <= 0:
+            nonpositive.append(name)
+    return TransportDiagnostics(
+        peclet=peclet, courant=float(np.max(np.abs(w)) * dt / dx),
+        fourier=float(np.max(1.0 - AR.diagonal() / phi)),
+        boundary_peclet=tuple(boundary_peclet), anti_diffusive=tuple(anti_diffusive),
+        nonpositive_diagonal=tuple(nonpositive), _boundary_kinds=(top, bottom))
+
+
+def _warn_if_unstable(diagnostics, species=None, stacklevel=3):
+    message = diagnostics.message(species)
+    if message is not None:
+        warnings.warn(message, TransportStabilityWarning, stacklevel=stacklevel)
 
 
 # Case-insensitive boundary-condition strings and their canonical kinds.
@@ -181,6 +295,13 @@ def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
             diff_coef is not a finite positive scalar.
         InvalidBoundaryConditionError: If either boundary type is invalid.
     """
+    AL, AR = _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, N)
+    _warn_if_unstable(transport_diagnostics(
+        AL, AR, phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx))
+    return AL, AR
+
+
+def _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, N):
     # Input validation
     if dx <= 0:
         raise ValueError(f"dx must be positive, got {dx}")
@@ -196,16 +317,6 @@ def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
         raise ValueError("Porosity (phi) cannot contain zero or negative values")
     _validate_diffusion_coefficient(diff_coef)
 
-    s = phi * diff_coef * dt / dx / dx
-
-    # Diffusion stability check (Von Neumann criterion)
-    cfl = float(np.max(np.abs(np.asarray(s))))
-    if cfl > 0.25:
-        warnings.warn(
-            f"Diffusion stability condition may be violated: max coefficient = {cfl:.4f} > 0.25. "
-            "Consider reducing dt or increasing dx.",
-            stacklevel=2
-        )
     q = phi * adv_coef * dt / dx
     # This form of the harmonic mean returns phi exactly for equal neighbours.
     phi_face = 2 * phi[:-1] * (phi[1:] / (phi[:-1] + phi[1:]))
@@ -251,16 +362,55 @@ def update_matrices_due_to_bc(AR, profile, phi, diff_coef, adv_coef,
     inward advective flux of the boundary node, averaged over the step.
     """
     top_type, bot_type = _validate_bc_combination(bc_top_type, bc_bot_type)
-    if top_type is BoundaryConditionType.DIRICHLET:
+    return _apply_boundary_values(AR, profile, top_type, bc_top, bot_type, bc_bot,
+                                  phi, diff_coef, dt, dx)
+
+
+def _compatible_csr_arrays(indptr, indices, data):
+    return (indptr.dtype == indices.dtype
+            and indices.dtype in _CSR_INDEX_DTYPES
+            and data.dtype == np.float64
+            and indptr.flags.carray and indices.flags.carray and data.flags.carray)
+
+
+def _is_float64_vector(array, length):
+    return (type(array) is np.ndarray and array.dtype == np.float64
+            and array.shape == (length,) and array.flags.carray)
+
+
+def _transport_matvec(AR, profile, out):
+    if (_csr_matvec is None or out is None or type(AR) not in (csr_matrix, csr_array)
+            or not _is_float64_vector(profile, AR.shape[1])
+            or not _is_float64_vector(out, AR.shape[0])):
+        return AR @ profile
+    indptr, indices, data = AR.indptr, AR.indices, AR.data
+    if not _compatible_csr_arrays(indptr, indices, data):
+        return AR @ profile
+    # SciPy's CSR kernel accumulates into the supplied output.
+    out.fill(0.0)
+    _csr_matvec(*AR.shape, indptr, indices, data, profile, out)
+    return out
+
+
+def _apply_boundary_values(AR, profile, top_type, bc_top, bot_type, bc_bot,
+                           phi, diff_coef, dt, dx, *, rhs=True, out=None):
+    top_fixed = top_type is BoundaryConditionType.DIRICHLET
+    bottom_fixed = bot_type is BoundaryConditionType.DIRICHLET
+    if top_fixed:
         profile[0] = bc_top
-    if bot_type is BoundaryConditionType.DIRICHLET:
+    if bottom_fixed:
         profile[-1] = bc_bot
-    B = AR.dot(profile)
-    s = phi * diff_coef * dt / dx / dx
-    if top_type is not BoundaryConditionType.DIRICHLET:
-        B[0] = B[0] + _flux_forcing(bc_top, s[0], phi[0], diff_coef, dx)
-    if bot_type is not BoundaryConditionType.DIRICHLET:
-        B[-1] = B[-1] + _flux_forcing(bc_bot, s[-1], phi[-1], diff_coef, dx)
+    if not rhs:
+        return profile, None
+    B = _transport_matvec(AR, profile, out)
+    if not top_fixed:
+        phi_top = phi[0]
+        s_top = phi_top * diff_coef * dt / dx / dx
+        B[0] = B[0] + _flux_forcing(bc_top, s_top, phi_top, diff_coef, dx)
+    if not bottom_fixed:
+        phi_bottom = phi[-1]
+        s_bot = phi_bottom * diff_coef * dt / dx / dx
+        B[-1] = B[-1] + _flux_forcing(bc_bot, s_bot, phi_bottom, diff_coef, dx)
     return profile, B
 
 

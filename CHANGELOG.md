@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-12-01
+
+### Added
+- `desolver.transport_diagnostics(...)` returns `TransportDiagnostics` with
+  face and boundary Peclet numbers, the Courant number, and the effective
+  Fourier number. `TransportStabilityWarning` reports loss of implicit
+  transport positivity. (#65)
+
+### Changed
+- `Column.change_boundary_conditions(..., verbose=False)` is quiet by default.
+  Set `verbose=True` to print boundary changes. (#65)
+
+### Fixed
+- Remove the diffusion time-step warning for Crank-Nicolson. The effective
+  Fourier number remains available to assess the explicit diagonal. (#65)
+- Validate transport boundary kinds before applying boundary changes. (#65)
+
+### Performance
+- Reuse the transport factorization for boundary value and alias changes.
+  Reuse a right-hand-side buffer for compatible CSR products and avoid
+  redundant right-hand-side builds during coupled steps. (#65)
+
 ## [4.0.0] - 2026-11-30
 
 ### Added

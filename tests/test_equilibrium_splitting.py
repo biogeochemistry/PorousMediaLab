@@ -7,10 +7,6 @@ from porousmedialab.batch import Batch
 from porousmedialab.column import Column
 from porousmedialab.equilibriumsolver import solve_henry_law
 
-# Coarse grids keep the tests fast; the stability advisory is not under test.
-pytestmark = pytest.mark.filterwarnings('ignore:Diffusion stability condition')
-
-
 def _flux(value=0.0):
     return dict(bc_top_value=value, bc_top_type='flux', bc_bot_value=0, bc_bot_type='flux')
 
