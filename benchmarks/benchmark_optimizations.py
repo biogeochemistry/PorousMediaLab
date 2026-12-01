@@ -60,7 +60,7 @@ def create_test_column(N: int, num_species: int, tend: float = 1.0, dt: float = 
 
     # Add species
     for i in range(num_species):
-        D = 10 - i
+        D = 10.0 / (1 + i)
         init_conc = 1.0 if i > 0 else 0.0
 
         col.add_species(
