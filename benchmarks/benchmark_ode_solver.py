@@ -116,15 +116,16 @@ def run_benchmark(
         # Add species
         for i in range(num_species):
             D = 10.0 / (1 + i) if with_transport else 0
-            init_conc = 1.0 if i > 0 else (0 if with_transport else 1.0)
+            fixed_inlet = with_transport and i == 0
+            init_conc = 0 if fixed_inlet else 1.0
 
             col.add_species(
                 theta=0.9,
                 name=f'S{i}',
                 D=D,
                 init_conc=init_conc,
-                bc_top_value=1 if i == 0 and with_transport else 0,
-                bc_top_type='dirichlet' if i == 0 and with_transport else 'flux',
+                bc_top_value=int(fixed_inlet),
+                bc_top_type='dirichlet' if fixed_inlet else 'flux',
                 bc_bot_value=0,
                 bc_bot_type='flux',
                 int_transport=with_transport
@@ -135,10 +136,6 @@ def run_benchmark(
         col.rates['R'] = 'k * S0 * S1'
         col.dcdt['S0'] = '-R'
         col.dcdt['S1'] = '-R'
-
-        # Other species are inert
-        for i in range(2, num_species):
-            col.dcdt[f'S{i}'] = '0'
 
         return col
 
