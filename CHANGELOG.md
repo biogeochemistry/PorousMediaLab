@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.1] - 2026-12-01
+
+### Fixed
+- Restored the themed documentation home page and corrected guide
+  examples and solver documentation. (#72)
+- Corrected the sediment model's reaction balances and solid deposition
+  boundaries. Updated the runnable tutorial and its concentration plots. (#72)
+- Restored the methanogenesis CO₂ term in the Roden calibration example
+  and removed the unused calibration parameter. (#72)
+- Corrected the analytical notebook's absolute error check, removed unused
+  plotting imports, and simplified the Watson iron and manganese plot. (#72)
+- Documented Jupyter installation and restored the v2.1.1 release history. (#72)
+
 ## [4.2.0] - 2026-12-01
 
 ### Added
@@ -362,13 +375,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.2.0] - 2026-06-03
 
-### Added
-- Input validation for numerical stability:
-  - Division-by-zero guards in `desolver.py` (dx, phi, diff_coef)
-  - Division-by-zero guards in `metrics.py` (pc_bias, apb, norm_rmse, NS, likelihood, index_agreement)
-  - Henry's constant validation in `equilibriumsolver.py`
-- CFL stability warning when coefficient exceeds 0.25
-
 ### Changed
 - Behavior-preserving structural refactor of the core solver and class contracts (ODE integration output is bit-for-bit identical):
   - Replaced string-based boundary-condition handling in `desolver.py` with a `BoundaryConditionType` enum (public string API and constant/flux aliases preserved)
@@ -376,25 +382,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - De-duplicated `Column` top/bottom flux estimators and unified `Batch`/`Column` acid-base concentration updates into `Lab`
   - Moved `Batch`/`Column` plotter aliases into mixins in `plotting_mixins.py`
 
-### Fixed
-- Global namespace pollution in `lab.py` when using `exec()` for rate functions
-
 ### Removed
-- `sensitivity.py` module (contained only unimplemented stubs)
 - Dead `element.py` module and legacy Python 2 compatibility code
 
 ### Tests
-- Added comprehensive tests for all new input validation
-- Added 28 tests for blackbox.py optimization module (0% → 85% coverage)
-- Added 9 integration tests validating mathematical correctness:
-  - Mass conservation in batch reactions
-  - Analytical solutions (1st/2nd order kinetics)
-  - Multi-species cascade reactions
-  - Michaelis-Menten kinetics
-  - Column transport with Dirichlet BCs
-  - Advection pulse transport
-  - Timestep convergence
 - Characterization, golden-value, and contract tests added alongside the refactor (test suite now 389 passing)
+
+## [2.1.1] - 2026-05-06
+
+### Added
+- GitHub Pages documentation site with a quickstart, Batch and Column guides,
+  and the Roden and sediment diagenesis tutorials.
+- `ode_method` selection for `Batch` and `numexpr_threads` for `Column`.
+- Custom output paths for `save_results_in_hdf5(filename)`,
+  `Column.save_final_profiles(directory)` and
+  `Column.load_initial_conditions(directory)`.
+- Input validation for the transport solver, metrics and Henry equilibrium,
+  missing or unknown `dcdt` species, and uniform time and space grids.
+- A warning when the diffusion time-step coefficient exceeds 0.25.
+- `NumericalInstabilityError` on floating-point failures in place of
+  `sys.exit()`.
+
+### Fixed
+- Butcher5 stage unpacking, ODE derivative ordering and rejection of unknown
+  ODE solver names.
+- Calibration comparisons at the measured depth, `percentage_deviation`,
+  and `coefficient_of_determination`.
+- NumPy 2 compatibility in `blackbox` by using `math.factorial`.
+- Global namespace pollution when compiling rate functions in `lab.py`.
+- Flux estimator `order` validation and mutable boundary defaults in
+  `RichardsModel`.
+- The plotter's `resoluion` typo and duplicate plot calls.
+
+### Removed
+- `sensitivity.py` stubs, the unfinished implicit ODE solver and broken
+  `PlotProps`.
+- Compiled Python 3.5 binaries in `lib/` and the obsolete `install.sh`,
+  `upload_pypi.sh` and `с_setup.py` scripts.
+
+### Performance
+- `Calibrator` accumulates values in lists before converting to arrays.
+
+### Tests
+- Added coverage for input validation, 28 blackbox tests and 9 integration
+  tests for conservation, analytical kinetics, transport and convergence.
 
 ## [2.1.0] - 2026-01-30
 

@@ -33,16 +33,15 @@ See the [changelog](https://github.com/biogeochemistry/PorousMediaLab/blob/maste
 
 **Robustness and maintainability** improvements with expanded test coverage:
 
-- Input validation across the solver: division-by-zero guards and a CFL stability warning catch unstable grids early
 - Behavior-preserving refactor of the core ODE/PDE solver and class contracts (boundary conditions, flux estimators, acid-base updates)
-- Removed unused code (`sensitivity.py` stubs, dead `element.py`, legacy Python 2 compatibility)
-- Test suite expanded to 389 tests, including mathematical-correctness integration tests
+- Removed dead `element.py` and legacy Python 2 compatibility code
+- Test suite expanded to 389 tests with characterization, golden-value and contract coverage
 
 ## What's New in v2.1.1
 
 **Correctness and packaging hardening** for solver setup and release artifacts:
 
-- Validates time and spatial grids to prevent silently shifted `dt` and `dx`
+- Adds division-by-zero guards and a diffusion stability warning, and validates time and spatial grids to prevent silently shifted `dt` and `dx`
 - Fixes ODE derivative ordering, `Batch` solver dispatch, flux estimators, and calibration depth comparisons
 - Removes obsolete binary build artifacts and legacy upload scripts from the source distribution
 
@@ -70,12 +69,12 @@ See the [changelog](https://github.com/biogeochemistry/PorousMediaLab/blob/maste
 
 # How to use
 
-Have a look at ["examples"](https://github.com/biogeochemistry/PorousMediaLab/tree/master/examples) folder.
+Start with the [documentation](https://biogeochemistry.github.io/PorousMediaLab/) and [example notebooks](https://github.com/biogeochemistry/PorousMediaLab/tree/master/examples).
 
 # Installation using pip
 
 - Install Python version 3.10 or higher ([click](https://www.python.org/downloads/));
-- To install the toolbox run ```pip install porousmedialab```
+- To install the toolbox run ```pip install porousmedialab jupyter```
 - In terminal run ```jupyter notebook```;
 - You will see the folders in your home folder. You can navigate in any folder and create a new notebook with your model.
 
@@ -123,7 +122,7 @@ After CI passes on the release commit on `master`, publish a GitHub Release with
 - Install Python version 3.10 or higher ([click](https://www.python.org/downloads/));
 - Download and unzip or clone (using git) this repository (PorousMediaLab);
 - Open terminal and go to the PorousMediaLab folder using ```cd``` command. If you have problems with the terminal, check this [guide](https://www.davidbaumgold.com/tutorials/command-line/);
-- Install dependencies: ```pip install numpy numexpr scipy matplotlib seaborn h5py```
+- Install dependencies: ```pip install numpy numexpr scipy matplotlib seaborn h5py jupyter```
 - In terminal run command ```jupyter notebook```;
 - You will see the folders of the PorousMediaLab project; you can go in "examples" folder and play with them.
 
@@ -151,7 +150,7 @@ Igor Markelov (2020). Modelling Biogeochemical Cycles Across Scales: From Whole-
 I am looking for contributors specifically for incorporation of:
 
 - sensitivity tests
-- unsaturated flow
+- coupling unsaturated flow to transport ([#82](https://github.com/biogeochemistry/PorousMediaLab/issues/82))
 - thermodynamic calculations
 - your crazy ideas and needs
 
