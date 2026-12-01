@@ -3,6 +3,7 @@
 import pytest
 import numpy as np
 from numpy.testing import assert_allclose
+from scipy.optimize import brentq
 
 from porousmedialab.phcalc import Acid, Neutral, System
 
@@ -269,35 +270,34 @@ class TestAcidBaseIntegration:
     """Integration tests for acid-base calculations."""
 
     def test_phosphate_buffer(self):
-        """Phosphoric acid system should converge to a solution."""
-        # Dihydrogen phosphate / hydrogen phosphate
-        # The System finds charge balance
-        phosphoric = Acid(pKa=[2.148, 7.198, 12.375], charge=0, conc=0.1)
-        system = System(phosphoric)
+        """Phosphoric acid should satisfy independent electroneutrality."""
+        pKa = np.array([2.148, 7.198, 12.375])
+        concentration = 0.1
+        system = System(Acid(pKa=pKa, charge=0, conc=concentration))
         system.pHsolve(guess=4.0)
-        # Should converge to some pH value (exact value depends on implementation)
-        assert hasattr(system, 'pH')
-        assert 0.0 < system.pH < 14.0
+
+        dissociation_products = np.r_[1, np.cumprod(10**(-pKa))]
+        charges = np.arange(4)
+
+        def charge_balance(pH):
+            h = 10.0**(-pH)
+            terms = h**(3 - charges) * dissociation_products
+            alphas = terms / terms.sum()
+            return h - 1e-14 / h - concentration * (charges @ alphas)
+
+        # The independent reference gives pH 1.631738669604935 on the baseline.
+        pH_reference = brentq(charge_balance, 0, 14, xtol=1e-14)
+        assert abs(system.pH - pH_reference) < 1e-9
+        assert abs(charge_balance(system.pH)) <= 1e-12 * concentration
 
     def test_henderson_hasselbalch(self):
-        """Verify consistency with Henderson-Hasselbalch equation."""
+        """The conjugate-base to acid ratio is 10 raised to pH - pKa."""
         pKa = 4.76
         acid = Acid(pKa=[pKa], charge=0, conc=0.1)
+        offsets = np.arange(-2, 3)
+        alphas = acid.alpha(pKa + offsets)
 
-        # At pH = pKa, ratio [A-]/[HA] = 1
-        alphas = acid.alpha(pKa)
-        ratio = alphas[1] / alphas[0]
-        assert_allclose(ratio, 1.0, rtol=0.01)
-
-        # At pH = pKa + 1, ratio should be 10
-        alphas = acid.alpha(pKa + 1)
-        ratio = alphas[1] / alphas[0]
-        assert_allclose(ratio, 10.0, rtol=0.1)
-
-        # At pH = pKa - 1, ratio should be 0.1
-        alphas = acid.alpha(pKa - 1)
-        ratio = alphas[1] / alphas[0]
-        assert_allclose(ratio, 0.1, rtol=0.1)
+        assert_allclose(alphas[:, 1] / alphas[:, 0], 10.0**offsets, rtol=1e-12, atol=0)
 
 
 class TestScalarSpeciation:

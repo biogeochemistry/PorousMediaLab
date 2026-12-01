@@ -3,8 +3,9 @@
 import pytest
 import numpy as np
 from numpy.testing import assert_allclose
-from scipy import special
 
+from tests.physics_helpers import column_inventory
+from porousmedialab.analytical_solutions import ogata_banks
 from porousmedialab.column import Column
 from porousmedialab.batch import Batch
 import porousmedialab.desolver as desolver
@@ -115,19 +116,33 @@ class TestAdvectionDiffusion:
 
         col.solve(verbose=False)
 
-        # Analytical solution for semi-infinite domain
-        x = col.x
-        sol = 0.5 * (
-            special.erfc((x - w * tend) / 2 / np.sqrt(D * tend)) +
-            np.exp(w * x / D) *
-            special.erfc((x + w * tend) / 2 / np.sqrt(D * tend))
-        )
+        # Baseline max error away from the bottom boundary: 3.2293e-5.
+        n = col.N // 2
+        numerical = col.species['O2']['concentration'][:n, -1]
+        assert_allclose(numerical, ogata_banks(col.x[:n], tend, w, D), rtol=0, atol=1e-4)
 
-        # Compare in region away from boundaries
-        numerical = col.species['O2']['concentration'][:, -1]
-        # Only compare first half where boundary effects minimal
-        n = len(x) // 2
-        assert max(abs(numerical[:n] - sol[:n])) < 0.05
+
+def _closed_cosine_column(dx):
+    col = Column(length=10, dx=dx, tend=1, dt=0.02 * dx)
+    mode = np.cos(np.pi * col.x / col.length)
+    col.add_species(
+        theta=1, name='C', D=1, init_conc=1 + 0.5 * mode,
+        bc_top_value=0, bc_top_type='flux',
+        bc_bot_value=0, bc_bot_type='flux',
+    )
+    col.solve(verbose=False)
+    return col, mode
+
+
+def test_cosine_mode_converges_at_second_order():
+    errors = []
+    for dx in (0.5, 0.25, 0.125):
+        col, mode = _closed_cosine_column(dx)
+        analytical = 1 + 0.5 * mode * np.exp(-(np.pi / col.length)**2 * col.tend)
+        errors.append(np.max(np.abs(col.C.concentration[:, -1] - analytical)))
+
+    order = np.log2(np.array(errors[:-1]) / errors[1:])
+    assert np.all((1.9 <= order) & (order <= 2.1)), order
 
 
 class TestDiffusionSteadyState:
@@ -183,21 +198,21 @@ class TestMassConservation:
         assert_allclose(1.0, final_B + final_C, rtol=0.01)
 
     def test_column_closed_system_mass_conservation(self):
-        """Closed column (zero flux BC) should conserve mass."""
-        col = Column(length=10, dx=0.5, tend=1.0, dt=0.01, w=0)
-        col.add_species(
-            theta=1, name='C', D=1.0, init_conc=1.0,
-            bc_top_value=0, bc_top_type='flux',
-            bc_bot_value=0, bc_bot_type='flux'
-        )
+        """A nonuniform closed column conserves mass as its cosine mode decays."""
+        col, mode = _closed_cosine_column(dx=0.5)
+        mass = column_inventory(col)
+        assert_allclose(mass, mass[0], rtol=1e-12, atol=0)
 
-        col.solve(verbose=False)
+        # The half-cell zero-flux rows give a discrete cosine eigenvector.
+        decay_rate = 4 * col.C.D / col.dx**2 * np.sin(np.pi * col.dx / (2 * col.length))**2
+        g = (1 - decay_rate * col.dt / 2) / (1 + decay_rate * col.dt / 2)
+        discrete = 1 + 0.5 * mode[:, None] * g**np.arange(col.time.size)
+        assert_allclose(col.C.concentration, discrete, rtol=0, atol=1e-12)
 
-        # Total mass should be conserved (integral of concentration)
-        init_mass = col.species['C']['concentration'][:, 0].sum() * col.dx
-        final_mass = col.species['C']['concentration'][:, -1].sum() * col.dx
-
-        assert_allclose(final_mass, init_mass, rtol=0.01)
+        continuous_rate = col.C.D * (np.pi / col.length)**2
+        analytical = 1 + 0.5 * mode[:, None] * np.exp(-continuous_rate * col.time)
+        # Baseline maximum absolute error: 9.1862e-5.
+        assert_allclose(col.C.concentration, analytical, rtol=0, atol=3e-4)
 
 
 class TestSecondOrderReaction:
