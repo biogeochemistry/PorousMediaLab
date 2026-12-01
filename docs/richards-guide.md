@@ -133,8 +133,7 @@ faces are the end nodes and the midpoints between nodes. The
 `balance_residual()` check uses total storage and compares each cell's change
 against the net inflow over each output interval.
 
-Using this flow in `Column` transport is tracked in [Issue #82](https://github.com/biogeochemistry/PorousMediaLab/issues/82),
-which depends on Issues #62, #63, and #65.
+Using this flow in `Column` transport is tracked in [Issue #82](https://github.com/biogeochemistry/PorousMediaLab/issues/82).
 
 ## Limits
 

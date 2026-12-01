@@ -11,6 +11,7 @@ batch = Batch(tend=40, dt=1)
 ```
 
 **Parameters:**
+- `tstart` (float): Start time of simulation (default `0`)
 - `tend` (float): End time of simulation (in your chosen time units)
 - `dt` (float): Timestep for integration
 - `ode_method` (str): Reaction solver. Options are `'scipy'` (default),
@@ -26,7 +27,7 @@ batch = Batch(tend=40, dt=1)
 ## Adding Species
 
 ```python
-batch.add_species(name='O2', init_conc=0.2)
+batch.add_species(name='O2', init_conc=0.2, allow_negative=False)
 batch.add_species(name='CH4', init_conc=0.001)
 batch.add_species(name='CO2', init_conc=0)
 ```
@@ -34,6 +35,9 @@ batch.add_species(name='CO2', init_conc=0)
 **Parameters:**
 - `name` (str): Name of the chemical species (used in rate expressions)
 - `init_conc` (float): Initial concentration
+- `allow_negative` (bool): Set to `True` to skip the concentration floor for
+  signed variables. The default is `False`. `Temperature` can go negative
+  automatically.
 
 ## Defining Constants
 
@@ -47,20 +51,23 @@ batch.constants['T'] = 25            # Temperature
 
 ## Defining Rate Expressions
 
-Rate expressions are strings evaluated using [numexpr](https://github.com/pydata/numexpr):
+Rate expressions are strings. The SciPy solvers compile them to NumPy code.
+`'rk4'`, `'butcher5'` and their rate reconstruction evaluate them with
+numexpr. Use the operators and functions below for compatibility with every
+solver.
 
 ```python
 # First-order kinetics
-batch.rates['R1'] = 'k1 * A'
+batch.rates['R1'] = 'k1 * CH4'
 
 # Michaelis-Menten kinetics
-batch.rates['R2'] = 'Vmax * S / (Km + S)'
+batch.rates['R2'] = 'k1 * O2 / (Km + O2)'
 
 # Multiple terms
-batch.rates['R3'] = 'k1 * A * B / (Km + B)'
+batch.rates['R3'] = 'k1 * CH4 * O2 / (Km + O2)'
 
 # Inhibition term
-batch.rates['R4'] = 'k1 * A * Km_inh / (Km_inh + I)'
+batch.rates['R4'] = 'k1 * CH4 * Km / (Km + CO2)'
 ```
 
 **Available operators:** `+`, `-`, `*`, `/`, `**` (power)
@@ -72,15 +79,10 @@ batch.rates['R4'] = 'k1 * A * Km_inh / (Km_inh + I)'
 Define how each species concentration changes over time:
 
 ```python
-# Simple consumption and production
-batch.dcdt['A'] = '-R1'
-batch.dcdt['B'] = 'R1'
-
-# Multiple reactions affecting one species
-batch.dcdt['C'] = 'R1 - R2 + 0.5 * R3'
-
-# Stoichiometric coefficients
-batch.dcdt['O2'] = '-2 * R1 - 4 * R2'
+# Methane oxidation uses the R3 rate from above
+batch.dcdt['CH4'] = '-R3'
+batch.dcdt['O2'] = '-2 * R3'
+batch.dcdt['CO2'] = 'R3'
 ```
 
 ## Running the Simulation
@@ -129,17 +131,17 @@ Results are stored in species dictionaries:
 
 ```python
 # Get concentration time series (shape: [1, num_timesteps])
-conc = batch.A.concentration
+conc = batch.O2.concentration
 
 # Get final concentration
-final = batch.A.concentration[0, -1]
+final = batch.O2.concentration[0, -1]
 
 # Get time array
 time = batch.time
 
 # Plot concentration vs time
 import matplotlib.pyplot as plt
-plt.plot(batch.time, batch.A.concentration[0])
+plt.plot(batch.time, batch.O2.concentration[0])
 ```
 
 ## Plotting Methods
@@ -148,17 +150,23 @@ Built-in plotting methods:
 
 ```python
 # Plot single species
-batch.plot('A')
+batch.plot('O2')
 
 # Plot all species
 batch.plot_profiles()
 
 # Plot reaction rates
+batch.reconstruct_rates()
 batch.plot_rates()
 
 # Plot rate of change (delta)
 batch.plot_deltas()
 ```
+
+The SciPy solvers leave `estimated_rates` at zero until reconstruction.
+`plot_deltas()` works directly from concentration changes or stored
+deltas. Use `plot_rate(rate)` for a single reaction, `plot_delta(element)`
+for a single species and `plot_fractions()` for acid-base fractions.
 
 ## Saving Results
 
@@ -177,12 +185,14 @@ This creates `results.h5` containing:
 Pass a filename to write somewhere else:
 
 ```python
-batch.save_results_in_hdf5('outputs/batch-results.h5')
+batch.save_results_in_hdf5('batch-results.h5')
 ```
 
 ## Advanced: Henry Equilibrium
 
-For gas-liquid partitioning:
+For gas-liquid partitioning, specify the dimensionless ratio
+`Hcc = C_aq / C_gas`. The default `gas_water_ratio=None` assumes equal
+volumes. `henry_equilibrium` is an alias for `add_partition_equilibrium`.
 
 ```python
 # Add both aqueous and gas species
@@ -190,10 +200,10 @@ batch.add_species(name='CO2_aq', init_conc=0.001)
 batch.add_species(name='CO2_gas', init_conc=0)
 
 # Set Henry equilibrium (Hcc is dimensionless Henry constant)
-batch.henry_equilibrium(aq='CO2_aq', gas='CO2_gas', Hcc=0.83)
+batch.add_partition_equilibrium(aq='CO2_aq', gas='CO2_gas', Hcc=0.83)
 
 # For a headspace whose volume is 25% of the water volume, use this call instead:
-# batch.henry_equilibrium(aq='CO2_aq', gas='CO2_gas', Hcc=0.83, gas_water_ratio=0.25)
+# batch.add_partition_equilibrium(aq='CO2_aq', gas='CO2_gas', Hcc=0.83, gas_water_ratio=0.25)
 ```
 
 ## Advanced: Acid-Base Equilibrium
