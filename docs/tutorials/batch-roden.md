@@ -1,6 +1,7 @@
 # Tutorial: Organic Matter Degradation (Roden 2008)
 
-This tutorial recreates the organic matter degradation experiment from Roden et al. (2008), demonstrating how to model sequential terminal electron acceptor processes.
+This tutorial models organic matter degradation following Roden (2008)
+and shows how to represent sequential terminal electron acceptor processes.
 
 ## Overview
 
@@ -127,13 +128,16 @@ plt.show()
 
 ## Results
 
-![Batch Roden Results](../images/batch-roden-results.png)
+![Modeled and measured concentrations over 40 days](../images/batch-roden-results.png)
+
+The lines show the model and the points show measurements from Roden (2008).
+The plotting code above reproduces the model lines.
 
 The simulation shows the characteristic sequential pattern:
 
 1. **Days 0-2**: NO₃ is rapidly consumed (blue line drops to zero)
-2. **Days 2-15**: Fe(III) reduction dominates, Fe(II) accumulates (orange)
-3. **Days 10-25**: SO₄ reduction begins as Fe(III) depletes (orange drops)
+2. **Days 2-15**: Fe(III) reduction dominates, Fe(II) accumulates (red)
+3. **Days 10-25**: SO₄ (orange) drops as Fe(III) is depleted
 4. **Days 20+**: Methanogenesis starts as SO₄ depletes (green rises)
 
 CO₂ (purple) accumulates throughout as the product of all degradation pathways.
@@ -190,4 +194,8 @@ batch.plot_profiles()
 
 ## Reference
 
-Roden, E. E., & Jin, Q. (2011). Thermodynamics of microbial growth coupled to metabolism of glucose, ethanol, short-chain organic acids, and hydrogen. Applied and environmental microbiology, 77(5), 1907-1909.
+Roden, E. E. (2008). Microbiological Controls on Geochemical Kinetics 1:
+Fundamentals and Case Study on Microbial Fe(III) Oxide Reduction.
+In S. L. Brantley, J. D. Kubicki, and A. F. White (Eds.),
+*Kinetics of Water-Rock Interaction* (pp. 335-415). Springer.
+[doi:10.1007/978-0-387-73563-4_8](https://doi.org/10.1007/978-0-387-73563-4_8).

@@ -13,11 +13,17 @@ column = Column(length=25, dx=0.2, tend=1, dt=0.001, w=0.2)
 **Parameters:**
 - `length` (float): Domain length (e.g., sediment depth in cm)
 - `dx` (float): Grid spacing (mesh size)
+- `tstart` (float): Start time of simulation (default `0`)
 - `tend` (float): End time of simulation
 - `dt` (float): Timestep
 - `w` (float): Default advection velocity (burial rate)
 - `ode_method` (str): Reaction solver. Options are `'scipy'` (default),
   `'scipy_sequential'`, `'rk4'` and `'butcher5'`.
+- `numexpr_threads` (int): Optional process-wide numexpr thread count. Applies
+  to `'rk4'`, `'butcher5'` and their rate reconstruction.
+- `splitting` (str): `'lie'` (default) or `'strang'`. Strang splitting gives
+  second-order coupling of transport and kinetics. Equilibrium updates still
+  use first-order splitting.
 - `rtol`, `atol` (float): Relative and absolute tolerances for the SciPy solvers.
   Defaults are `1e-3` and `1e-6`. Absolute tolerance is in concentration units.
 - `scipy_method` (str): Integrator for `ode_method='scipy'`. Options are
@@ -40,7 +46,8 @@ column.add_species(
     bc_bot_value=0,         # Bottom boundary value
     bc_bot_type='flux',     # Bottom boundary type
     w=None,                 # Species-specific advection (optional)
-    int_transport=True      # Integrate transport? (True for dissolved)
+    int_transport=True,     # Integrate transport
+    allow_negative=False    # Apply the non-negative concentration floor
 )
 ```
 
@@ -53,6 +60,9 @@ column.add_species(
 - `bc_top_type`, `bc_bot_type`: See the boundary types below.
 - `w` (float): Species-specific advection velocity (uses column default if not set)
 - `int_transport` (bool): `True` for species with transport, `False` for immobile species
+- `allow_negative` (bool): Set to `True` to skip the concentration floor for
+  signed variables. The default is `False`. `Temperature` can go negative
+  automatically.
 
 ## Boundary Conditions
 
@@ -84,15 +94,21 @@ where `s_b = theta*D*dt/dx**2`.
 
 ## Dissolved vs. Solid Species
 
-**Dissolved species** (use porosity θ):
-```python
-phi = 0.9  # Porosity
-column.add_species(theta=phi, name='O2', D=368, ...)
-```
+Dissolved oxygen above uses the porosity `phi` for its phase fraction.
+Solid organic matter uses `1 - phi`.
 
-**Solid species** (use 1-porosity):
 ```python
-column.add_species(theta=1-phi, name='ite=OM', D=20, ...)
+phi = 0.9
+column.add_species(
+    theta=1-phi,
+    name='OM',
+    D=20,
+    init_conc=10,
+    bc_top_value=100,
+    bc_top_type='danckwerts',
+    bc_bot_value=0,
+    bc_bot_type='flux'
+)
 ```
 
 Solids typically have:
@@ -110,6 +126,15 @@ column.rates['R1'] = 'k * OM * O2'
 column.dcdt['OM'] = '-R1'
 column.dcdt['O2'] = '-R1'
 ```
+
+## Equilibrium in a column
+
+Register an aqueous and a gas species, then call
+`column.add_partition_equilibrium(aq, gas, Hcc)` with their names and the
+dimensionless ratio `Hcc = C_aq / C_gas`. Partitioning conserves
+`theta_aq * C_aq + theta_gas * C_gas` using each species' own `theta`.
+`henry_equilibrium` is an alias. For acid-base equilibrium, follow the
+[Batch Guide](batch-guide.md#advanced-acid-base-equilibrium).
 
 ## Running the Simulation
 
@@ -157,7 +182,14 @@ column.plot_depths('O2', [1, 5, 10])  # Depths in cm
 
 # Profiles at specific times
 column.plot_times('O2', [0.1, 0.5, 1.0])  # Times
+
+# Contour plots of reaction rates
+column.reconstruct_rates()
+column.plot_contourplots_of_rates()
 ```
+
+The SciPy solvers leave `estimated_rates` at zero during the solve.
+`reconstruct_rates()` evaluates the reaction rates from the stored concentrations.
 
 ## Flux Estimation
 
@@ -225,16 +257,19 @@ column.load_initial_conditions(directory='restart_profiles')
 
 ## Changing Boundary Conditions
 
-Change boundaries during simulation (inside a custom loop):
+In a custom time loop, pass the time index at which the boundary changes.
+The method is quiet by default. Set `verbose=True` to print the species
+and time of the change.
 
 ```python
 column.change_boundary_conditions(
     element='O2',
-    i=timestep_index,
+    i=1,  # Time index for this example
     bc_top_value=0.1,
     bc_top_type='dirichlet',
     bc_bot_value=0,
-    bc_bot_type='flux'
+    bc_bot_type='flux',
+    verbose=True
 )
 ```
 
@@ -307,12 +342,23 @@ sediment.plot_profiles()
 sediment.contour_plot('O2')
 ```
 
-![Sediment Contour Plot](images/sediment-column-01.png)
+For a larger reaction network, see the [sediment diagenesis tutorial](tutorials/sediment-column.md).
+The [Richards Guide](richards-guide.md#mapping-water-flow-to-a-column-grid) shows how
+`RichardsModel.to_column` maps water flow onto a column grid. Transport coupling
+is tracked in [Issue #82](https://github.com/biogeochemistry/PorousMediaLab/issues/82).
 
 ## Tips
 
-1. **Stability**: Ensure `dt` is small enough relative to `dx` (CFL condition)
-2. **Grid resolution**: Finer `dx` near boundaries where gradients are steepest
+1. **Transport stability.** Crank-Nicolson is stable at any `dt` for pure
+   diffusion. `TransportStabilityWarning` reports loss of implicit positivity
+   or an anti-diffusive boundary row. With uniform porosity, a face Péclet
+   number `|w|*dx/D > 2` can cause oscillations and negative concentrations.
+   The warning identifies non-positive implicit boundary diagonals.
+   `desolver.transport_diagnostics(...)` reports face and boundary Péclet
+   numbers, the Courant number and the effective Fourier number.
+2. **Grid resolution.** `Column` uses a uniform grid. Choose `dx` small
+   enough to put several nodes across the steepest front, such as the
+   oxygen penetration depth.
 3. **Solver selection**: Use `ode_method='scipy'` (default) for best performance
 4. **Units**: Common choices:
    - Length: cm
