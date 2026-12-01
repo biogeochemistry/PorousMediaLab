@@ -1,49 +1,61 @@
-from scipy import special
-import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
+"""Analytical comparisons for transport and first-order decay.
 
-from porousmedialab.column import Column
+The transport reference is Ogata and Banks (1961), USGS Professional Paper
+411-A. The solution assumes unit, uniform porosity (theta = 1). Use consistent
+units: position in L, time in T, velocity in L/T, and diffusivity in L²/T.
+Concentration has the same units as the prescribed boundary concentration.
+"""
+
+from typing import NamedTuple
+
+import numpy as np
+from scipy import special
+
 import porousmedialab.desolver as desolver
 
-sns.set_style("whitegrid")
+
+class Comparison(NamedTuple):
+    """Numerical and analytical profiles and their maximum absolute error."""
+
+    coordinate: np.ndarray
+    numerical: np.ndarray
+    analytical: np.ndarray
+    max_abs_error: float
 
 
-def transport_equation_boundary_effect():
-    '''Check the transport equation integrator'''
+def ogata_banks(x, t, w, D, c0=1.0) -> np.ndarray:
+    """Return the semi-infinite advection-diffusion solution as a float64 array.
 
-    w = 5
-    tend = 5
-    dx = 0.1
-    length = 30
-    phi = 1
-    dt = 0.001
-    lab = Column(length, dx, tend, dt, w)
-    D = 5
-    lab.add_species(
-        phi,
-        'O2',
-        D,
-        0,
-        bc_top_value=1,
-        bc_top_type='dirichlet',
-        bc_bot_value=0,
-        bc_bot_type='flux')
-    lab.solve()
-    x = np.linspace(0, lab.length, int(lab.length / lab.dx) + 1)
-    sol = 1 / 2 * (
-        special.erfc((x - lab.w * lab.tend) / 2 / np.sqrt(D * lab.tend)) +
-        np.exp(lab.w * x / D) * special.erfc(
-            (x + lab.w * lab.tend) / 2 / np.sqrt(D * lab.tend)))
+    The initial concentration is zero for x > 0, and the inlet concentration
+    at x = 0 is c0 for t > 0. Position may be array-like. Time and diffusivity
+    must be strictly positive, and all inputs must be finite.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    t, w, D, c0 = map(float, (t, w, D, c0))
+    if not np.all(np.isfinite([t, w, D, c0])) or not np.all(np.isfinite(x)):
+        raise ValueError("Ogata-Banks inputs must be finite")
+    if t <= 0 or D <= 0 or np.any(x < 0):
+        raise ValueError("Ogata-Banks requires t > 0, D > 0, and x >= 0")
+
+    scale = 2 * np.sqrt(D * t)
+    a = (x - w * t) / scale
+    b = (x + w * t) / scale
+    nonnegative = b >= 0
+    second = np.empty_like(x)
+    # w*x/D - b**2 = -a**2. For negative b, w < 0 keeps exp(w*x/D) bounded.
+    second[nonnegative] = np.exp(-a[nonnegative] ** 2) * special.erfcx(b[nonnegative])
+    negative = ~nonnegative
+    second[negative] = np.exp(w * x[negative] / D) * special.erfc(b[negative])
+    return np.asarray(c0 * (0.5 * (special.erfc(a) + second)))
+
+
+def _plot_comparison(coordinate, numerical, analytical, stride):
+    import matplotlib.pyplot as plt
 
     plt.figure()
-    plt.plot(x, sol, 'k', label='Analytical solution')
-    plt.scatter(
-        lab.x[::10],
-        lab.species['O2'].concentration[:, -1][::10],
-        marker='x',
-        label='Numerical')
-    plt.xlim([x[0], x[-1]])
+    plt.plot(coordinate, analytical, 'k', label='Analytical solution')
+    plt.scatter(coordinate[::stride], numerical[::stride], marker='x', label='Numerical')
+    plt.xlim([coordinate[0], coordinate[-1]])
     ax = plt.gca()
     ax.ticklabel_format(useOffset=False)
     ax.grid(linestyle='-', linewidth=0.2)
@@ -52,52 +64,44 @@ def transport_equation_boundary_effect():
     plt.show()
 
 
-def transport_equation_plot():
-    '''Check the transport equation integrator'''
+def _transport_comparison(length, bottom_boundary, plot):
+    from porousmedialab.column import Column
 
-    w = 5
-    tend = 5
-    dx = 0.1
-    length = 100
-    phi = 1
-    dt = 0.001
+    w, tend, dx, dt, D = 5, 5, 0.1, 0.001, 5
     lab = Column(length, dx, tend, dt, w)
-    D = 5
     lab.add_species(
-        phi,
-        'O2',
-        D,
-        0,
-        bc_top_value=1,
-        bc_top_type='dirichlet',
-        bc_bot_value=0,
-        bc_bot_type='dirichlet')
-    lab.solve()
-    x = np.linspace(0, lab.length, int(lab.length / lab.dx) + 1)
-    sol = 1 / 2 * (
-        special.erfc((x - lab.w * lab.tend) / 2 / np.sqrt(D * lab.tend)) +
-        np.exp(lab.w * x / D) * special.erfc(
-            (x + lab.w * lab.tend) / 2 / np.sqrt(D * lab.tend)))
-
-    plt.figure()
-    plt.plot(x, sol, 'k', label='Analytical solution')
-    plt.scatter(
-        lab.x[::10],
-        lab.species['O2'].concentration[:, -1][::10],
-        marker='x',
-        label='Numerical')
-    plt.xlim([x[0], x[-1]])
-    ax = plt.gca()
-    ax.ticklabel_format(useOffset=False)
-    ax.grid(linestyle='-', linewidth=0.2)
-    plt.legend()
-    plt.tight_layout()
-    plt.show()
+        theta=1, name='O2', D=D, init_conc=0,
+        bc_top_value=1, bc_top_type='dirichlet',
+        bc_bot_value=0, bc_bot_type=bottom_boundary,
+    )
+    lab.solve(verbose=plot)
+    x = lab.x
+    numerical = lab.species['O2'].concentration[:, -1]
+    analytical = ogata_banks(x, tend, w, D)
+    return x, numerical, analytical
 
 
-def reaction_equation_plot():
-    '''Check the reaction equation integrator'''
+def transport_equation_boundary_effect(*, plot=True) -> Comparison:
+    """Compare profiles and report the error on the upstream half of the column."""
+    x, numerical, analytical = _transport_comparison(30, 'flux', plot)
+    upstream = x <= x[-1] / 2
+    error = float(np.max(np.abs(numerical[upstream] - analytical[upstream])))
+    if plot:
+        _plot_comparison(x, numerical, analytical, stride=10)
+    return Comparison(x, numerical, analytical, error)
 
+
+def transport_equation_plot(*, plot=True) -> Comparison:
+    """Compare the numerical transport profile with the semi-infinite solution."""
+    x, numerical, analytical = _transport_comparison(100, 'dirichlet', plot)
+    error = float(np.max(np.abs(numerical - analytical)))
+    if plot:
+        _plot_comparison(x, numerical, analytical, stride=10)
+    return Comparison(x, numerical, analytical, error)
+
+
+def reaction_equation_plot(*, plot=True) -> Comparison:
+    """Compare RK4 with the exact first-order decay solution."""
     C0 = {'C': 1}
     coef = {'k': 2}
     rates = {'R': 'k*C'}
@@ -105,21 +109,14 @@ def reaction_equation_plot():
     dt = 0.001
     T = 10
     time = np.linspace(0, T, int(T / dt) + 1)
-    num_sol = np.array(C0['C'])
-    for i in range(1, len(time)):
+    num_sol = np.empty(time.size)
+    num_sol[0] = C0['C']
+    for i in range(1, time.size):
         C_new, _, _ = desolver.ode_integrate(
             C0, dcdt, rates, coef, dt, solver='rk4')
-        C0['C'] = C_new['C']
-        num_sol = np.append(num_sol, C_new['C'])
-    assert max(num_sol - np.exp(-coef['k'] * time)) < 1e-5
-
-    plt.figure()
-    plt.plot(time, np.exp(-coef['k'] * time), 'k', label='Analytical solution')
-    plt.scatter(time[::100], num_sol[::100], marker='x', label='Numerical')
-    plt.xlim([time[0], time[-1]])
-    ax = plt.gca()
-    ax.ticklabel_format(useOffset=False)
-    ax.grid(linestyle='-', linewidth=0.2)
-    plt.legend()
-    plt.tight_layout()
-    plt.show()
+        num_sol[i] = C0['C'] = C_new['C']
+    exact = np.exp(-coef['k'] * time)
+    error = float(np.max(np.abs(num_sol - exact)))
+    if plot:
+        _plot_comparison(time, num_sol, exact, stride=100)
+    return Comparison(time, num_sol, exact, error)

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-12-01
+
+### Added
+- `analytical_solutions.ogata_banks` computes the semi-infinite transport
+  solution without overflow from the exponential and error-function product.
+  The three comparison demos return a `Comparison` and accept `plot=False`. (#71)
+
+### Changed
+- Physics tests check exact solutions, conserved inventories, pulse moments,
+  and convergence rates. (#71)
+- ODE benchmarks report median timings and compare the two SciPy methods'
+  concentration histories. Coupled benchmarks use positive diffusivities
+  for every species, and CI runs the three quick benchmarks. (#71)
+
+### Fixed
+- Importing `analytical_solutions` preserves the active Matplotlib style. (#71)
+
 ## [4.1.0] - 2026-12-01
 
 ### Added
