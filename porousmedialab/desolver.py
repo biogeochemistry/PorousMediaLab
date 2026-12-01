@@ -386,6 +386,97 @@ def _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, 
     return AL, AR
 
 
+@dataclass(frozen=True)
+class BoundaryFlux:
+    """Boundary exchange per unit bulk area, outward-positive at both ends."""
+
+    top_flux: float | np.ndarray
+    top_advective: float | np.ndarray
+    bottom_flux: float | np.ndarray
+    bottom_advective: float | np.ndarray
+
+    @property
+    def top_diffusive(self):
+        return self.top_flux - self.top_advective
+
+    @property
+    def bottom_diffusive(self):
+        return self.bottom_flux - self.bottom_advective
+
+
+def _control_volume_weights(N, dx):
+    weights = np.full(N, float(dx))
+    weights[0] = weights[-1] = dx / 2
+    return weights
+
+
+def _boundary_budget_coefficients(phi, diff_coef, adv_coef, dx):
+    """Return the two inner face coefficients, outer advection and storage."""
+    phi = np.asarray(phi, dtype=float)
+    w = np.broadcast_to(np.asarray(adv_coef, dtype=float), phi.shape)
+    top, top_next, bottom_prev, bottom = map(float, (phi[0], phi[1], phi[-2], phi[-1]))
+    q_top = top * float(w[0])
+    q_bottom = bottom * float(w[-1])
+    # Match the harmonic face porosity used by _assemble_AL_AR.
+    top_face = 2 * top * (top_next / (top + top_next))
+    bottom_face = 2 * bottom_prev * (bottom / (bottom_prev + bottom))
+    diff_coef, dx = float(diff_coef), float(dx)
+    top_diffusion = top_face * diff_coef / dx
+    bottom_diffusion = bottom_face * diff_coef / dx
+    half_dx = dx / 2
+    return (
+        top_diffusion + q_top / 2, -top_diffusion + top_next * float(w[1]) / 2,
+        bottom_diffusion + bottom_prev * float(w[-2]) / 2, -bottom_diffusion + q_bottom / 2,
+        q_top, q_bottom, half_dx * top, half_dx * bottom,
+    )
+
+
+def _transport_window_budget(coefs, start, solved, top_dirichlet, bottom_dirichlet,
+                             dt, lam=0.5, *, two_nodes=False):
+    """Return outward amounts from the two half-cell transport balances."""
+    window = _prepare_boundary_budget(coefs, top_dirichlet, bottom_dirichlet, dt, two_nodes, lam)
+    old_top, old_top_next, old_bottom_prev, old_bottom = start
+    new_top, new_top_next, new_bottom_prev, new_bottom = solved
+    return _transport_window_budget_values(
+        window, None, old_top, old_top_next, old_bottom_prev, old_bottom,
+        new_top, new_top_next, new_bottom_prev, new_bottom)
+
+
+def _prepare_boundary_budget(coefs, top_dirichlet, bottom_dirichlet, dt, two_nodes, lam=0.5):
+    """Cache time weights and the leading factor in each advective amount."""
+    a_top, b_top, a_bottom, b_bottom, q_top, q_bottom, m_top, m_bottom = coefs
+    return (a_top, b_top, a_bottom, b_bottom, -dt * q_top, dt * q_bottom, m_top, m_bottom,
+            top_dirichlet, bottom_dirichlet, dt, two_nodes, 1 - lam, lam)
+
+
+def _transport_window_budget_values(window, pending,
+                                     old_top, old_top_next, old_bottom_prev, old_bottom,
+                                     new_top, new_top_next, new_bottom_prev, new_bottom):
+    """Evaluate the same balance for a standalone window or a pending step."""
+    (a_top, b_top, a_bottom, b_bottom, top_advection, bottom_advection, m_top, m_bottom,
+     top_dirichlet, bottom_dirichlet, dt, two_nodes, explicit, lam) = window
+    top_mean = new_top if top_dirichlet else explicit * old_top + lam * new_top
+    bottom_mean = new_bottom if bottom_dirichlet else explicit * old_bottom + lam * new_bottom
+    if two_nodes:
+        # On a two-node grid both inner faces see both boundary pins.
+        top_next_mean, bottom_prev_mean = bottom_mean, top_mean
+    else:
+        top_next_mean = explicit * old_top_next + lam * new_top_next
+        bottom_prev_mean = explicit * old_bottom_prev + lam * new_bottom_prev
+    top_face = a_top * top_mean + b_top * top_next_mean
+    bottom_face = a_bottom * bottom_prev_mean + b_bottom * bottom_mean
+    top_flux = -m_top * (new_top - old_top) - dt * top_face
+    top_adv = top_advection * top_mean
+    bottom_flux = -m_bottom * (new_bottom - old_bottom) + dt * bottom_face
+    bottom_adv = bottom_advection * bottom_mean
+    if pending is None:
+        return top_flux, top_adv, bottom_flux, bottom_adv
+    pending[0] += top_flux
+    pending[1] += top_adv
+    pending[2] += bottom_flux
+    pending[3] += bottom_adv
+
+
 def _flux_forcing(value, s_b, phi_b, diff_coef, dx):
     """Return 2*dt/dx*value in the arithmetic order used for zero advection."""
     return 2 * 2 * value * (s_b / 2) * dx / phi_b / diff_coef
