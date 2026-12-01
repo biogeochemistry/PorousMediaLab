@@ -22,7 +22,8 @@ Step-by-step tutorials with real-world examples:
 
 - **Batch Module** - 0D closed-system reaction simulations
 - **Column Module** - 1D advection-diffusion-reaction equation solver
-- **Flexible Reactions** - Define rates using string expressions with numexpr
+- **Flexible Reactions** - Define rates as string expressions
+- **Unsaturated flow** - Richards water flow mapped onto Column grids ([guide](richards-guide.md))
 - **pH Equilibrium** - Built-in acid-base chemistry calculations
 - **Henry Equilibrium** - Gas-liquid partitioning
 - **Calibration** - Parameter optimization against experimental data
