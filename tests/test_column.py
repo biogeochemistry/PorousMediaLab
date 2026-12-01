@@ -1,5 +1,6 @@
 """Tests for Column model (1D advection-diffusion-reaction)."""
 
+import inspect
 import warnings
 
 import pytest
@@ -315,26 +316,39 @@ class TestColumnBoundaryConditions:
     def test_warning_names_species_and_points_to_matrix_build_caller(self, tmp_path):
         col = Column(length=4, dx=1, tend=0.02, dt=0.01, w=5)
         with pytest.warns(TransportStabilityWarning, match="species 'A'") as caught:
+            expected_lineno = inspect.currentframe().f_lineno + 1
             col.add_species(theta=1, name='A', D=1.0, init_conc=1.0,
                             bc_top_value=0, bc_top_type='flux',
                             bc_bot_value=0, bc_bot_type='dirichlet')
         assert len(caught) == 1
         assert caught[0].filename == __file__
+        assert caught[0].lineno == expected_lineno
 
         with warnings.catch_warnings():
             warnings.simplefilter('error', TransportStabilityWarning)
             col.solve(verbose=False)
             col.change_boundary_conditions('A', 1, 0.1, 'flux', 0, 'dirichlet')
         with pytest.warns(TransportStabilityWarning, match="species 'A'") as caught:
+            expected_lineno = inspect.currentframe().f_lineno + 1
             col.change_boundary_conditions('A', 1, 0.1, 'danckwerts', 0, 'dirichlet')
         assert len(caught) == 1
         assert caught[0].filename == __file__
+        assert caught[0].lineno == expected_lineno
 
         col.save_final_profiles(directory=tmp_path)
         with pytest.warns(TransportStabilityWarning, match="species 'A'") as caught:
+            expected_lineno = inspect.currentframe().f_lineno + 1
             col.load_initial_conditions(directory=tmp_path)
         assert len(caught) == 1
         assert caught[0].filename == __file__
+        assert caught[0].lineno == expected_lineno
+
+        with pytest.warns(TransportStabilityWarning, match="species 'A'") as caught:
+            expected_lineno = inspect.currentframe().f_lineno + 1
+            col.template_AL_AR('A')
+        assert len(caught) == 1
+        assert caught[0].filename == __file__
+        assert caught[0].lineno == expected_lineno
 
     def test_value_and_alias_changes_reuse_matrices_and_apply_values(self, capsys):
         col = self._deposition_column(0, 'flux', 0.0, 'dirichlet', 0.0)
@@ -358,6 +372,69 @@ class TestColumnBoundaryConditions:
         assert all(col.C[key] is value for key, value in before.items())
         assert col.profiles['C'] is previous_profile
 
+    def test_warning_as_error_leaves_new_species_unregistered(self):
+        col = Column(length=4, dx=1, tend=0.02, dt=0.01, w=5)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', TransportStabilityWarning)
+            with pytest.raises(TransportStabilityWarning):
+                col.add_species(theta=1, name='A', D=1, init_conc=1,
+                                bc_top_type='flux', bc_top_value=0,
+                                bc_bot_type='dirichlet', bc_bot_value=0)
+        assert 'A' not in col.species
+        assert 'A' not in col.profiles
+
+    def test_warning_as_error_preserves_profile_during_initial_condition_load(self, tmp_path):
+        col = self._deposition_column(0, 'flux', 0.0, 'dirichlet', 0.0)
+        profile = col.profiles['C'].copy()
+        rhs = col.C.B.copy()
+        np.savetxt(tmp_path / 'C.csv', np.column_stack((col.x, np.ones(col.N))), delimiter=',')
+        col.C.w = 5
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', TransportStabilityWarning)
+            with pytest.raises(TransportStabilityWarning):
+                col.load_initial_conditions(directory=tmp_path)
+        np.testing.assert_array_equal(col.profiles['C'], profile)
+        np.testing.assert_array_equal(col.C.concentration[:, 0], profile)
+        np.testing.assert_array_equal(col.C.B, rhs)
+
+    def test_invalid_bottom_flux_preserves_rhs_and_boundary_values(self):
+        col = Column(length=2, dx=1, tend=0.02, dt=0.01)
+        col.add_species(theta=1, name='C', D=1.0, init_conc=1.0,
+                        bc_top_type='flux', bc_top_value=0,
+                        bc_bot_type='flux', bc_bot_value=0)
+        rhs = col.C.B
+        previous_rhs = rhs.copy()
+        with pytest.raises(TypeError):
+            col.change_boundary_conditions('C', 0, 1.0, 'flux', 'bad', 'flux')
+        assert col.C.B is rhs
+        np.testing.assert_array_equal(rhs, previous_rhs)
+        assert (col.C.bc_top_value, col.C.bc_bot_value) == (0.0, 0.0)
+        col.transport_integrate_one_element('C', 1)
+        assert_allclose(col.profiles['C'], 1.0, rtol=0, atol=1e-14)
+
+    @pytest.mark.parametrize('warnings_as_errors', [False, True])
+    def test_singular_boundary_change_warns_before_factorization(self, warnings_as_errors):
+        col = Column(length=1, dx=1, tend=2, dt=1, w=4)
+        col.add_species(theta=1, name='A', D=1, init_conc=[1, 2],
+                        bc_top_type='dirichlet', bc_top_value=1,
+                        bc_bot_type='dirichlet', bc_bot_value=2)
+        old_objects = {key: col.A[key] for key in ('AL', 'AR', 'AL_lu', 'B')}
+        rhs = col.A.B.copy()
+        if warnings_as_errors:
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', TransportStabilityWarning)
+                with pytest.raises(TransportStabilityWarning, match='non-positive implicit diagonal'):
+                    col.change_boundary_conditions('A', 1, 0, 'flux', 2, 'dirichlet')
+        else:
+            with pytest.warns(TransportStabilityWarning, match='non-positive implicit diagonal'):
+                with pytest.raises(RuntimeError, match='singular'):
+                    col.change_boundary_conditions('A', 1, 0, 'flux', 2, 'dirichlet')
+        assert (col.A.bc_top_type, col.A.bc_top_value) == ('dirichlet', 1)
+        assert all(col.A[key] is old for key, old in old_objects.items())
+        np.testing.assert_array_equal(col.A.B, rhs)
+        col.transport_integrate_one_element('A', 1)
+        np.testing.assert_array_equal(col.profiles['A'], [1, 2])
+
     def test_immobile_species_accepts_none_boundary_types(self):
         col = Column(length=2, dx=1, tend=0.02, dt=0.01)
         col.add_species(theta=1, name='A', D=0, init_conc=1, bc_top_value=0,
@@ -379,11 +456,24 @@ class TestColumnBoundaryConditions:
         col = self._deposition_column(0, 'flux', 0.0, 'dirichlet', 0.0)
         old_lu = col.C.AL_lu
         col.C.bc_top_type = 'dirichlet'
+        col.C.bc_top_value = 0.5
         col.update_matrices_due_to_bc('C', 0)
         col.change_boundary_conditions('C', 0, 0.5, 'dirichlet', 0, 'dirichlet')
         assert col.C.AL_lu is not old_lu
         assert col.C.AL[0, 1] == 0
         assert col.C.B[0] == 0.5
+
+    def test_explicit_refresh_applies_direct_diffusion_edit(self):
+        col = self._deposition_column(0, 'dirichlet', 1.0, 'dirichlet', 0.0)
+        old_AL = col.C.AL
+        col.C.D *= 2
+        col.change_boundary_conditions('C', 0, 2.0, 'dirichlet', 0.0, 'dirichlet')
+        assert col.C.AL is old_AL
+
+        col.template_AL_AR('C')
+        col.update_matrices_due_to_bc('C', 0)
+        assert col.C.AL[1, 0] == 2 * old_AL[1, 0]
+        np.testing.assert_array_equal(col.C.B, col.C.AR @ col.profiles['C'])
 
     def test_neumann_neumann_bc(self):
         """Test flux BCs at both boundaries."""
@@ -1126,9 +1216,9 @@ class TestColumnTransportRhsSync:
         builds = []
         transport_matvec = desolver._transport_matvec
 
-        def count_builds(AR, profile, out):
-            builds.append(AR)
-            return transport_matvec(AR, profile, out)
+        def count_builds(matrix, *args, **kwargs):
+            builds.append(matrix)
+            return transport_matvec(matrix, *args, **kwargs)
 
         monkeypatch.setattr(desolver, '_transport_matvec', count_builds)
         col.integrate_one_timestep(2)
@@ -1147,28 +1237,33 @@ class TestColumnTransportRhsSync:
                 expected[0] += 2 * col.dt / col.dx * species.bc_top_value
             assert_allclose(species.B, expected, rtol=0, atol=1e-14)
 
-    @pytest.mark.parametrize('splitting', ['lie', 'strang'])
-    def test_interrupted_reaction_invalidates_rhs_and_next_step_can_run(self, monkeypatch, splitting):
-        col = Column(length=2, dx=1, tend=0.03, dt=0.01, ode_method='rk4', splitting=splitting)
-        col.add_species(theta=1, name='A', D=1.0, init_conc=1,
+    def test_transport_after_interrupted_strang_half_step_uses_surviving_profile(self, monkeypatch):
+        col = Column(length=2, dx=1, tend=0.03, dt=0.01, ode_method='rk4', splitting='strang')
+        col.add_species(theta=1, name='A', D=1.0, init_conc=[1.0, 3.0, 2.0],
                         bc_top_value=0, bc_top_type='flux',
                         bc_bot_value=0, bc_bot_type='flux')
-        col.dcdt['A'] = '0.2'
+        col.dcdt['A'] = 'A'
         dt = col.dt
         col.integrate_one_timestep(1)
+        previous_profile = col.profiles['A'].copy()
+        stale_rhs = col.A.B.copy()
 
-        def interrupt(i):
-            raise RuntimeError('interrupted reaction')
+        def interrupt(element, i):
+            # The first half-step has stored the reaction result before this call.
+            raise KeyboardInterrupt('interrupted before refreshing the transport RHS')
 
         with monkeypatch.context() as patch:
-            patch.setattr(col, '_integrate_reactions', interrupt)
-            with pytest.raises(RuntimeError, match='interrupted reaction'):
+            patch.setattr(col, '_refresh_transport_after_reaction', interrupt)
+            with pytest.raises(KeyboardInterrupt, match='interrupted before refreshing'):
                 col.integrate_one_timestep(2)
-        assert col.A.B is None
-        assert not col._defer_transport_rhs
         assert col.dt == dt
-        col.integrate_one_timestep(3)
-        assert_allclose(col.profiles['A'], 1 + 2 * dt * 0.2, rtol=0, atol=1e-14)
+        surviving_profile = col.profiles['A'].copy()
+        assert not np.allclose(surviving_profile, previous_profile)
+        fresh_rhs = col.A.AR @ surviving_profile
+        assert not np.allclose(fresh_rhs, stale_rhs)
+        expected = np.linalg.solve(col.A.AL.toarray(), fresh_rhs)
+        col.transport_integrate_one_element('A', 3)
+        assert_allclose(col.profiles['A'], expected, rtol=0, atol=1e-14)
         np.testing.assert_array_equal(col.A.B, col.A.AR @ col.profiles['A'])
 
     @pytest.mark.parametrize('bcs', [

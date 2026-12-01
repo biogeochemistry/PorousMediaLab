@@ -156,28 +156,21 @@ class Column(ColumnPlottingMixin, Lab):
                 concentration floor (default: False; 'Temperature' auto-enrolled)
         """
         self._validate_species_name(name)
-        self.species[name] = DotDict({})
-        self.species[name]['bc_top_value'] = bc_top_value
-        self.species[name]['bc_top_type'] = _lower_bc_type(bc_top_type)
-        self.species[name]['bc_bot_value'] = bc_bot_value
-        self.species[name]['bc_bot_type'] = _lower_bc_type(bc_bot_type)
-        self.species[name]['theta'] = np.ones((self.N)) * theta
-        self.species[name]['D'] = D
-        self.species[name]['init_conc'] = init_conc
-        self.species[name]['concentration'] = np.zeros((self.N,
-                                                           self.time.size))
-        self.species[name]['rates'] = np.zeros((self.N, self.time.size))
-        self.species[name]['concentration'][:, 0] = self.species[name][
-            'init_conc']
-        self.profiles[name] = self.species[name]['concentration'][:, 0]
-        if w is None or w is False:
-            self.species[name]['w'] = self.w
-        else:
-            self.species[name]['w'] = w
-        self.species[name]['int_transport'] = int_transport
-        self.species[name]['allow_negative'] = allow_negative or (name == 'Temperature')
+        species = DotDict(
+            bc_top_value=bc_top_value, bc_top_type=_lower_bc_type(bc_top_type),
+            bc_bot_value=bc_bot_value, bc_bot_type=_lower_bc_type(bc_bot_type),
+            theta=np.ones(self.N) * theta, D=D, init_conc=init_conc,
+            concentration=np.zeros((self.N, self.time.size)),
+            rates=np.zeros((self.N, self.time.size)),
+            w=self.w if w is None or w is False else w,
+            int_transport=int_transport, allow_negative=allow_negative or name == 'Temperature',
+        )
+        species['concentration'][:, 0] = init_conc
         if int_transport:
-            self.template_AL_AR(name)
+            self._template_AL_AR(name, species)
+        self.species[name] = species
+        self.profiles[name] = species['concentration'][:, 0]
+        if int_transport:
             self.update_matrices_due_to_bc(name, 0)
         self.dcdt[name] = '0'
 
@@ -198,25 +191,25 @@ class Column(ColumnPlottingMixin, Lab):
         current folder in CSV file with the name of species
         """
         directory = Path(directory)
-        for elem in self.species:
+        for elem, species in self.species.items():
             init_values = np.loadtxt(directory / f'{elem}.csv', delimiter=',')
             init_conc_at_x = init_values[:, 1]
             x = init_values[:, 0]
             init_conc = np.interp(self.x, x, init_conc_at_x)
-            self.species[elem]['init_conc'] = init_conc
-            self.species[elem]['concentration'][:, 0] = self.species[elem]['init_conc']
-            self.profiles[elem] = self.species[elem]['concentration'][:, 0]
-            # Only transported species have AL/AR/LU matrices to rebuild; a
-            # no-transport / D=0 species (e.g. pH or an immobile species) would
-            # raise in create_template_AL_AR. Mirror the add_species guard.
-            if self.species[elem]['int_transport']:
-                self.template_AL_AR(elem)
+            if species['int_transport']:
+                self._template_AL_AR(elem, species)
+            species['init_conc'] = init_conc
+            species['concentration'][:, 0] = init_conc
+            self.profiles[elem] = species['concentration'][:, 0]
+            if species['int_transport']:
                 self.update_matrices_due_to_bc(elem, 0)
 
     def change_boundary_conditions(self, element, i, bc_top_value, bc_top_type,
                                    bc_bot_value, bc_bot_type, *, verbose=False):
         """Set boundary values and rebuild matrices if a boundary kind changes.
 
+        After editing a species' theta, D or w directly, call
+        template_AL_AR(element) and update_matrices_due_to_bc(element, i).
         Set verbose=True to print the species and time of a change.
         """
         species = self.species[element]
@@ -226,21 +219,30 @@ class Column(ColumnPlottingMixin, Lab):
         if transported:
             new_kinds = desolver._validate_bc_combination(top_type, bot_type)
             rebuild = self._needs_transport_matrix(species, new_kinds)
-        if not (species.bc_top_type != top_type or species.bc_top_value != bc_top_value
+        if not rebuild and not (
+                species.bc_top_type != top_type or species.bc_top_value != bc_top_value
                 or species.bc_bot_type != bot_type or species.bc_bot_value != bc_bot_value):
             return
         if verbose:
             print(f"Boundary conditions changed for {element} at time {self.time[i]}")
-        species.bc_top_type, species.bc_top_value = top_type, bc_top_value
-        species.bc_bot_type, species.bc_bot_value = bot_type, bc_bot_value
-        if not transported:
-            return
+        updated = dict(species, bc_top_type=top_type, bc_top_value=bc_top_value,
+                       bc_bot_type=bot_type, bc_bot_value=bc_bot_value)
         if rebuild:
-            self.template_AL_AR(element)
-        if self.splitting == 'strang':
-            self._refresh_transport_after_reaction(element, i)
-        else:
-            self.update_matrices_due_to_bc(element, i)
+            self._template_AL_AR(element, updated)
+        if transported:
+            self._apply_transport_boundary_change(element, i, updated)
+        species.update(updated)
+
+    def _apply_transport_boundary_change(self, element, i, species):
+        if self.splitting == 'strang' and self._is_equilibrium_species(element):
+            # Keep the reacted boundary concentration for the next projection.
+            _, species['B'] = self._boundary_update(element, species, not self._defer_transport_rhs)
+            return
+        history = species['concentration'][:, i]
+        profile, species['B'] = self._boundary_update(
+            element, species, not self._defer_transport_rhs)
+        self.profiles[element] = profile
+        history[:] = profile
 
     def _needs_transport_matrix(self, species, new_kinds):
         if 'AL_lu' not in species:
@@ -254,23 +256,18 @@ class Column(ColumnPlottingMixin, Lab):
         return new_kinds != species.get('_matrix_bc_kinds', current_kinds)
 
     def template_AL_AR(self, element):
-        """creates the templates of matrices for linear algebra solutions
+        """Rebuild the transport matrices and invalidate the cached RHS for a species."""
+        self._template_AL_AR(element, self.species[element])
 
-        Arguments:
-            element {str} -- name of the element for which it creates AL,AR
-        """
-        species = self.species[element]
+    def _template_AL_AR(self, element, species):
         arguments = (species['theta'], species['D'], species['w'],
                      species['bc_top_type'], species['bc_bot_type'], self.dt, self.dx)
-        species['AL'], species['AR'] = desolver._assemble_AL_AR(*arguments, self.N)
-        # Cache the LU factorization of the (now-constant) AL. This single
-        # rebuild point is reached by add_species, load_initial_conditions, and
-        # change_boundary_conditions, so the cache stays consistent with AL.
-        species['AL_lu'] = desolver.factorize_transport_matrix(species['AL'])
-        species['_matrix_bc_kinds'] = self._bc_kinds(species)
+        AL, AR = desolver._assemble_AL_AR(*arguments, self.N)
         desolver._warn_if_unstable(
-            desolver.transport_diagnostics(species['AL'], species['AR'], *arguments),
-            species=element, stacklevel=4)
+            desolver.transport_diagnostics(AL, AR, *arguments), species=element, stacklevel=4)
+        lu = desolver.factorize_transport_matrix(AL)
+        kinds = self._bc_kinds(species)
+        species.update(AL=AL, AR=AR, AL_lu=lu, _matrix_bc_kinds=kinds, B=None)
 
     def _bc_kinds(self, species):
         key = (species['bc_top_type'], species['bc_bot_type'])
