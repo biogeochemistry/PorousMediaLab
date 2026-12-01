@@ -206,12 +206,14 @@ def compare_results(current: list[dict], baseline: list[dict]):
 
     baseline_map = {benchmark_key(row): row for row in baseline}
     total_base = total_curr = 0.0
+    matched = 0
 
     for curr in current:
         base = baseline_map.get(benchmark_key(curr))
         if base is None:
             continue
 
+        matched += 1
         total_base += base['total_time']
         total_curr += curr['total_time']
 
@@ -226,7 +228,10 @@ def compare_results(current: list[dict], baseline: list[dict]):
             f"{total_speedup:>6.2f}x"
         )
 
-    # Overall speedup
+    if not matched:
+        print("No matching benchmark scenarios.")
+        return
+
     overall_speedup = total_base / total_curr if total_curr > 0 else float('inf')
 
     print("-" * 80)

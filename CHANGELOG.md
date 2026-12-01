@@ -12,12 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `desolver.transport_diagnostics(...)` returns `TransportDiagnostics` with
   face and boundary Peclet numbers, the Courant number, and the effective
-  Fourier number. `TransportStabilityWarning` reports loss of implicit
-  transport positivity. (#65)
+  Fourier number. `TransportDiagnostics.loses_positivity` checks whether
+  the implicit transport solve preserves nonnegative inputs.
+  `TransportStabilityWarning` also reports anti-diffusive boundary growth
+  risk, which can occur while the implicit solve preserves positivity. (#65)
 
 ### Changed
 - `Column.change_boundary_conditions(..., verbose=False)` is quiet by default.
-  Set `verbose=True` to print boundary changes. (#65)
+  Set `verbose=True` to print boundary changes. After directly editing a
+  species' `theta`, `D` or `w`, call `template_AL_AR(element)` and
+  `update_matrices_due_to_bc(element, i)` to refresh its matrices and RHS. (#65)
+- Compatible CSR transport steps reuse and overwrite `species['B']` in
+  place. Copy the array to keep a snapshot. (#65)
 
 ### Fixed
 - Remove the diffusion time-step warning for Crank-Nicolson. The effective

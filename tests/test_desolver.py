@@ -7,7 +7,7 @@ from itertools import product
 import pytest
 import numpy as np
 from numpy.testing import assert_allclose
-from scipy.sparse import SparseEfficiencyWarning, issparse, spdiags
+from scipy.sparse import SparseEfficiencyWarning, csr_array, issparse, spdiags
 from scipy.sparse.linalg import spsolve
 from scipy.special import erfc, erfcx
 
@@ -33,7 +33,8 @@ from porousmedialab.desolver import (
 )
 
 
-def test_transport_rhs_reuses_csr_output_and_matches_public_matvec(monkeypatch):
+@pytest.mark.parametrize("as_array", [False, True])
+def test_transport_rhs_reuses_csr_output_and_matches_public_matvec(monkeypatch, as_array):
     if desolver._csr_matvec is None:
         pytest.skip("SciPy does not expose csr_matvec")
     column = Column(length=1.0, dx=0.25, tend=0.02, dt=0.01, w=0.0)
@@ -42,6 +43,8 @@ def test_transport_rhs_reuses_csr_output_and_matches_public_matvec(monkeypatch):
         init_conc=np.linspace(0.2, 0.9, column.N),
         bc_top_value=0.3, bc_top_type='dirichlet',
         bc_bot_value=0.7, bc_bot_type='dirichlet')
+    if as_array:
+        column.A.AR = csr_array(column.A.AR)
     expected = column.A.AR @ column.profiles['A']
     first_rhs = column.A.B
     first_rhs.fill(np.nan)
@@ -57,19 +60,31 @@ def test_transport_rhs_reuses_csr_output_and_matches_public_matvec(monkeypatch):
 
 
 @pytest.mark.parametrize("reason", [
-    "missing_kernel", "csc", "float32", "strided_profile", "strided_data",
+    "missing_kernel", "kernel_type_error", "kernel_value_error", "array_kernel_error",
+    "csc", "float32", "strided_profile", "strided_data", "mixed_index_widths",
+    "byte_swapped_profile", "byte_swapped_data", "readonly_profile", "readonly_data",
+    "readonly_out", "identical_out", "overlapping_out",
 ])
 def test_transport_matvec_falls_back_to_public_matvec(monkeypatch, reason):
+    matrix, profile, out = _csr_fallback_inputs(reason)
+    _patch_csr_kernel_for_fallback(monkeypatch, reason)
+    expected = matrix @ profile
+    previous_profile = profile.copy()
+
+    actual = desolver._transport_matvec(matrix, profile, out)
+
+    assert actual is not out
+    assert actual.dtype == expected.dtype
+    assert actual.tobytes() == expected.tobytes()
+    np.testing.assert_array_equal(profile, previous_profile)
+
+
+def _csr_fallback_inputs(reason):
     _, matrix = create_template_AL_AR(
         np.linspace(0.4, 0.9, 5), 0.5, 0.0, 'dirichlet', 'dirichlet', 0.01, 0.25, 5)
     profile = np.linspace(0.2, 0.9, 10)
-    if reason == "missing_kernel":
-        monkeypatch.setattr(desolver, "_csr_matvec", None)
-    else:
-        def unexpected_kernel(*args):
-            pytest.fail("Incompatible input reached the CSR kernel")
-
-        monkeypatch.setattr(desolver, "_csr_matvec", unexpected_kernel)
+    if reason == "array_kernel_error":
+        matrix = csr_array(matrix)
     if reason == "csc":
         matrix = matrix.tocsc()
     if reason == "float32":
@@ -78,13 +93,64 @@ def test_transport_matvec_falls_back_to_public_matvec(monkeypatch, reason):
         backing = np.empty(2 * matrix.data.size)
         backing[::2] = matrix.data
         matrix.data = backing[::2]
+    if reason == "mixed_index_widths":
+        matrix.indices = matrix.indices.astype(np.int32)
+        matrix.indptr = matrix.indptr.astype(np.int64)
+    if reason == "byte_swapped_data":
+        matrix.data = matrix.data.astype(np.dtype('f8').newbyteorder('S'))
+    if reason == "readonly_data":
+        matrix.data.flags.writeable = False
+    profile, out = _csr_fallback_vectors(profile, reason)
+    return matrix, profile, out
+
+
+def _csr_fallback_vectors(profile, reason):
     profile = profile[::2] if reason == "strided_profile" else profile[:5].copy()
-    expected = matrix @ profile
+    out = np.empty(5)
+    if reason == "byte_swapped_profile":
+        profile = profile.astype(np.dtype('f8').newbyteorder('S'))
+    if reason == "readonly_profile":
+        profile.flags.writeable = False
+    if reason == "readonly_out":
+        out.flags.writeable = False
+    if reason == "identical_out":
+        out = profile
+    if reason == "overlapping_out":
+        backing = np.arange(6.0)
+        profile, out = backing[:-1], backing[1:]
+    return profile, out
 
-    actual = desolver._transport_matvec(matrix, profile, np.empty(5))
 
-    assert actual.dtype == expected.dtype
-    assert actual.tobytes() == expected.tobytes()
+def _patch_csr_kernel_for_fallback(monkeypatch, reason):
+    if reason == "missing_kernel":
+        monkeypatch.setattr(desolver, "_csr_matvec", None)
+        return
+    kernel_errors = {
+        "kernel_type_error": TypeError,
+        "kernel_value_error": ValueError,
+        "array_kernel_error": TypeError,
+    }
+
+    def kernel(*args):
+        error = kernel_errors.get(reason)
+        if error is None:
+            pytest.fail("Incompatible input reached the CSR kernel")
+        args[-1][0] = np.nan  # Simulate a kernel failure after a partial write.
+        raise error("Unsupported CSR kernel call")
+
+    monkeypatch.setattr(desolver, "_csr_matvec", kernel)
+
+
+def test_direct_boundary_updates_return_independent_rhs_arrays():
+    phi = np.ones(3)
+    dt = 0.125
+    _, AR = create_template_AL_AR(phi, 1, 0, 'flux', 'flux', dt, 1, 3)
+    profile = np.array([1.0, 3.0, 2.0])
+    _, first = update_matrices_due_to_bc(AR, profile, phi, 1, 0, 'flux', 0, 'flux', 0, dt, 1, 3)
+    _, second = update_matrices_due_to_bc(AR, profile, phi, 1, 0, 'flux', 2, 'flux', 3, dt, 1, 3)
+    assert not np.shares_memory(first, second)
+    np.testing.assert_array_equal(first, AR @ profile)
+    np.testing.assert_array_equal(second, AR @ profile + [0.5, 0.0, 0.75])
 
 
 class TestCreateTemplateALAR:
@@ -1541,6 +1607,63 @@ def _spectral_radius(matrix):
 
 
 class TestTransportDiagnostics:
+    @pytest.mark.parametrize('overrides,match', [
+        ({'dx': 0}, 'dx must be positive and finite'),
+        ({'dx': np.inf}, 'dx must be positive and finite'),
+        ({'diff_coef': 0}, 'Diffusion coefficient must be positive and finite'),
+        ({'diff_coef': np.nan}, 'Diffusion coefficient must be positive and finite'),
+        ({'phi': 1}, '1-D array'),
+        ({'phi': [1, 1, 1]}, 'length N=4'),
+        ({'phi': [1, 0, 1, 1]}, 'zero or negative'),
+        ({'phi': [1, np.inf, 1, 1]}, 'Porosity .* finite'),
+        ({'adv_coef': [0, -4, np.nan, 0]}, 'Advection coefficient must be finite'),
+        ({'adv_coef': np.inf}, 'Advection coefficient must be finite'),
+        ({'dt': np.nan}, 'dt must be a finite scalar'),
+    ])
+    def test_public_diagnostics_reject_invalid_physical_inputs(self, overrides, match):
+        args = dict(phi=np.ones(4), diff_coef=1, adv_coef=[0, -4, 0, 0],
+                    bc_top_type='dirichlet', bc_bot_type='dirichlet', dt=0.01, dx=1)
+        with pytest.warns(TransportStabilityWarning, match='face Peclet number'):
+            AL, AR = create_template_AL_AR(**args, N=4)
+        args.update(overrides)
+        with pytest.raises(ValueError, match=match):
+            transport_diagnostics(AL, AR, **args)
+
+    def test_public_diagnostics_require_matching_square_matrices(self):
+        args = (np.ones(4), 1, 0, 'dirichlet', 'dirichlet', 0.01, 1)
+        AL, AR = create_template_AL_AR(*args, 4)
+        with pytest.raises(ValueError, match='matching square shapes'):
+            transport_diagnostics(AL, AR[:-1, :-1], *args)
+        with pytest.raises(ValueError, match='matching square shapes'):
+            transport_diagnostics(AL[:, :-1], AR[:, :-1], *args)
+
+    def test_assembly_rejects_nan_before_it_can_mask_a_supercritical_face(self):
+        with pytest.raises(ValueError, match='Advection coefficient must be finite'):
+            create_template_AL_AR(np.ones(4), 1, [0, -4, np.nan, 0],
+                                  'dirichlet', 'dirichlet', 0.01, 1, 4)
+
+    def test_opposing_inflows_lose_implicit_positivity_below_peclet_threshold(self):
+        args = (np.ones(2), 1, [1, -1], 'flux', 'flux', 2, 1)
+        with pytest.warns(TransportStabilityWarning, match='loses implicit positivity'):
+            AL, AR = create_template_AL_AR(*args, 2)
+        diagnostics = transport_diagnostics(AL, AR, *args)
+        assert diagnostics.peclet == 0
+        assert diagnostics.boundary_peclet == (1, 1)
+        assert diagnostics.nonpositive_diagonal == ()
+        assert np.min(np.linalg.inv(AL.toarray())) < 0
+        assert diagnostics.loses_positivity
+
+    def test_boundary_growth_can_preserve_implicit_positivity(self):
+        args = (np.array([0.9] + [0.3] * 10), 1, 2, 'flux', 'dirichlet', 0.05, 1)
+        with pytest.warns(TransportStabilityWarning, match='has anti-diffusive boundary growth risk'):
+            AL, AR = create_template_AL_AR(*args, 11)
+        diagnostics = transport_diagnostics(AL, AR, *args)
+        assert diagnostics.peclet == pytest.approx(2)
+        assert diagnostics.boundary_peclet == pytest.approx((4, 0))
+        assert np.min(np.linalg.inv(AL.toarray())) >= 0
+        assert _spectral_radius(np.linalg.solve(AL.toarray(), AR.toarray())) > 1
+        assert not diagnostics.loses_positivity
+
     def test_no_warning_for_large_fourier_number_without_advection(self):
         with warnings.catch_warnings():
             warnings.simplefilter('error')

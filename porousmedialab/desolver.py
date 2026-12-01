@@ -25,6 +25,7 @@ _SCIPY_RTOL = 1e-3
 _SCIPY_ATOL = 1e-6
 _PECLET_TOL = 1e-12
 _CSR_INDEX_DTYPES = (np.dtype('int32'), np.dtype('int64'))
+_FLOAT64_DTYPE = np.dtype('float64')
 # solve_ivp methods selectable through Lab.scipy_method. LSODA is the default.
 _SCIPY_METHODS = ('LSODA', 'BDF', 'Radau', 'RK45', 'RK23', 'DOP853')
 
@@ -80,7 +81,7 @@ class BoundaryConditionType(enum.Enum):
 
 
 class TransportStabilityWarning(UserWarning):
-    """The implicit transport matrix loses positivity."""
+    """Transport can lose implicit positivity or exhibit boundary growth."""
 
 
 @dataclass(frozen=True)
@@ -93,24 +94,26 @@ class TransportDiagnostics:
     boundary_peclet: tuple  # Top and bottom, zero for inactive directions.
     anti_diffusive: tuple  # Boundary names with negative transport diagonal.
     nonpositive_diagonal: tuple  # Boundary names with AL diagonal <= 0.
-    _boundary_kinds: tuple = field(default=(None, None), repr=False, compare=False)
-
-    @property
-    def loses_positivity(self):
-        return bool(self.peclet > 2 * (1 + _PECLET_TOL) or self.anti_diffusive
-                    or self.nonpositive_diagonal)
+    loses_positivity: bool  # AL fails the nonsingular M-matrix check.
+    _boundary_kinds: tuple = field(default=(None, None), repr=False)
 
     def message(self, species=None):
-        """Return the warning text when the implicit matrix loses positivity."""
-        if not self.loses_positivity:
+        """Return warning text for implicit positivity loss or boundary growth."""
+        if not (self.loses_positivity or self.anti_diffusive):
             return None
         prefix = "Transport" if species is None else f"Transport for species {species!r}"
-        parts = [f"{prefix} loses positivity."]
-        if self.peclet > 2 * (1 + _PECLET_TOL):
+        if self.loses_positivity:
+            parts = [f"{prefix} loses implicit positivity."]
+        else:
+            parts = [f"{prefix} has anti-diffusive boundary growth risk."]
+        large_peclet = self.peclet > 2 * (1 + _PECLET_TOL)
+        if large_peclet:
             parts.append(
                 f"The face Peclet number reaches {self.peclet:.6g} (> 2), so central "
                 "advection can oscillate and give negative concentrations. "
                 "Refine the grid until the face Peclet number is at most 2.")
+        elif self.loses_positivity:
+            parts.append("The implicit tridiagonal matrix fails the M-matrix check. Reduce dt.")
         for boundary, peclet, kind in zip(
                 ('top', 'bottom'), self.boundary_peclet, self._boundary_kinds):
             if boundary in self.anti_diffusive:
@@ -140,22 +143,40 @@ def transport_diagnostics(AL, AR, phi, diff_coef, adv_coef, bc_top_type, bc_bot_
     The face Peclet number accounts for the harmonic face porosity and only
     uses entries in active rows. The Fourier number is max(1 - diag(AR)/phi),
     which reaches 1 when an explicit diagonal is zero. Courant and Fourier
-    are informational. Only loss of implicit positivity triggers a warning.
+    are informational. The implicit positivity flag tests AL for a
+    nonsingular M-matrix, allowing roundoff at cancelled off-diagonals.
+    Anti-diffusive boundaries can amplify concentration perturbations even
+    when the implicit solve preserves positivity.
     """
+    N = AL.shape[0] if AL.shape else 0
+    if AL.shape != (N, N) or AR.shape != (N, N):
+        raise ValueError("AL and AR must have matching square shapes")
+    if N < 2:
+        raise ValueError(f"N must be an integer >= 2, got {N}")
+    phi, w = _validate_transport_inputs(phi, diff_coef, adv_coef, dt, dx, N)
     top, bottom = _validate_bc_combination(bc_top_type, bc_bot_type)
-    phi = np.asarray(phi, dtype=float)
-    w = np.broadcast_to(np.asarray(adv_coef, dtype=float), phi.shape)
     phi_face = 2 * phi[:-1] * (phi[1:] / (phi[:-1] + phi[1:]))
-    scale = dx / (phi_face * diff_coef)
-    pe_up = phi[1:] * w[1:] * scale
-    pe_lo = -phi[:-1] * w[:-1] * scale
+    cell_peclet = w * dx / diff_coef
+    pe_up = (phi[1:] / phi_face) * cell_peclet[1:]
+    pe_lo = -(phi[:-1] / phi_face) * cell_peclet[:-1]
     # Dirichlet rows have no neighbour entry, including on a two-node grid.
     if top is BoundaryConditionType.DIRICHLET:
         pe_up = pe_up[1:]
     if bottom is BoundaryConditionType.DIRICHLET:
         pe_lo = pe_lo[:-1]
     peclet = max(float(np.max(pe_up, initial=0.0)), float(np.max(pe_lo, initial=0.0)))
+    boundary_peclet, anti_diffusive, nonpositive = _boundary_diagnostics(
+        AL, top, bottom, phi * cell_peclet, phi_face)
+    coupling_tol = _PECLET_TOL * (phi_face * diff_coef * abs(dt) / dx / dx)
+    return TransportDiagnostics(
+        peclet=peclet, courant=float(np.max(np.abs(w)) * dt / dx),
+        fourier=float(np.max(1.0 - AR.diagonal() / phi)),
+        boundary_peclet=boundary_peclet, anti_diffusive=anti_diffusive,
+        nonpositive_diagonal=nonpositive, _boundary_kinds=(top, bottom),
+        loses_positivity=not _is_transport_m_matrix(AL, coupling_tol))
 
+
+def _boundary_diagnostics(AL, top, bottom, advective_peclet, phi_face):
     anti_diffusive, boundary_peclet, nonpositive = [], [], []
     boundaries = (('top', top, 0, 1), ('bottom', bottom, -1, -1))
     for name, kind, node, inward in boundaries:
@@ -163,17 +184,31 @@ def transport_diagnostics(AL, AR, phi, diff_coef, adv_coef, bc_top_type, bc_bot_
             boundary_peclet.append(0.0)
             continue
         sigma = 1 if kind is BoundaryConditionType.DANCKWERTS else -1
-        pe = float(-sigma * inward * phi[node] * w[node] * scale[node])
+        pe = float(-sigma * inward * advective_peclet[node] / phi_face[node])
         boundary_peclet.append(max(pe, 0.0))
         if pe > 2 * (1 + _PECLET_TOL):
             anti_diffusive.append(name)
         if AL[node, node] <= 0:
             nonpositive.append(name)
-    return TransportDiagnostics(
-        peclet=peclet, courant=float(np.max(np.abs(w)) * dt / dx),
-        fourier=float(np.max(1.0 - AR.diagonal() / phi)),
-        boundary_peclet=tuple(boundary_peclet), anti_diffusive=tuple(anti_diffusive),
-        nonpositive_diagonal=tuple(nonpositive), _boundary_kinds=(top, bottom))
+    return tuple(boundary_peclet), tuple(anti_diffusive), tuple(nonpositive)
+
+
+def _is_transport_m_matrix(AL, coupling_tol):
+    """A tridiagonal Z-matrix is a nonsingular M-matrix iff its Thomas pivots are positive."""
+    lower = AL.diagonal(-1)
+    upper = AL.diagonal(1)
+    if np.any(lower > coupling_tol) or np.any(upper > coupling_tol):
+        return False
+    # Treat roundoff at Pe = 2 as zero before checking the pivots.
+    lower = np.minimum(lower, 0)
+    upper = np.minimum(upper, 0)
+    diagonal = AL.diagonal()
+    pivot = diagonal[0]
+    for subdiag, diag, superdiag in zip(lower, diagonal[1:], upper):
+        if not np.isfinite(pivot) or pivot <= 0:
+            return False
+        pivot = diag - (subdiag / pivot) * superdiag
+    return bool(np.isfinite(pivot) and pivot > 0)
 
 
 def _warn_if_unstable(diagnostics, species=None, stacklevel=3):
@@ -243,6 +278,26 @@ def _validate_diffusion_coefficient(diff_coef):
         raise ValueError(f"Diffusion coefficient must be positive and finite, got {diff_coef}")
 
 
+def _validate_transport_inputs(phi, diff_coef, adv_coef, dt, dx, N):
+    if np.ndim(dx) != 0 or not np.isfinite(dx) or dx <= 0:
+        raise ValueError(f"dx must be positive and finite, got {dx}")
+    phi = np.asarray(phi, dtype=float)
+    if phi.shape != (N,):
+        raise ValueError(
+            f"Porosity (phi) must be a 1-D array of length N={N}, got shape {phi.shape}")
+    if not np.all(np.isfinite(phi)):
+        raise ValueError("Porosity (phi) must be finite")
+    if np.any(phi <= 0):
+        raise ValueError("Porosity (phi) cannot contain zero or negative values")
+    _validate_diffusion_coefficient(diff_coef)
+    w = np.broadcast_to(np.asarray(adv_coef, dtype=float), phi.shape)
+    if not np.all(np.isfinite(w)):
+        raise ValueError("Advection coefficient must be finite")
+    if np.ndim(dt) != 0 or not np.isfinite(dt):
+        raise ValueError(f"dt must be a finite scalar, got {dt}")
+    return phi, w
+
+
 def _boundary_row(kind, phi_b, s_b, q_b, q_n, inward):
     """Return the diagonal and neighbour entries of AL, then AR.
 
@@ -290,9 +345,9 @@ def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
         Tuple of CSR matrices (AL, AR).
 
     Raises:
-        ValueError: If dx <= 0, N is not an integer >= 2, phi has a shape
+        ValueError: If dx is not finite and positive, N is not an integer >= 2, phi has a shape
             other than (N,) or contains nonfinite or nonpositive values, or
-            diff_coef is not a finite positive scalar.
+            diff_coef is not a finite positive scalar, or adv_coef or dt is nonfinite.
         InvalidBoundaryConditionError: If either boundary type is invalid.
     """
     AL, AR = _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, N)
@@ -302,22 +357,10 @@ def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
 
 
 def _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, N):
-    # Input validation
-    if dx <= 0:
-        raise ValueError(f"dx must be positive, got {dx}")
     if not isinstance(N, (int, np.integer)) or N < 2:
         raise ValueError(f"N must be an integer >= 2, got {N}")
-    phi = np.asarray(phi, dtype=float)
-    if phi.shape != (N,):
-        raise ValueError(
-            f"Porosity (phi) must be a 1-D array of length N={N}, got shape {phi.shape}")
-    if not np.all(np.isfinite(phi)):
-        raise ValueError("Porosity (phi) must be finite")
-    if np.any(phi <= 0):
-        raise ValueError("Porosity (phi) cannot contain zero or negative values")
-    _validate_diffusion_coefficient(diff_coef)
-
-    q = phi * adv_coef * dt / dx
+    phi, w = _validate_transport_inputs(phi, diff_coef, adv_coef, dt, dx, N)
+    q = phi * w * dt / dx
     # This form of the harmonic mean returns phi exactly for equal neighbours.
     phi_face = 2 * phi[:-1] * (phi[1:] / (phi[:-1] + phi[1:]))
     s_face = phi_face * diff_coef * dt / dx / dx
@@ -369,26 +412,36 @@ def update_matrices_due_to_bc(AR, profile, phi, diff_coef, adv_coef,
 def _compatible_csr_arrays(indptr, indices, data):
     return (indptr.dtype == indices.dtype
             and indices.dtype in _CSR_INDEX_DTYPES
-            and data.dtype == np.float64
+            and data.dtype == _FLOAT64_DTYPE
             and indptr.flags.carray and indices.flags.carray and data.flags.carray)
 
 
-def _is_float64_vector(array, length):
-    return (type(array) is np.ndarray and array.dtype == np.float64
-            and array.shape == (length,) and array.flags.carray)
+def _can_reuse_csr_output(profile, out, shape):
+    rows, cols = shape
+    if not (profile.dtype == out.dtype == _FLOAT64_DTYPE
+            and profile.shape == (cols,) and out.shape == (rows,)):
+        return False
+    profile_flags, out_flags = profile.flags, out.flags
+    # Distinct owning arrays cannot overlap. Check views before clearing out.
+    return (profile_flags.carray and out_flags.carray
+            and ((profile_flags.owndata and out_flags.owndata)
+                 or not np.may_share_memory(out, profile)))
 
 
 def _transport_matvec(AR, profile, out):
-    if (_csr_matvec is None or out is None or type(AR) not in (csr_matrix, csr_array)
-            or not _is_float64_vector(profile, AR.shape[1])
-            or not _is_float64_vector(out, AR.shape[0])):
+    if (_csr_matvec is None or type(AR) not in (csr_matrix, csr_array)
+            or type(profile) is not np.ndarray or type(out) is not np.ndarray
+            or profile is out or not _can_reuse_csr_output(profile, out, AR.shape)):
         return AR @ profile
     indptr, indices, data = AR.indptr, AR.indices, AR.data
     if not _compatible_csr_arrays(indptr, indices, data):
         return AR @ profile
     # SciPy's CSR kernel accumulates into the supplied output.
     out.fill(0.0)
-    _csr_matvec(*AR.shape, indptr, indices, data, profile, out)
+    try:
+        _csr_matvec(*AR.shape, indptr, indices, data, profile, out)
+    except (TypeError, ValueError):
+        return AR @ profile
     return out
 
 
@@ -402,15 +455,19 @@ def _apply_boundary_values(AR, profile, top_type, bc_top, bot_type, bc_bot,
         profile[-1] = bc_bot
     if not rhs:
         return profile, None
-    B = _transport_matvec(AR, profile, out)
     if not top_fixed:
         phi_top = phi[0]
         s_top = phi_top * diff_coef * dt / dx / dx
-        B[0] = B[0] + _flux_forcing(bc_top, s_top, phi_top, diff_coef, dx)
+        top_forcing = float(_flux_forcing(bc_top, s_top, phi_top, diff_coef, dx))
     if not bottom_fixed:
         phi_bottom = phi[-1]
         s_bot = phi_bottom * diff_coef * dt / dx / dx
-        B[-1] = B[-1] + _flux_forcing(bc_bot, s_bot, phi_bottom, diff_coef, dx)
+        bottom_forcing = float(_flux_forcing(bc_bot, s_bot, phi_bottom, diff_coef, dx))
+    B = _transport_matvec(AR, profile, out)
+    if not top_fixed:
+        B[0] = B[0] + top_forcing
+    if not bottom_fixed:
+        B[-1] = B[-1] + bottom_forcing
     return profile, B
 
 
