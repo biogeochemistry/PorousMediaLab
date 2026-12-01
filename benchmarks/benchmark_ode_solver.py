@@ -29,24 +29,51 @@ from typing import List
 import numpy as np
 
 # Add parent directory to path for imports
-sys.path.insert(0, str(__file__).rsplit('/', 2)[0])
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from porousmedialab.column import Column
 
 
 @dataclass
 class BenchmarkResult:
-    """Stores results from a single benchmark run."""
+    """Median timing and solver configuration for a benchmark case."""
     N: int
     num_species: int
     method: str
     time_seconds: float
     timesteps: int
     with_transport: bool
+    rtol: float
+    atol: float
 
     @property
     def time_per_step_ms(self) -> float:
         return (self.time_seconds / self.timesteps) * 1000
+
+
+def _time_solves(build, repetitions):
+    """Time fresh solves and retain the last solved column for verification."""
+    if repetitions < 1:
+        raise ValueError("repetitions must be positive")
+    times = []
+    for _ in range(repetitions):
+        column = build()
+        start = time.perf_counter()
+        column.solve(verbose=False)
+        times.append(time.perf_counter() - start)
+    return column, float(np.median(times))
+
+
+def _concentrations(column):
+    return {name: species.concentration for name, species in column.species.items()}
+
+
+def _assert_equivalent(sequential, vectorized, *, rtol, atol):
+    if sequential.keys() != vectorized.keys():
+        raise AssertionError("SciPy methods produced different species")
+    for name in sequential:
+        np.testing.assert_allclose(sequential[name], vectorized[name], rtol=10 * rtol,
+                                   atol=10 * atol, err_msg=f"Solvers differ for {name}")
 
 
 def run_benchmark(
@@ -56,9 +83,10 @@ def run_benchmark(
     tend: float = 0.5,
     dt: float = 0.01,
     with_transport: bool = False,
-    warmup: bool = True
-) -> BenchmarkResult:
-    """Run a single benchmark configuration.
+    warmup: bool = True,
+    repetitions: int = 3,
+) -> tuple[BenchmarkResult, dict[str, np.ndarray]]:
+    """Benchmark one configuration and retain its full concentration histories.
 
     Args:
         N: Number of spatial points (actual N will be N+1)
@@ -67,10 +95,11 @@ def run_benchmark(
         tend: End time of simulation
         dt: Timestep
         with_transport: If True, enable transport (advection-diffusion)
-        warmup: If True, run once before timing to warm up JIT/caches
+        warmup: If True, run once before timing to warm up caches
+        repetitions: Number of fresh solves to time
 
     Returns:
-        BenchmarkResult with timing information
+        Median timing result and a mapping of species names to concentration histories
     """
     length = N * 0.1  # dx = 0.1
 
@@ -86,7 +115,7 @@ def run_benchmark(
 
         # Add species
         for i in range(num_species):
-            D = 10 - i if with_transport else 0
+            D = 10.0 / (1 + i) if with_transport else 0
             init_conc = 1.0 if i > 0 else (0 if with_transport else 1.0)
 
             col.add_species(
@@ -113,32 +142,28 @@ def run_benchmark(
 
         return col
 
-    # Warmup run
     if warmup:
-        col = create_column()
-        col.solve(verbose=False)
+        create_column().solve(verbose=False)
 
-    # Timed run
-    col = create_column()
-    start = time.perf_counter()
-    col.solve(verbose=False)
-    elapsed = time.perf_counter() - start
-
+    col, elapsed = _time_solves(create_column, repetitions)
     return BenchmarkResult(
         N=col.N,
         num_species=num_species,
         method=method,
         time_seconds=elapsed,
         timesteps=len(col.time) - 1,
-        with_transport=with_transport
-    )
+        with_transport=with_transport,
+        rtol=col.rtol,
+        atol=col.atol,
+    ), _concentrations(col)
 
 
 def run_benchmark_suite(
     N_values: List[int],
     species_values: List[int],
     with_transport: bool = False,
-    verbose: bool = True
+    verbose: bool = True,
+    repetitions: int = 3,
 ) -> List[dict]:
     """Run a suite of benchmarks comparing vectorized vs sequential.
 
@@ -147,6 +172,7 @@ def run_benchmark_suite(
         species_values: List of species counts to test
         with_transport: If True, enable transport
         verbose: If True, print results as they complete
+        repetitions: Number of timed solves per method
 
     Returns:
         List of result dictionaries with speedup calculations
@@ -162,21 +188,21 @@ def run_benchmark_suite(
 
     for N in N_values:
         for num_species in species_values:
-            # Run sequential
-            result_seq = run_benchmark(
+            result_seq, seq = run_benchmark(
                 N=N,
                 num_species=num_species,
                 method='scipy_sequential',
-                with_transport=with_transport
+                with_transport=with_transport,
+                repetitions=repetitions,
             )
-
-            # Run vectorized
-            result_vec = run_benchmark(
+            result_vec, vec = run_benchmark(
                 N=N,
                 num_species=num_species,
                 method='scipy',
-                with_transport=with_transport
+                with_transport=with_transport,
+                repetitions=repetitions,
             )
+            _assert_equivalent(seq, vec, rtol=result_vec.rtol, atol=result_vec.atol)
 
             speedup = result_seq.time_seconds / result_vec.time_seconds
 
@@ -280,14 +306,12 @@ def build_stiff_chain_column(num_points, method, column_class=Column, steps=20):
 
 def time_stiff_case(label, build, repetitions):
     """Print the median solve time of both SciPy methods and the vectorized RHS count."""
-    for method in ('scipy', 'scipy_sequential'):
-        times = []
-        for _ in range(repetitions):
-            column = build(method, Column)
-            start = time.perf_counter()
-            column.solve(verbose=False)
-            times.append(time.perf_counter() - start)
-        print(f"  {label:<24} {method:<17} {np.median(times):9.4f}s")
+    vectorized, vectorized_time = _time_solves(lambda: build('scipy', Column), repetitions)
+    sequential, sequential_time = _time_solves(lambda: build('scipy_sequential', Column), repetitions)
+    _assert_equivalent(_concentrations(sequential), _concentrations(vectorized),
+                       rtol=vectorized.rtol, atol=vectorized.atol)
+    print(f"  {label:<24} {'scipy':<17} {vectorized_time:9.4f}s")
+    print(f"  {label:<24} {'scipy_sequential':<17} {sequential_time:9.4f}s")
     counting = build('scipy', _CountingColumn)
     counting.solve(verbose=False)
     print(f"  {label:<24} vectorized RHS evaluations: {counting.rhs_calls}")
@@ -332,8 +356,10 @@ def main():
     parser.add_argument('--steps', type=int, default=3,
                         help='Sediment time steps for --stiff (default: 3)')
     parser.add_argument('--repetitions', type=int, default=3,
-                        help='Timed runs per stiff case; the median is reported (default: 3)')
+                        help='Timed runs per case and solver (default: 3)')
     args = parser.parse_args()
+    if args.repetitions < 1:
+        parser.error('--repetitions must be positive')
     if args.stiff:
         run_stiff_benchmark(args.steps, args.repetitions)
         return
@@ -360,7 +386,8 @@ def main():
     results_reactions = run_benchmark_suite(
         N_values=N_values,
         species_values=species_values,
-        with_transport=False
+        with_transport=False,
+        repetitions=args.repetitions,
     )
 
     # Transport benchmark (optional)
@@ -369,7 +396,8 @@ def main():
         results_transport = run_benchmark_suite(
             N_values=N_values[:3],  # Smaller set for transport
             species_values=[2, 3],
-            with_transport=True
+            with_transport=True,
+            repetitions=args.repetitions,
         )
 
     # Print summaries
