@@ -7,6 +7,7 @@ from graphlib import TopologicalSorter
 
 import numexpr as ne
 import numpy as np
+from scipy.linalg import solve_banded
 from scipy.sparse import csr_array, csr_matrix, eye, kron
 from scipy.sparse import linalg
 from scipy.sparse import spdiags
@@ -268,6 +269,234 @@ def _validate_bc_combination(bc_top_type, bc_bot_type):
     top = _parse_bc_type(bc_top_type, "top boundary")
     bot = _parse_bc_type(bc_bot_type, "bottom boundary")
     return top, bot
+
+
+_INFLOW_CONCENTRATION = 'inflow_concentration'
+_WATER_FLOW_LAM = 0.5
+
+
+def _parse_water_flow_bc(value, descriptor):
+    if isinstance(value, str) and value.lower() == _INFLOW_CONCENTRATION:
+        return _INFLOW_CONCENTRATION
+    return _parse_bc_type(value, descriptor)
+
+
+def _water_flow_bc_kinds(top, bottom):
+    return (_parse_water_flow_bc(top, "top boundary"),
+            _parse_water_flow_bc(bottom, "bottom boundary"))
+
+
+def _water_flow_conductance(theta, D, spacing):
+    left, right = theta[:-1], theta[1:]
+    return D * (2 * left * (right / (left + right))) / spacing
+
+
+def _water_flow_weight(q, advection):
+    return (q >= 0).astype(float) if advection == 'upwind' else 0.5
+
+
+def _inflow_outflow_alpha(inward, at_top):
+    """Retain solute during top evaporation and export it during bottom drainage."""
+    return 0.0 if at_top else np.minimum(inward, 0.0)
+
+
+def _water_flow_boundary_alpha(kind, inward, at_top):
+    if kind is BoundaryConditionType.NEUMANN:
+        return inward
+    if kind == _INFLOW_CONCENTRATION:
+        return _inflow_outflow_alpha(inward, at_top)
+    return 0.0
+
+
+def _water_flow_boundary_row(band, rhs, start, row, kind, value, inward, tau, lam):
+    if kind is BoundaryConditionType.DIRICHLET:
+        band[1, row], rhs[row] = 1.0, value
+        if row == 0:
+            band[0, 1] = 0.0
+        else:
+            band[2, -2] = 0.0
+        return
+    alpha = _water_flow_boundary_alpha(kind, inward, row == 0)
+    beta = value
+    if kind == _INFLOW_CONCENTRATION:
+        beta = inward * value if inward > 0 else 0.0
+    band[1, row] -= lam * tau * alpha
+    rhs[row] += tau * ((1 - lam) * alpha * start[row] + beta)
+
+
+def _water_flow_advective_amount(kind, inward, at_top, value, mean, tau):
+    if kind == _INFLOW_CONCENTRATION:
+        if inward > 0:
+            return -tau * inward * value
+        inward = _inflow_outflow_alpha(inward, at_top)
+    return -tau * inward * mean
+
+
+def _water_flow_ledger(C, start, solved, m0, m1, explicit_flux, cu1, cd1,
+                       boundaries, tau, lam):
+    amounts = []
+    for row, kind, value, inward in boundaries:
+        at_top = row == 0
+        face, left, right, sign = (0, 0, 1, -1) if at_top else (-1, -2, -1, 1)
+        implicit_flux = cu1[face] * solved[left] + cd1[face] * solved[right]
+        flux = (1 - lam) * explicit_flux[face] + lam * implicit_flux
+        change = m1[row] * solved[row] - m0[row] * C[row]
+        mean = (1 - lam) * start[row] + lam * solved[row]
+        amounts.extend((-change + sign * tau * flux,
+                        _water_flow_advective_amount(kind, inward, at_top, value, mean, tau)))
+    return tuple(amounts)
+
+
+def _water_flow_window(C, volume, storage0, storage1, G0, G1, q, tau, kinds,
+                       values, advection, lam=_WATER_FLOW_LAM):
+    """Solve one amount-form transport window and return the realised outward amounts."""
+    top, bottom = kinds
+    v_top, v_bottom = values
+    start = C.copy()
+    if top is BoundaryConditionType.DIRICHLET:
+        start[0] = v_top
+    if bottom is BoundaryConditionType.DIRICHLET:
+        start[-1] = v_bottom
+
+    inner_q = q[1:-1]
+    weight = _water_flow_weight(inner_q, advection)
+    adv_left, adv_right = inner_q * weight, inner_q * (1 - weight)
+    cu0, cd0 = adv_left + G0, adv_right - G0
+    cu1, cd1 = adv_left + G1, adv_right - G1
+    m0, m1 = volume * storage0, volume * storage1
+    implicit_dt, explicit_dt = lam * tau, (1 - lam) * tau
+    band = np.zeros((3, C.size))
+    band[1] = m1
+    band[1, :-1] += implicit_dt * cu1
+    band[0, 1:] = implicit_dt * cd1
+    band[2, :-1] = -implicit_dt * cu1
+    band[1, 1:] -= implicit_dt * cd1
+    explicit_flux = cu0 * start[:-1] + cd0 * start[1:]
+    rhs = m0 * start
+    rhs[:-1] -= explicit_dt * explicit_flux
+    rhs[1:] += explicit_dt * explicit_flux
+
+    boundaries = ((0, top, v_top, q[0]), (-1, bottom, v_bottom, -q[-1]))
+    for row, kind, value, inward in boundaries:
+        _water_flow_boundary_row(band, rhs, start, row, kind, value, inward, tau, lam)
+    if not (np.all(np.isfinite(band)) and np.all(np.isfinite(rhs))):
+        raise ValueError("Nonfinite water-flow system")
+    solved = solve_banded((1, 1), band, rhs, check_finite=False)
+    if not np.all(np.isfinite(solved)):
+        raise ValueError("Nonfinite water-flow solution")
+    if top is BoundaryConditionType.DIRICHLET:
+        solved[0] = v_top
+    if bottom is BoundaryConditionType.DIRICHLET:
+        solved[-1] = v_bottom
+    amounts = _water_flow_ledger(C, start, solved, m0, m1, explicit_flux, cu1, cd1,
+                                 boundaries, tau, lam)
+    if not np.all(np.isfinite(amounts)):
+        raise ValueError("Nonfinite water-flow boundary exchange")
+    return solved, amounts
+
+
+def _water_flow_diagonal(cu, cd):
+    diagonal = np.empty((cu.shape[0] + 1, cu.shape[1]))
+    diagonal[:-1] = cu
+    diagonal[-1] = 0.0
+    diagonal[1:] -= cd
+    return diagonal
+
+
+def _water_flow_pivot_failure(diagonal, lower, upper, tolerance):
+    failed = np.any((lower > tolerance) | (upper > tolerance), axis=0)
+    lower = np.minimum(lower, 0)
+    upper = np.minimum(upper, 0)
+    pivot = diagonal[0]
+    for subdiag, diag, superdiag in zip(lower, diagonal[1:], upper):
+        valid = np.isfinite(pivot) & (pivot > 0)
+        failed |= ~valid
+        pivot = diag - (subdiag / np.where(valid, pivot, 1)) * superdiag
+    return failed | ~np.isfinite(pivot) | (pivot <= 0)
+
+
+def _water_flow_diagnostics(flow, D, kinds, advection):
+    """Return one warning message if a window loses positivity or has boundary growth."""
+    _validate_diffusion_coefficient(D)
+    if flow.q.shape[1] == 0:
+        return None
+    with np.errstate(over='ignore', divide='ignore', invalid='ignore'):
+        message = _water_flow_diagnostic_message(flow, D, kinds, advection)
+    if message is None:
+        return None
+    advice = "Refine dx." if advection == 'upwind' else "Use advection='upwind' or refine dx."
+    return f"{message} {advice}"
+
+
+def _water_flow_diagnostic_message(flow, D, kinds, advection):
+    q = flow.q[1:-1]
+    spacing = np.diff(flow.x)[:, None]
+    G0 = _water_flow_conductance(flow.theta[:, :-1], D, spacing)
+    G1 = _water_flow_conductance(flow.theta[:, 1:], D, spacing)
+    weight = _water_flow_weight(q, advection)
+    cu, cd = q * weight + G1, q * (1 - weight) - G1
+    loss0 = _water_flow_diagonal(q * weight + G0, q * (1 - weight) - G0)
+    loss1 = _water_flow_diagonal(cu, cd)
+    pe_upper = np.maximum(q, 0.0) / G1
+    pe_lower = np.maximum(-q, 0.0) / G1
+    inward = (flow.q[0], -flow.q[-1])
+    growth = []
+    for row, kind, flux in zip((0, -1), kinds, inward):
+        if kind is BoundaryConditionType.DIRICHLET:
+            (cd if row == 0 else cu)[row] = 0.0
+            (pe_upper if row == 0 else pe_lower)[row] = 0.0
+            loss0[row] = loss1[row] = 0.0
+            growth.append(np.zeros_like(flux, dtype=bool))
+        else:
+            alpha = _water_flow_boundary_alpha(kind, flux, row == 0)
+            loss0[row] -= alpha
+            loss1[row] -= alpha
+            offset = _neumann_inflow_accumulation(flow, row, kind, flux)
+            growth.append((loss0[row] + offset < -_PECLET_TOL * (G0[row] + offset))
+                          | (loss1[row] + offset < -_PECLET_TOL * (G1[row] + offset)))
+    return _summarize_water_flow_diagnostics(
+        flow, loss0, loss1, cu, cd, G1, growth, np.maximum(pe_upper, pe_lower))
+
+
+def _neumann_inflow_accumulation(flow, row, kind, inward):
+    if kind is not BoundaryConditionType.NEUMANN:
+        return 0.0
+    # Water added at the boundary concentration fills new storage. Correct
+    # the growth indicator only. The implicit pivot test uses the actual AL.
+    accumulation = flow.volume[row] * np.diff(flow.storage[row]) / np.diff(flow.time)
+    return np.where(inward > 0, np.maximum(accumulation, 0.0), 0.0)
+
+
+def _summarize_water_flow_diagnostics(flow, loss0, loss1, cu, cd, G1, growth, face_pe):
+    tau = np.diff(flow.time)
+    half_dt = _WATER_FLOW_LAM * tau
+    volume = flow.volume[:, None]
+    m0, m1 = volume * flow.storage[:, :-1], volume * flow.storage[:, 1:]
+    diagonal = m1 + half_dt * loss1
+    failed = _water_flow_pivot_failure(diagonal, -half_dt * cu, half_dt * cd,
+                                       _PECLET_TOL * half_dt * G1)
+    risky = failed | growth[0] | growth[1]
+    if not np.any(risky):
+        return None
+    pe = np.max(face_pe, axis=0)
+    courant = tau * np.max(np.abs(flow.q), axis=0) / np.min(m0, axis=0)
+    diagonal_loss = np.max(half_dt * loss0 / m0, axis=0)
+    score = np.maximum.reduce((pe / 2, courant, diagonal_loss))
+    window = int(np.argmax(np.where(risky, np.nan_to_num(score, nan=np.inf), -np.inf)))
+    sides = ', '.join(side for side, risk in zip(('top', 'bottom'), growth) if risk[window])
+    if sides and not failed[window]:
+        risk = f'boundary growth ({sides})'
+    elif sides:
+        risk = f'implicit positivity loss and boundary growth ({sides})'
+    else:
+        boundary_failures = ((cd[0] > _PECLET_TOL * G1[0]) | (diagonal[0] <= 0),
+                             (-cu[-1] > _PECLET_TOL * G1[-1]) | (diagonal[-1] <= 0))
+        side = ', '.join(name for name, mask in zip(('top', 'bottom'), boundary_failures)
+                         if mask[window])
+        risk = f"implicit positivity loss ({side or 'interior or coupled rows'})"
+    return (f"window {window} (step {window + 1}) has {risk}. "
+            f"Face Peclet {pe[window]:.6g}, Courant {courant[window]:.6g}, "
+            f"explicit diagonal loss {diagonal_loss[window]:.6g}.")
 
 
 def _validate_diffusion_coefficient(diff_coef):

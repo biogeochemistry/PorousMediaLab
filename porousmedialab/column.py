@@ -1,4 +1,6 @@
+from collections.abc import Iterable
 from contextlib import contextmanager
+import warnings
 
 import numpy as np
 import numexpr as ne
@@ -7,8 +9,9 @@ from pathlib import Path
 import porousmedialab.desolver as desolver
 import porousmedialab.phcalc as phcalc
 from porousmedialab.dotdict import DotDict
-from porousmedialab.lab import Lab, build_regular_grid
+from porousmedialab.lab import Lab, NumericalInstabilityError, build_regular_grid
 from porousmedialab.plotting_mixins import ColumnPlottingMixin
+from porousmedialab.richardsmodel import ColumnWaterFlow, _column_faces
 
 
 _DIRICHLET = desolver.BoundaryConditionType.DIRICHLET
@@ -42,11 +45,31 @@ def _is_zero_dcdt(expression):
         return False
 
 
+def _flow_array(flow, field, shape):
+    message = f"flow.{field} must be a finite real array of shape {shape}"
+    try:
+        value = np.asarray(getattr(flow, field))
+        if value.shape != shape or value.dtype.kind not in 'iuf':
+            raise ValueError(message)
+        with np.errstate(over='ignore'):
+            array = value.astype(np.float64, copy=True)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(message) from error
+    if not np.all(np.isfinite(array)):
+        raise ValueError(message)
+    array.flags.writeable = False
+    return array
+
+
 class Column(ColumnPlottingMixin, Lab):
     """Column module solves Advection-Diffusion-Reaction Equation
     in porous media"""
 
     _defer_transport_rhs = False
+    water_flow = None
+    _flow_level = 0
+    _water_flow_locked = False
+    _water_flow_acid_start = None
 
     def __init__(self, length, dx, tend, dt, w=0, ode_method='scipy',
                  numexpr_threads=None, *, tstart=0, splitting='lie',
@@ -217,13 +240,139 @@ class Column(ColumnPlottingMixin, Lab):
             init_conc_at_x = init_values[:, 1]
             x = init_values[:, 0]
             init_conc = np.interp(self.x, x, init_conc_at_x)
-            if species['int_transport']:
+            if species['int_transport'] and not species.get('_water_flow'):
                 self._template_AL_AR(elem, species)
             species['init_conc'] = init_conc
             species['concentration'][:, 0] = init_conc
             self.profiles[elem] = species['concentration'][:, 0]
             if species['int_transport']:
                 self.update_matrices_due_to_bc(elem, 0)
+        if self._water_flow_acid_start is not None:
+            self._water_flow_acid_start = None
+
+    def set_water_flow(self, flow: ColumnWaterFlow | None, *, species: str | Iterable[str],
+                       advection: str = 'central') -> None:
+        """Couple selected aqueous species to a time-dependent water flow.
+
+        Bind or replace a ColumnWaterFlow before stepping or after reset().
+        Select all forms of any coupled acid-base component together.
+        Pass None to detach the whole flow. Change any inflow_concentration
+        boundaries to legacy kinds before releasing their species.
+        """
+        if self._water_flow_locked or self._flow_level > 0:
+            raise RuntimeError("Reset the column before changing water flow")
+        if flow is None:
+            self._replace_water_flow(None, (), advection)
+            return
+        if not isinstance(flow, ColumnWaterFlow):
+            raise TypeError("flow must be a ColumnWaterFlow or None")
+        if not isinstance(advection, str) or advection not in ('central', 'upwind'):
+            raise ValueError(f"advection must be 'central' or 'upwind', got {advection!r}")
+        names = self._water_flow_species_names(species)
+        snapshot = self._water_flow_snapshot(flow)
+        self._replace_water_flow(snapshot, names, advection)
+
+    def _water_flow_species_names(self, species):
+        message = "species must be a name or an iterable of names"
+        try:
+            names = (species,) if isinstance(species, str) else tuple(species)
+        except TypeError as error:
+            raise TypeError(message) from error
+        if not all(isinstance(name, str) for name in names):
+            raise TypeError(message)
+        if not names or len(set(names)) != len(names):
+            raise ValueError("Select at least one species and list each species only once")
+        for name in names:
+            if not self.species[name]['int_transport']:
+                raise ValueError(f"Species {name!r} has int_transport=False")
+        self._validate_water_flow_equilibria(names)
+        return names
+
+    def _validate_water_flow_equilibria(self, selected):
+        selected = set(selected)
+        for equation in self.henry_law_equations:
+            name = equation['gas']
+            if name in selected:
+                raise ValueError(f"Species {name!r} is a gas or sorbed partition partner")
+        for component in self.acid_base_components:
+            names = component['species']
+            if selected.intersection(names) and (not selected.issuperset(names)
+                    or not all(self.species[name]['int_transport'] for name in names)):
+                raise ValueError(f"Select all transported forms of acid-base component {names!r} together. "
+                                 "Every form must have int_transport=True.")
+
+    def _water_flow_snapshot(self, flow):
+        n, t = self.N, self.time.size
+        shapes = dict(x=(n,), faces=(n + 1,), volume=(n,), time=(t,),
+                      theta=(n, t), storage=(n, t), q=(n + 1, t - 1))
+        snapshot = ColumnWaterFlow(**{key: _flow_array(flow, key, shape)
+                                      for key, shape in shapes.items()})
+        if not np.array_equal(snapshot.time, self.time):
+            raise ValueError("flow.time must equal column.time")
+        if not np.array_equal(snapshot.x, self.x):
+            raise ValueError("flow.x must equal column.x")
+        faces = _column_faces(self.x)
+        if not (np.array_equal(snapshot.faces, faces)
+                and np.array_equal(snapshot.volume, np.diff(faces))):
+            raise ValueError("flow grid must match the column half-cell grid")
+        if np.any(snapshot.theta <= 0) or np.any(snapshot.storage <= 0):
+            raise ValueError("flow.theta and flow.storage must be positive")
+        return snapshot
+
+    def _replace_water_flow(self, flow, names, advection):
+        # Stage every released species before changing either the binding or a profile.
+        released = self._prepare_water_flow_release(names)
+        if flow is not None:
+            self._warn_water_flow_balance(flow)
+        diagnosed = {}
+        for name in names:
+            species = self.species[name]
+            kinds = desolver._water_flow_bc_kinds(species['bc_top_type'], species['bc_bot_type'])
+            diagnosed[name] = self._warn_water_flow_diagnostics(name, flow, species['D'], kinds, advection)
+        for name, species, profile in released:
+            original = self.species[name]
+            original.pop('_water_flow')
+            original.pop('_advection')
+            original.pop('_water_flow_diagnosed')
+            original.update(species)
+            self.profiles[name] = profile
+            original['concentration'][:, 0] = profile
+        self.water_flow, self._flow_level = flow, 0
+        for name in names:
+            self.species[name].update(_water_flow=True, _advection=advection, B=None,
+                                      _water_flow_diagnosed={diagnosed[name]})
+
+    def _prepare_water_flow_release(self, names):
+        released = []
+        if self.water_flow is None:
+            return released
+        for name, species in self.species.items():
+            if species.get('_water_flow') and name not in names:
+                legacy = DotDict(species)
+                legacy.pop('_water_flow')
+                legacy.pop('_advection')
+                legacy.pop('_water_flow_diagnosed')
+                legacy.pop('_rhs_buffer', None)
+                self._template_AL_AR(name, legacy)
+                profile, legacy['B'] = self._boundary_update(name, legacy, True)
+                released.append((name, legacy, profile))
+        return released
+
+    def _warn_water_flow_balance(self, flow):
+        max_residual = np.max(np.abs(flow.balance_residual()), initial=0.0)
+        if max_residual > 1e-10 * np.max(flow.volume[:, None] * flow.storage):
+            warnings.warn("Water flow does not balance storage and Darcy flux. "
+                          "Uniform concentrations may change.", UserWarning, stacklevel=4)
+
+    def _warn_water_flow_diagnostics(self, name, flow, D, kinds, advection, *, diagnosed=(), stacklevel=4):
+        desolver._validate_diffusion_coefficient(D)
+        key = (kinds, advection, np.asarray(D).item(), id(flow))
+        if key not in diagnosed:
+            detail = desolver._water_flow_diagnostics(flow, D, kinds, advection)
+            if detail is not None:
+                warnings.warn(f"Water-flow transport for species {name!r}: {detail}",
+                              desolver.TransportStabilityWarning, stacklevel=stacklevel)
+        return key
 
     def change_boundary_conditions(self, element, i, bc_top_value, bc_top_type,
                                    bc_bot_value, bc_bot_type, *, verbose=False):
@@ -236,14 +385,17 @@ class Column(ColumnPlottingMixin, Lab):
         """
         species = self.species[element]
         top_type, bot_type = _lower_bc_type(bc_top_type), _lower_bc_type(bc_bot_type)
+        if species.get('_water_flow'):
+            self._change_water_flow_boundary(
+                element, i, bc_top_value, top_type, bc_bot_value, bot_type, verbose)
+            return
         transported = species['int_transport']
         rebuild = False
         if transported:
             new_kinds = desolver._validate_bc_combination(top_type, bot_type)
             rebuild = self._needs_transport_matrix(species, new_kinds)
-        if not rebuild and not (
-                species.bc_top_type != top_type or species.bc_top_value != bc_top_value
-                or species.bc_bot_type != bot_type or species.bc_bot_value != bc_bot_value):
+        if not rebuild and not self._boundary_values_changed(
+                species, top_type, bc_top_value, bot_type, bc_bot_value):
             return
         if verbose:
             print(f"Boundary conditions changed for {element} at time {self.time[i]}")
@@ -254,6 +406,30 @@ class Column(ColumnPlottingMixin, Lab):
         if transported:
             self._apply_transport_boundary_change(element, i, updated)
         species.update(updated)
+
+    @staticmethod
+    def _boundary_values_changed(species, top_type, top_value, bottom_type, bottom_value):
+        return (species['bc_top_type'] != top_type or species['bc_top_value'] != top_value
+                or species['bc_bot_type'] != bottom_type or species['bc_bot_value'] != bottom_value)
+
+    def _change_water_flow_boundary(self, element, i, top_value, top_type,
+                                    bottom_value, bottom_type, verbose):
+        species = self.species[element]
+        kinds = desolver._water_flow_bc_kinds(top_type, bottom_type)
+        values = (top_type, top_value, bottom_type, bottom_value)
+        keys = ('bc_top_type', 'bc_top_value', 'bc_bot_type', 'bc_bot_value')
+        if not self._boundary_values_changed(species, *values):
+            return
+        diagnosed = species['_water_flow_diagnosed']
+        key = self._warn_water_flow_diagnostics(
+            element, self.water_flow, species['D'], kinds, species['_advection'], diagnosed=diagnosed)
+        if verbose:
+            print(f"Boundary conditions changed for {element} at time {self.time[i]}")
+        updated = dict(species, **dict(zip(keys, values)))
+        if not self._is_equilibrium_species(element):
+            self._apply_transport_boundary_change(element, i, updated)
+        species.update(updated, B=None)
+        diagnosed.add(key)
 
     def _apply_transport_boundary_change(self, element, i, species):
         if self.splitting == 'strang' and self._is_equilibrium_species(element):
@@ -279,7 +455,16 @@ class Column(ColumnPlottingMixin, Lab):
 
     def template_AL_AR(self, element):
         """Rebuild the transport matrices and invalidate the cached RHS for a species."""
-        self._template_AL_AR(element, self.species[element])
+        species = self.species[element]
+        if species.get('_water_flow'):
+            diagnosed = species['_water_flow_diagnosed']
+            key = self._warn_water_flow_diagnostics(
+                element, self.water_flow, species['D'], self._bc_kinds(species), species['_advection'],
+                diagnosed=diagnosed, stacklevel=3)
+            species['B'] = None
+            diagnosed.add(key)
+            return
+        self._template_AL_AR(element, species)
 
     def _template_AL_AR(self, element, species):
         arguments = (species['theta'], species['D'], species['w'],
@@ -300,7 +485,9 @@ class Column(ColumnPlottingMixin, Lab):
         key = (species['bc_top_type'], species['bc_bot_type'])
         cached = species.get('_bc_kinds')
         if cached is None or cached[0] != key:
-            cached = (key, desolver._validate_bc_combination(*key))
+            parser = (desolver._water_flow_bc_kinds if species.get('_water_flow')
+                      else desolver._validate_bc_combination)
+            cached = (key, parser(*key))
             species['_bc_kinds'] = cached
         return cached[1]
 
@@ -315,6 +502,13 @@ class Column(ColumnPlottingMixin, Lab):
             species, before.copy(), rhs, pin_step, old_top, old_bottom)
 
     def _apply_boundary_update(self, species, profile, rhs, pin_step, old_top, old_bottom):
+        if species.get('_water_flow'):
+            top, bottom = self._bc_kinds(species)
+            return self._pin_water_flow_boundary(
+                species, profile, top, bottom, pin_step, old_top, old_bottom), None
+        return self._apply_legacy_boundary_update(species, profile, rhs, pin_step, old_top, old_bottom)
+
+    def _apply_legacy_boundary_update(self, species, profile, rhs, pin_step, old_top, old_bottom):
         top, bottom = self._bc_kinds(species)
         out = species.get('_rhs_buffer')
         if rhs and out is None:
@@ -331,6 +525,18 @@ class Column(ColumnPlottingMixin, Lab):
                     and species['int_transport']):
                 species['_boundary_pending'][2] -= species['_budget_coefs'][7] * delta
         return profile, B
+
+    def _pin_water_flow_boundary(self, species, profile, top, bottom, pin_step, old_top, old_bottom):
+        flow, level = self.water_flow, self._flow_level
+        pending = species['_boundary_pending']
+        for row, kind, value, old, slot in (
+                (0, top, species['bc_top_value'], old_top, 0),
+                (-1, bottom, species['bc_bot_value'], old_bottom, 2)):
+            if kind is _DIRICHLET:
+                profile[row] = value
+                if pin_step >= 1:
+                    pending[slot] -= flow.volume[row] * flow.storage[row, level] * (value - old)
+        return profile
 
     def update_matrices_due_to_bc(self, element, i):
         """updating the matrices due to boundary conditions
@@ -357,6 +563,9 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _build_transport_rhs(self, element):
         species = self.species[element]
+        if species.get('_water_flow'):
+            species['B'] = None
+            return
         _, species['B'] = self._boundary_update(element, species, True)
 
     @contextmanager
@@ -382,7 +591,11 @@ class Column(ColumnPlottingMixin, Lab):
 
     def reset(self):
         """Restore the initial profiles and rebuild the transport right-hand sides."""
+        if self._water_flow_acid_start is not None:
+            self._restore_water_flow_acid_start()
         super().reset()
+        self._flow_level = 0
+        self._water_flow_locked = False
         for element, species in self.species.items():
             self._init_boundary_budget(species)
             if species.get('int_transport'):
@@ -420,6 +633,8 @@ class Column(ColumnPlottingMixin, Lab):
 
     def integrate_one_timestep(self, i):
         """Advance one step and record its boundary exchange and equilibrium."""
+        if self.water_flow is not None and not self._water_flow_locked and i >= 1:
+            self._lock_water_flow()
         self._integrate_one_timestep(i)
         if i < 1:
             return
@@ -428,6 +643,11 @@ class Column(ColumnPlottingMixin, Lab):
             top, top_adv, bottom, bottom_adv = species['_boundary_history']
             top[i], top_adv[i], bottom[i], bottom_adv[i] = pending
             pending[0] = pending[1] = pending[2] = pending[3] = 0.0
+
+    def _lock_water_flow(self):
+        self._validate_water_flow_equilibria(
+            name for name, species in self.species.items() if species.get('_water_flow'))
+        self._water_flow_locked = True
 
     def _integrate_one_timestep(self, i):
         if i < 2:
@@ -446,21 +666,52 @@ class Column(ColumnPlottingMixin, Lab):
                 self._integrate_reactions(i)
                 self._equilibrate(i)
 
+    def pre_run_methods(self):
+        if self.water_flow is None or not self.acid_base_components:
+            return super().pre_run_methods()
+        # Equilibrium overwrites column zero. Keep both versions for bound components.
+        starts = []
+        for component in self.acid_base_components:
+            names = component['species']
+            if all(self.species.get(name, {}).get('_water_flow') for name in names):
+                starts.append({name: self.species[name]['concentration'][:, 0].copy() for name in names})
+        super().pre_run_methods()
+        self._water_flow_acid_start = [
+            {name: (initial, self.species[name]['concentration'][:, 0].tobytes())
+             for name, initial in start.items()} for start in starts] or None
+
+    def _restore_water_flow_acid_start(self):
+        for component in self._water_flow_acid_start:
+            if all(self.species[name].get('_water_flow')
+                   and self.species[name]['concentration'][:, 0].tobytes() == projected
+                   for name, (_, projected) in component.items()):
+                for name, (initial, _) in component.items():
+                    self.species[name]['concentration'][:, 0] = initial
+        self._water_flow_acid_start = None
+
     def transport_integrate(self, i):
         """Integrate transport and carry immobile species into this step.
 
         Boundary exchange accumulates until integrate_one_timestep records it.
+        After NumericalInstabilityError, call reset() before starting again.
         """
+        if self.water_flow is not None and not self._water_flow_locked and i >= 1:
+            self._lock_water_flow()
+        integrate = self.transport_integrate_one_element
         for element, species in self.species.items():
             if species['int_transport']:
-                self.transport_integrate_one_element(element, i)
+                integrate(element, i)
             else:
                 species['concentration'][:, i] = self.profiles[element]
+        self._flow_level = i
 
     def transport_integrate_one_element(self, element, i):
         # Reuse the cached LU factorization of AL (see template_AL_AR) instead of
         # re-factorizing every timestep; only the right-hand side B changes.
         species = self.species[element]
+        if species.get('_water_flow'):
+            self._transport_water_flow(element, species, i)
+            return
         rhs = species['B']
         if rhs is None:
             self._build_transport_rhs(element)
@@ -474,6 +725,10 @@ class Column(ColumnPlottingMixin, Lab):
         end = solved.item
         solved_top, solved_bottom = end(0), end(-1)
         if i >= 1:
+            if not self._water_flow_locked:
+                if self.water_flow is not None:
+                    self._lock_water_flow()
+                self._water_flow_locked = True
             desolver._transport_window_budget_values(
                 species['_budget_window'], species['_boundary_pending'],
                 old_top, old_top_next, old_bottom_prev, old_bottom,
@@ -487,7 +742,7 @@ class Column(ColumnPlottingMixin, Lab):
             return
         try:
             # The LU result is fresh, so the boundary update can pin it directly.
-            profile, species['B'] = self._apply_boundary_update(
+            profile, species['B'] = self._apply_legacy_boundary_update(
                 species, solved, not self._defer_transport_rhs, i, solved_top, solved_bottom)
         except BaseException:
             # Keep the unpinned solve result if preparing the next RHS fails.
@@ -497,6 +752,32 @@ class Column(ColumnPlottingMixin, Lab):
             raise
         profiles[element] = profile
         species['concentration'][:, i] = profile
+
+    def _transport_water_flow(self, element, species, i):
+        if i < 1:
+            return
+        if not self._water_flow_locked:
+            self._lock_water_flow()
+        flow = self.water_flow
+        k = i - 1
+        kinds = self._bc_kinds(species)
+        values = species['bc_top_value'], species['bc_bot_value']
+        try:
+            with np.errstate(over='raise', invalid='raise', divide='raise'):
+                G = desolver._water_flow_conductance(
+                    flow.theta[:, k:i + 1], species['D'], np.diff(flow.x)[:, None])
+                solved, amounts = desolver._water_flow_window(
+                    self.profiles[element], flow.volume, flow.storage[:, k], flow.storage[:, i],
+                    G[:, 0], G[:, 1], flow.q[:, k], flow.time[i] - flow.time[k],
+                    kinds, values, species['_advection'])
+        except (np.linalg.LinAlgError, ValueError, FloatingPointError) as error:
+            raise NumericalInstabilityError(
+                f"Water-flow transport failed for {element!r} at step {i}") from error
+        self.profiles[element] = solved
+        species['concentration'][:, i] = solved
+        pending = species['_boundary_pending']
+        for slot, amount in enumerate(amounts):
+            pending[slot] += amount
 
     def _equilibrate(self, i, *, henry=True):
         """Apply Henry partitioning followed by acid-base speciation."""
@@ -546,8 +827,11 @@ class Column(ColumnPlottingMixin, Lab):
                 + [rate[:, i - 1] for rate in self.estimated_rates.values()])
 
     def _phase_fractions(self, eq):
-        """Return the species theta arrays for a partition equation."""
-        return self.species[eq['aq']]['theta'], self.species[eq['gas']]['theta']
+        """Return the phase capacities for a partition equation."""
+        aqueous = self.species[eq['aq']]
+        if aqueous.get('_water_flow'):
+            return self.water_flow.storage[:, self._flow_level], self.species[eq['gas']]['theta']
+        return aqueous['theta'], self.species[eq['gas']]['theta']
 
     def _validate_gas_water_ratio(self, ratio):
         raise ValueError("gas_water_ratio applies to Batch; Column takes the "
@@ -556,12 +840,16 @@ class Column(ColumnPlottingMixin, Lab):
     def inventory(self, elem, idx=slice(None)):
         """Return the areal amount at the selected stored times.
 
-        Integrate concentration times the current species theta, using dx at
-        interior nodes and dx/2 at the ends. Units are concentration times
-        length per unit bulk area. An integer idx returns a NumPy scalar.
+        Weight concentration by species theta, or by flow.storage at each
+        selected time for a bound species. Control volumes use dx at interior
+        nodes and dx/2 at the ends. Units are concentration times length per
+        unit bulk area. An integer idx returns a NumPy scalar.
         Raises KeyError for an unknown species.
         """
         species = self.species[elem]
+        if species.get('_water_flow'):
+            flow = self.water_flow
+            return flow.volume @ (flow.storage[:, idx] * species['concentration'][:, idx])
         weights = desolver._control_volume_weights(self.N, self.dx)
         return (weights * species['theta']) @ species['concentration'][:, idx]
 
@@ -571,9 +859,9 @@ class Column(ColumnPlottingMixin, Lab):
         Entry i covers (t[i-1], t[i]] and entry 0 is zero. Positive flux
         leaves the column, upward at the top and downward at the bottom.
         Amounts are in concentration times length per unit bulk area.
-        Use rate=True for the step-mean flux (amount divided by dt), in
-        the same units as estimate_flux_at_top. Integer indices return
-        floats and slices return copied arrays.
+        Use rate=True for step-mean flux. Divide amounts by dt for unbound
+        species and by the corresponding np.diff(flow.time) widths for bound
+        species. Integer indices return floats and slices return copied arrays.
         integrate_one_timestep and solve record the amounts. Species with
         int_transport=False give zeros. Raises KeyError for unknown species.
 
@@ -584,16 +872,23 @@ class Column(ColumnPlottingMixin, Lab):
         with D*dt/dx**2. A relative tolerance of 1e-12 per step can be too
         tight for diffusion numbers above roughly 250.
         """
-        history = self.species[elem]['_boundary_history']
+        species = self.species[elem]
+        history = species['_boundary_history']
         if isinstance(idx, (slice, np.integer)) or type(idx) is int:
             values = np.asarray([side[idx] for side in history])
         else:
             values = np.asarray(history)[:, idx]
         if rate:
-            values /= self.dt
+            values /= self._boundary_flux_widths(species, idx)
         if values.ndim == 1:
             return desolver.BoundaryFlux(*map(float, values))
         return desolver.BoundaryFlux(*values)
+
+    def _boundary_flux_widths(self, species, idx):
+        if species.get('_water_flow'):
+            widths = np.concatenate(([1.0], np.diff(self.water_flow.time)))
+            return widths[None, :][:, idx]
+        return self.dt
 
     def _estimate_flux(self, elem, idx, order, at_top):
         """Return the outward boundary flux of the stored profile.
@@ -603,6 +898,9 @@ class Column(ColumnPlottingMixin, Lab):
         direction, anchored at b.
         """
         species = self.species[elem]
+        if species.get('_water_flow'):
+            raise ValueError("estimate_flux_* uses constant theta and w; "
+                             "use boundary_flux for species that follow a water flow")
         if (isinstance(order, bool) or not isinstance(order, (int, np.integer))
                 or order not in _FLUX_STENCILS):
             raise ValueError(
@@ -649,8 +947,8 @@ class Column(ColumnPlottingMixin, Lab):
 
         Raises:
             KeyError: elem is not a registered species.
-            ValueError: order is not an integer from 1 to 4, or the grid has
-                fewer than order + 1 nodes.
+            ValueError: the species follows a water flow, order is outside
+                integers 1 to 4, or the grid has fewer than order + 1 nodes.
         """
         return self._estimate_flux(elem, idx, order, at_top=True)
 
@@ -666,5 +964,6 @@ class Column(ColumnPlottingMixin, Lab):
         values at the last node. See estimate_flux_at_top for the derivative,
         the units, the arguments and the errors.
         For the flux realised by the transport step use boundary_flux.
+        Raises ValueError for species that follow a water flow.
         """
         return self._estimate_flux(elem, idx, order, at_top=False)

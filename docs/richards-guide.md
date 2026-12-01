@@ -133,7 +133,25 @@ faces are the end nodes and the midpoints between nodes. The
 `balance_residual()` check uses total storage and compares each cell's change
 against the net inflow over each output interval.
 
-Using this flow in `Column` transport is tracked in [Issue #82](https://github.com/biogeochemistry/PorousMediaLab/issues/82).
+Pass the mapped flow to `Column.set_water_flow` after adding the tracer.
+The optional `inflow_concentration` boundary supplies solute with rainfall,
+retains it during evaporation, and exports it during bottom drainage.
+
+```python
+column.add_species(theta=0.3, name='Cl', D=0.01, init_conc=1.0,
+                   bc_top_value=0.0, bc_top_type='total_flux',
+                   bc_bot_value=0.0, bc_bot_type='total_flux')
+column.set_water_flow(flow, species='Cl', advection='upwind')
+column.change_boundary_conditions('Cl', 0, 1.0, 'inflow_concentration',
+                                  0.0, 'inflow_concentration')
+column.solve(verbose=False)
+```
+
+For a bound tracer, `flow.theta` weights diffusion and `flow.storage` weights
+inventory and aqueous Henry partitioning. With balanced flow and compatible
+boundary concentrations, a uniform tracer stays uniform. Inspect solute
+exchange with `column.boundary_flux('Cl')`.
+[Column water-flow boundary conditions](column-guide.md#transport-with-time-dependent-water-flow)
 
 ## Limits
 

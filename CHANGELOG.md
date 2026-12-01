@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.4.0] - 2026-12-01
+
+### Added
+- `Column.set_water_flow` couples selected aqueous species to time-dependent
+  Richards storage and Darcy flux. Bound species support central and upwind
+  advection, an inflow concentration boundary, and storage-weighted inventory
+  and boundary exchange. (#82)
+
 ## [4.3.0] - 2026-12-01
 
 ### Added

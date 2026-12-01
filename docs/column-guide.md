@@ -343,9 +343,55 @@ sediment.contour_plot('O2')
 ```
 
 For a larger reaction network, see the [sediment diagenesis tutorial](tutorials/sediment-column.md).
-The [Richards Guide](richards-guide.md#mapping-water-flow-to-a-column-grid) shows how
-`RichardsModel.to_column` maps water flow onto a column grid. Transport coupling
-is tracked in [Issue #82](https://github.com/biogeochemistry/PorousMediaLab/issues/82).
+## Transport with time-dependent water flow
+
+Solve a Richards model on `column.time` and map it onto the transport grid.
+Add each species with a standard boundary kind, then bind the aqueous species
+that follow the flow. [Richards mapping example](richards-guide.md#mapping-water-flow-to-a-column-grid)
+
+```python
+flow = model.to_column(column)
+column.set_water_flow(flow, species='Cl', advection='upwind')
+column.change_boundary_conditions('Cl', 0, 1.0, 'inflow_concentration',
+                                  0.0, 'inflow_concentration')
+column.solve(verbose=False)
+amount = column.inventory('Cl')
+exchange = column.boundary_flux('Cl')
+```
+
+For each bound species, the transport step uses the downward Darcy flux `q`,
+the volumetric water content `theta` for face diffusion, and the total water
+`storage` for solute capacity. Total storage includes elastic storage. It
+also weights the areal inventory and the aqueous side of Henry partitioning.
+Gas phases keep their constant species `theta`. Select the aqueous forms of
+an acid-base component together.
+
+In the table, `Q_in` is the inward Darcy flux, `q` at the top and `-q` at
+the bottom. Boundary exchange is per unit bulk area.
+
+| Boundary kind | Boundary value | Behaviour with water flow |
+| --- | --- | --- |
+| `dirichlet`, `constant` | Concentration | Pin the boundary node to the specified concentration during transport. |
+| `neumann`, `flux` | Inward diffusive flux | Add advective exchange using the boundary concentration. Use zero diffusive flux for liquid outflow, including liquid exfiltration at the top. |
+| `danckwerts`, `total_flux` | Inward total flux | Set the sum of advective and diffusive fluxes. A value of zero closes the boundary to solute. |
+| `inflow_concentration` | Concentration of incoming water | At either end, inflow brings `Q_in * g` for concentration `g`. Top evaporation retains solute. Bottom drainage exports solute at the boundary concentration. |
+
+A spatially uniform tracer stays uniform when the water-flow balance closes and
+the boundary data admit that concentration. For a uniform concentration `c`,
+use `c` at a Dirichlet boundary, zero Neumann flux, `Q_in * c` at a Danckwerts
+boundary, or `c` for inflow. Evaporation at an `inflow_concentration` top
+concentrates the remaining solute.
+
+Central advection is the default. Choose `advection='upwind'` for
+advection-dominated flow, and reduce the time step if the Courant number
+is high. Check realised amounts with `boundary_flux`. Set `rate=True`
+to divide by the actual width of each interval. The `estimate_flux_*`
+methods require the constant-flow transport path.
+
+Bind or replace the flow before the first step or after `reset()`. The column
+takes a read-only copy of the input. To detach, first change any
+`inflow_concentration` boundaries to standard kinds and call
+`column.set_water_flow(None, species='Cl')` to release all bound species.
 
 ## Tips
 
