@@ -11,6 +11,11 @@ from porousmedialab.lab import Lab, build_regular_grid
 from porousmedialab.plotting_mixins import ColumnPlottingMixin
 
 
+_DIRICHLET = desolver.BoundaryConditionType.DIRICHLET
+_ZERO_BOUNDARY_BUDGET = (0.0,) * 4
+_ZERO_DCDT = '0'
+
+
 # One-sided first-derivative stencils at a boundary node, keyed by accuracy
 # order: (coefficients, divisor). Coefficient k multiplies the k-th node
 # counted inward from the boundary, so the weighted sum divided by
@@ -97,6 +102,17 @@ class Column(ColumnPlottingMixin, Lab):
         if ode_method == 'scipy_sequential':
             self._check_sequential_method()
 
+    def __setstate__(self, state):
+        # Older reaction-only columns can be restored without flux history.
+        attributes, slots = state if isinstance(state, tuple) else (state, {})
+        if attributes is not None:
+            self.__dict__.update(attributes)
+        for name, value in slots.items():
+            setattr(self, name, value)
+        for species in self.__dict__.get('species', {}).values():
+            if '_boundary_history' not in species:
+                self._init_boundary_budget(species)
+
     @property
     def splitting(self):
         """Operator splitting scheme for transport and reactions."""
@@ -165,6 +181,7 @@ class Column(ColumnPlottingMixin, Lab):
             w=self.w if w is None or w is False else w,
             int_transport=int_transport, allow_negative=allow_negative or name == 'Temperature',
         )
+        self._init_boundary_budget(species)
         species['concentration'][:, 0] = init_conc
         if int_transport:
             self._template_AL_AR(name, species)
@@ -172,7 +189,11 @@ class Column(ColumnPlottingMixin, Lab):
         self.profiles[name] = species['concentration'][:, 0]
         if int_transport:
             self.update_matrices_due_to_bc(name, 0)
-        self.dcdt[name] = '0'
+        self.dcdt[name] = _ZERO_DCDT
+
+    def _init_boundary_budget(self, species):
+        species['_boundary_history'] = tuple([0.0] * self.time.size for _ in range(4))
+        species['_boundary_pending'] = list(_ZERO_BOUNDARY_BUDGET)
 
     def save_final_profiles(self, directory='.'):
         """Saves init conditons from profiles of all species in the
@@ -210,7 +231,8 @@ class Column(ColumnPlottingMixin, Lab):
 
         After editing a species' theta, D or w directly, call
         template_AL_AR(element) and update_matrices_due_to_bc(element, i).
-        Set verbose=True to print the species and time of a change.
+        Call before integrate_one_timestep(i) to record a Dirichlet re-pin
+        in the boundary flux for step i. Set verbose=True to print changes.
         """
         species = self.species[element]
         top_type, bot_type = _lower_bc_type(bc_top_type), _lower_bc_type(bc_bot_type)
@@ -240,7 +262,7 @@ class Column(ColumnPlottingMixin, Lab):
             return
         history = species['concentration'][:, i]
         profile, species['B'] = self._boundary_update(
-            element, species, not self._defer_transport_rhs)
+            element, species, not self._defer_transport_rhs, pin_step=i)
         self.profiles[element] = profile
         history[:] = profile
 
@@ -267,7 +289,12 @@ class Column(ColumnPlottingMixin, Lab):
             desolver.transport_diagnostics(AL, AR, *arguments), species=element, stacklevel=4)
         lu = desolver.factorize_transport_matrix(AL)
         kinds = self._bc_kinds(species)
-        species.update(AL=AL, AR=AR, AL_lu=lu, _matrix_bc_kinds=kinds, B=None)
+        budget_coefs = desolver._boundary_budget_coefficients(*arguments[:3], self.dx)
+        top, bottom = kinds
+        budget_window = desolver._prepare_boundary_budget(
+            budget_coefs, top is _DIRICHLET, bottom is _DIRICHLET, float(self.dt), self.N == 2)
+        species.update(AL=AL, AR=AR, AL_lu=lu, _matrix_bc_kinds=kinds,
+                       _budget_coefs=budget_coefs, _budget_window=budget_window, B=None)
 
     def _bc_kinds(self, species):
         key = (species['bc_top_type'], species['bc_bot_type'])
@@ -277,16 +304,33 @@ class Column(ColumnPlottingMixin, Lab):
             species['_bc_kinds'] = cached
         return cached[1]
 
-    def _boundary_update(self, element, species, rhs):
+    def _boundary_update(self, element, species, rhs, *, pin_step=0):
+        # Dirichlet conditions modify the profile. It may be a view of history.
+        before = self.profiles[element]
+        old_top = old_bottom = 0.0
+        if pin_step >= 1:
+            previous = np.asarray(before)
+            old_top, old_bottom = previous.item(0), previous.item(-1)
+        return self._apply_boundary_update(
+            species, before.copy(), rhs, pin_step, old_top, old_bottom)
+
+    def _apply_boundary_update(self, species, profile, rhs, pin_step, old_top, old_bottom):
         top, bottom = self._bc_kinds(species)
         out = species.get('_rhs_buffer')
         if rhs and out is None:
             out = species['_rhs_buffer'] = np.empty(self.N)
-        # Dirichlet conditions modify the profile. It may be a view of history.
-        return desolver._apply_boundary_values(
-            species['AR'], self.profiles[element].copy(), top, species['bc_top_value'],
+        profile, B = desolver._apply_boundary_values(
+            species['AR'], profile, top, species['bc_top_value'],
             bottom, species['bc_bot_value'], species['theta'], species['D'],
             self.dt, self.dx, rhs=rhs, out=out)
+        if pin_step >= 1:
+            if (top is _DIRICHLET and (delta := profile.item(0) - old_top)
+                    and species['int_transport']):
+                species['_boundary_pending'][0] -= species['_budget_coefs'][6] * delta
+            if (bottom is _DIRICHLET and (delta := profile.item(-1) - old_bottom)
+                    and species['int_transport']):
+                species['_boundary_pending'][2] -= species['_budget_coefs'][7] * delta
+        return profile, B
 
     def update_matrices_due_to_bc(self, element, i):
         """updating the matrices due to boundary conditions
@@ -297,9 +341,12 @@ class Column(ColumnPlottingMixin, Lab):
         """
         species = self.species[element]
         profile, species['B'] = self._boundary_update(
-            element, species, not self._defer_transport_rhs)
+            element, species, not self._defer_transport_rhs, pin_step=i)
         self.profiles[element] = profile
         species['concentration'][:, i] = profile
+
+    # Keep the public hook for subclasses that supply their own update.
+    _default_boundary_update = update_matrices_due_to_bc
 
     def _update_transport_rhs(self, element):
         """Rebuild the transport right-hand side without changing concentrations."""
@@ -337,6 +384,7 @@ class Column(ColumnPlottingMixin, Lab):
         """Restore the initial profiles and rebuild the transport right-hand sides."""
         super().reset()
         for element, species in self.species.items():
+            self._init_boundary_budget(species)
             if species.get('int_transport'):
                 self._update_transport_rhs(element)
 
@@ -363,11 +411,25 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _has_reactions(self):
         """Return True when rates or non-zero dcdt expressions need integrating."""
-        return bool(self.rates) or not all(
-            _is_zero_dcdt(expression) for expression in self.dcdt.values())
+        if self.rates:
+            return True
+        for expression in self.dcdt.values():
+            if expression is not _ZERO_DCDT and not _is_zero_dcdt(expression):
+                return True
+        return False
 
     def integrate_one_timestep(self, i):
-        """Advance one step and apply equilibrium to the stored result."""
+        """Advance one step and record its boundary exchange and equilibrium."""
+        self._integrate_one_timestep(i)
+        if i < 1:
+            return
+        for species in self.species.values():
+            pending = species['_boundary_pending']
+            top, top_adv, bottom, bottom_adv = species['_boundary_history']
+            top[i], top_adv[i], bottom[i], bottom_adv[i] = pending
+            pending[0] = pending[1] = pending[2] = pending[3] = 0.0
+
+    def _integrate_one_timestep(self, i):
         if i < 2:
             self.pre_run_methods()
         reacting = self._has_reactions()
@@ -385,7 +447,10 @@ class Column(ColumnPlottingMixin, Lab):
                 self._equilibrate(i)
 
     def transport_integrate(self, i):
-        """Integrate transport and carry immobile species into this step."""
+        """Integrate transport and carry immobile species into this step.
+
+        Boundary exchange accumulates until integrate_one_timestep records it.
+        """
         for element, species in self.species.items():
             if species['int_transport']:
                 self.transport_integrate_one_element(element, i)
@@ -396,11 +461,42 @@ class Column(ColumnPlottingMixin, Lab):
         # Reuse the cached LU factorization of AL (see template_AL_AR) instead of
         # re-factorizing every timestep; only the right-hand side B changes.
         species = self.species[element]
-        if species['B'] is None:
+        rhs = species['B']
+        if rhs is None:
             self._build_transport_rhs(element)
-        self.profiles[element] = species['AL_lu'].solve(species['B'])
-        species['concentration'][:, i] = self.profiles[element]
-        self.update_matrices_due_to_bc(element, i)
+            rhs = species['B']
+        # Equilibrium can leave before as a view of the history column for i.
+        profiles = self.profiles
+        before = profiles[element].item
+        old_top, old_top_next = before(0), before(1)
+        old_bottom_prev, old_bottom = before(-2), before(-1)
+        solved = species['AL_lu'].solve(rhs)
+        end = solved.item
+        solved_top, solved_bottom = end(0), end(-1)
+        if i >= 1:
+            desolver._transport_window_budget_values(
+                species['_budget_window'], species['_boundary_pending'],
+                old_top, old_top_next, old_bottom_prev, old_bottom,
+                solved_top, end(1), end(-2), solved_bottom,
+            )
+        refresh = self.update_matrices_due_to_bc
+        if refresh != self._default_boundary_update:
+            profiles[element] = solved
+            species['concentration'][:, i] = solved
+            refresh(element, i)
+            return
+        try:
+            # The LU result is fresh, so the boundary update can pin it directly.
+            profile, species['B'] = self._apply_boundary_update(
+                species, solved, not self._defer_transport_rhs, i, solved_top, solved_bottom)
+        except BaseException:
+            # Keep the unpinned solve result if preparing the next RHS fails.
+            solved[0], solved[-1] = solved_top, solved_bottom
+            profiles[element] = solved
+            species['concentration'][:, i] = solved
+            raise
+        profiles[element] = profile
+        species['concentration'][:, i] = profile
 
     def _equilibrate(self, i, *, henry=True):
         """Apply Henry partitioning followed by acid-base speciation."""
@@ -457,6 +553,48 @@ class Column(ColumnPlottingMixin, Lab):
         raise ValueError("gas_water_ratio applies to Batch; Column takes the "
                          "phase volume fractions from species theta")
 
+    def inventory(self, elem, idx=slice(None)):
+        """Return the areal amount at the selected stored times.
+
+        Integrate concentration times the current species theta, using dx at
+        interior nodes and dx/2 at the ends. Units are concentration times
+        length per unit bulk area. An integer idx returns a NumPy scalar.
+        Raises KeyError for an unknown species.
+        """
+        species = self.species[elem]
+        weights = desolver._control_volume_weights(self.N, self.dx)
+        return (weights * species['theta']) @ species['concentration'][:, idx]
+
+    def boundary_flux(self, elem, idx=slice(None), *, rate=False) -> desolver.BoundaryFlux:
+        """Return boundary exchange over the transport steps ending at idx.
+
+        Entry i covers (t[i-1], t[i]] and entry 0 is zero. Positive flux
+        leaves the column, upward at the top and downward at the bottom.
+        Amounts are in concentration times length per unit bulk area.
+        Use rate=True for the step-mean flux (amount divided by dt), in
+        the same units as estimate_flux_at_top. Integer indices return
+        floats and slices return copied arrays.
+        integrate_one_timestep and solve record the amounts. Species with
+        int_transport=False give zeros. Raises KeyError for unknown species.
+
+        Dirichlet re-pins contribute to the diffusive amount. For a change
+        in boundary conditions, call change_boundary_conditions before
+        integrate_one_timestep(i) to include the pin in step i. Inventory
+        closure is limited by the linear-solve residual, which increases
+        with D*dt/dx**2. A relative tolerance of 1e-12 per step can be too
+        tight for diffusion numbers above roughly 250.
+        """
+        history = self.species[elem]['_boundary_history']
+        if isinstance(idx, (slice, np.integer)) or type(idx) is int:
+            values = np.asarray([side[idx] for side in history])
+        else:
+            values = np.asarray(history)[:, idx]
+        if rate:
+            values /= self.dt
+        if values.ndim == 1:
+            return desolver.BoundaryFlux(*map(float, values))
+        return desolver.BoundaryFlux(*values)
+
     def _estimate_flux(self, elem, idx, order, at_top):
         """Return the outward boundary flux of the stored profile.
 
@@ -497,6 +635,7 @@ class Column(ColumnPlottingMixin, Lab):
         the estimate differ from the flux through the boundary during
         transport. With kinetic reactions, reduce dt along with dx to limit
         the splitting error.
+        For the flux realised by the transport step use boundary_flux.
 
         Args:
             elem (str): name of the species
@@ -526,5 +665,6 @@ class Column(ColumnPlottingMixin, Lab):
         the column (downward) and inflow is negative. theta and w are the
         values at the last node. See estimate_flux_at_top for the derivative,
         the units, the arguments and the errors.
+        For the flux realised by the transport step use boundary_flux.
         """
         return self._estimate_flux(elem, idx, order, at_top=False)

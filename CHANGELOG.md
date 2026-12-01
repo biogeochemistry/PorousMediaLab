@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.3.0] - 2026-12-01
+
+### Added
+- `Column.inventory` returns the areal inventory at stored times and
+  `Column.boundary_flux` reports realised total, advective and diffusive
+  boundary exchange from the transport half-cell budget, including
+  Dirichlet re-pins. The Freeze-Thaw example plots the realised CO₂ flux. (#91)
+
 ## [4.2.1] - 2026-12-01
 
 ### Fixed
