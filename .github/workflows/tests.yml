@@ -46,6 +46,13 @@ jobs:
         if: matrix.python-version != '3.11'
         run: poetry run pytest tests/
 
+      - name: Benchmark smoke (--quick)
+        if: matrix.python-version == '3.13'
+        run: |
+          poetry run python benchmarks/benchmark_ode_solver.py --quick --repetitions 1
+          poetry run python benchmarks/benchmark_acid_base.py --quick --repeat 1
+          poetry run python benchmarks/benchmark_optimizations.py --quick
+
       - name: Run tests with coverage
         if: matrix.python-version == '3.11'
         run: poetry run pytest tests/ --cov=porousmedialab --cov-report=xml --cov-report=term-missing --cov-fail-under=80
