@@ -3,18 +3,46 @@
 import inspect
 import warnings
 
+import numexpr as ne
 import pytest
 import numpy as np
 from numpy.testing import assert_allclose
-from scipy import special
 
+from tests.physics_helpers import column_inventory
 from porousmedialab.column import Column
 from porousmedialab import desolver
 from porousmedialab.desolver import InvalidBoundaryConditionError, TransportStabilityWarning
 
 
+@pytest.fixture
+def record_numexpr_threads(monkeypatch):
+    previous_count = ne.get_num_threads()
+    set_threads = ne.set_num_threads
+    calls = []
+
+    def record(count):
+        calls.append(count)
+        return set_threads(count)
+
+    monkeypatch.setattr(ne, 'set_num_threads', record)
+    try:
+        yield calls
+    finally:
+        set_threads(previous_count)
+
+
 class TestColumnInitialization:
     """Tests for Column class initialization."""
+
+    @pytest.mark.parametrize('count', [0, -1])
+    def test_numexpr_threads_must_be_positive(self, count):
+        with pytest.raises(ValueError, match='numexpr_threads must be positive'):
+            Column(length=1, dx=0.5, tend=0.1, dt=0.01, numexpr_threads=count)
+
+    def test_constructor_configures_numexpr_threads(self, record_numexpr_threads):
+        Column(length=1, dx=0.5, tend=0.1, dt=0.01, numexpr_threads=2)
+        assert record_numexpr_threads == [2]
+        assert ne.get_num_threads() == 2
 
     def test_init_sets_domain_parameters(self):
         """Column should store length, dx, tend, dt correctly."""
@@ -249,65 +277,68 @@ class TestColumnTransport:
         assert col.species['C']['int_transport'] is False
 
 
-class TestColumnAnalyticalComparison:
-    """Tests comparing numerical to analytical solutions."""
-
-    @pytest.mark.slow
-    def test_advection_diffusion_analytical(self):
-        """Compare to analytical solution for ADR equation."""
-        w = 0.2
-        D = 40
-        tend = 0.1
-        dx = 0.1
-        length = 100
-        dt = 0.001
-
-        col = Column(length, dx, tend, dt, w)
-        col.add_species(
-            theta=1, name='O2', D=D, init_conc=0,
-            bc_top_value=1, bc_top_type='dirichlet',
-            bc_bot_value=0, bc_bot_type='flux'
-        )
-
-        col.solve(verbose=False)
-
-        # Analytical solution (erfc for semi-infinite domain)
-        x = col.x
-        sol = 0.5 * (
-            special.erfc((x - w * tend) / 2 / np.sqrt(D * tend)) +
-            np.exp(w * x / D) *
-            special.erfc((x + w * tend) / 2 / np.sqrt(D * tend))
-        )
-
-        # Compare only in region away from bottom boundary
-        actual = col.species['O2']['concentration'][:, -1]
-        # Use only first half of domain to avoid boundary effects
-        n_compare = len(x) // 2
-        assert_allclose(actual[:n_compare], sol[:n_compare], atol=0.05)
-
-
 class TestColumnReactions:
     """Tests for reactions in Column model."""
 
     def test_first_order_decay_in_column(self):
-        """Test first-order decay with transport."""
-        col = Column(length=10, dx=0.5, tend=1.0, dt=0.01, w=0, ode_method='rk4')
+        """A uniform reacting column follows the same decay at every node."""
+        col = Column(length=10, dx=0.5, tend=1, dt=0.01, ode_method='rk4')
         col.add_species(
             theta=1, name='A', D=0.1, init_conc=1.0,
-            bc_top_value=1.0, bc_top_type='dirichlet',
-            bc_bot_value=0, bc_bot_type='flux'
+            bc_top_value=0, bc_top_type='flux',
+            bc_bot_value=0, bc_bot_type='flux',
         )
         col.constants['k'] = 1.0
         col.rates['R'] = 'k * A'
         col.dcdt['A'] = '-R'
-
         col.solve(verbose=False)
 
-        # All concentrations should decrease due to decay
-        init = col.species['A']['concentration'][:, 0]
-        final = col.species['A']['concentration'][:, -1]
-        # Interior points (not BC) should decay
-        assert np.all(final[1:] <= init[1:])
+        expected = np.broadcast_to(np.exp(-col.time), (col.N, col.time.size))
+        assert_allclose(col.A.concentration, expected, rtol=1e-9, atol=0)
+
+    def test_first_order_decay_steady_state_refines_with_strang_splitting(self):
+        errors = []
+        # Baseline max errors: 3.7875e-4 (coarse) and 9.4996e-5 (fine).
+        for dx, dt, tolerance in [(0.05, 0.01, 2e-3), (0.025, 0.005, 3e-4)]:
+            col = Column(length=3, dx=dx, tend=10, dt=dt, splitting='strang')
+            D, k = 0.1, 1
+            col.add_species(
+                theta=1, name='A', D=D, init_conc=0,
+                bc_top_value=1, bc_top_type='dirichlet',
+                bc_bot_value=0, bc_bot_type='flux',
+            )
+            col.constants['k'] = k
+            col.rates['R'] = 'k * A'
+            col.dcdt['A'] = '-R'
+            col.solve(verbose=False)
+
+            m = np.sqrt(k / D)
+            exact = np.cosh(m * (col.length - col.x)) / np.cosh(m * col.length)
+            actual = col.A.concentration[:, -1]
+            assert_allclose(actual, exact, rtol=0, atol=tolerance)
+            errors.append(np.max(np.abs(actual - exact)))
+
+        assert errors[1] <= errors[0] / 3
+
+
+def test_change_concentration_profile_applies_boundary_and_refreshes_next_step():
+    def column(initial):
+        col = Column(length=2, dx=0.5, tend=0.02, dt=0.01)
+        col.add_species(
+            theta=1, name='C', D=1, init_conc=initial,
+            bc_top_value=1, bc_top_type='dirichlet',
+            bc_bot_value=0, bc_bot_type='flux',
+        )
+        return col
+
+    updated = column(0)
+    new = np.array([3, 0.5, 0.7, 0.8, 0.4])
+    fresh = column(new)
+    updated.change_concentration_profile('C', 0, new)
+    assert_allclose(updated.profiles['C'], [1, 0.5, 0.7, 0.8, 0.4], rtol=0, atol=0)
+    updated.integrate_one_timestep(1)
+    fresh.integrate_one_timestep(1)
+    assert_allclose(updated.C.concentration[:, 1], fresh.C.concentration[:, 1], rtol=0, atol=0)
 
 
 class TestColumnBoundaryConditions:
@@ -477,20 +508,20 @@ class TestColumnBoundaryConditions:
         np.testing.assert_array_equal(col.C.B, col.C.AR @ col.profiles['C'])
 
     def test_neumann_neumann_bc(self):
-        """Test flux BCs at both boundaries."""
+        """Zero flux at both ends conserves a variable-porosity inventory."""
         col = Column(length=10, dx=0.5, tend=0.1, dt=0.001, w=0)
+        theta = 0.4 + 0.3 * np.exp(-col.x / 3)
         col.add_species(
-            theta=1, name='C', D=1.0, init_conc=1.0,
+            theta=theta, name='C', D=1, init_conc=np.exp(-(col.x - 4)**2),
             bc_top_value=0, bc_top_type='flux',
-            bc_bot_value=0, bc_bot_type='flux'
+            bc_bot_value=0, bc_bot_type='flux',
         )
-
         col.solve(verbose=False)
 
-        # With zero flux at both ends, total mass should be conserved
-        init_mass = col.species['C']['concentration'][:, 0].sum()
-        final_mass = col.species['C']['concentration'][:, -1].sum()
-        assert_allclose(final_mass, init_mass, rtol=0.01)
+        mass = column_inventory(col)
+        assert_allclose(mass, mass[0], rtol=1e-12, atol=0)
+        concentration = col.C.concentration
+        assert np.max(np.abs(concentration[:, -1] - concentration[:, 0])) > 1e-2
 
     def test_mixed_bc_neumann_dirichlet(self):
         """Test flux at top, constant at bottom."""
@@ -506,13 +537,6 @@ class TestColumnBoundaryConditions:
         # Bottom BC should be maintained
         assert_allclose(col.species['C']['concentration'][-1, -1], 0.0)
 
-    @staticmethod
-    def _inventory(col):
-        species = col.species['C']
-        widths = np.full(col.N, col.dx)
-        widths[[0, -1]] *= 0.5
-        return (widths * species['theta']) @ species['concentration']
-
     def _deposition_column(self, w, top, g_top, bot, g_bot):
         col = Column(length=10, dx=0.5, tend=0.5, dt=0.01, w=w)
         col.add_species(theta=1, name='C', D=1.0, init_conc=0,
@@ -525,7 +549,7 @@ class TestColumnBoundaryConditions:
             col = self._deposition_column(5, 'danckwerts', 10.0, 'danckwerts', 0.0)
         col.solve(verbose=False)
         C = col.species['C']['concentration']
-        assert_allclose(self._inventory(col), 10.0 * col.time, rtol=0, atol=1e-12)
+        assert_allclose(column_inventory(col), 10.0 * col.time, rtol=0, atol=1e-12)
         assert C.min() > -1e-12
 
     def test_reset_restarts_total_flux_transport_from_initial_profile(self):
@@ -538,7 +562,7 @@ class TestColumnBoundaryConditions:
         assert_allclose(col.profiles['C'], 0.0, rtol=0, atol=0)
         col.integrate_one_timestep(1)
 
-        assert_allclose(self._inventory(col)[1], 0.3 * col.dt, rtol=0, atol=1e-12)
+        assert_allclose(column_inventory(col)[1], 0.3 * col.dt, rtol=0, atol=1e-12)
         assert_allclose(col.profiles['C'], first_step, rtol=0, atol=1e-12)
 
     def test_strang_switches_to_a_closed_outlet_mid_run(self):
@@ -557,7 +581,7 @@ class TestColumnBoundaryConditions:
         outlet = col.species['C']['concentration'][-1, :3]
         open_outflow = col.w * (outlet[1:] + outlet[:-1]) / 2
         source = 0.2 * col.length
-        mass_change = np.diff(self._inventory(col))
+        mass_change = np.diff(column_inventory(col))
         assert_allclose(mass_change[:2], col.dt * (0.3 + source - open_outflow),
                         rtol=0, atol=1e-12)
         assert_allclose(mass_change[2], col.dt * (0.5 + source), rtol=0, atol=1e-12)
@@ -568,7 +592,7 @@ class TestColumnBoundaryConditions:
             col = self._deposition_column(5, 'flux', 10.0, 'flux', 0.0)
         col.solve(verbose=False)
         C = col.species['C']['concentration']
-        mass = self._inventory(col)
+        mass = column_inventory(col)
         top = (C[0, 1:] + C[0, :-1]) / 2
         bottom = (C[-1, 1:] + C[-1, :-1]) / 2
         influx = 10.0 + 5 * (top - bottom)
@@ -584,7 +608,7 @@ class TestColumnBoundaryConditions:
         col.add_species(theta=0.7, name='C', D=2.0, init_conc=init, bc_top_value=0, bc_top_type='danckwerts',
                         bc_bot_value=0, bc_bot_type='danckwerts')
         col.solve(verbose=False)
-        mass = self._inventory(col)
+        mass = column_inventory(col)
         assert_allclose(mass, mass[0], rtol=1e-12)
 
     @pytest.mark.parametrize('kind,exact,rtol', [('danckwerts', 2 * (1 - np.exp(-1)), 1e-4),

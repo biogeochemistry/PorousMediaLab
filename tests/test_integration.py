@@ -4,10 +4,13 @@ These tests validate the mathematical correctness of simulations by comparing
 against analytical solutions or known conservation laws.
 """
 
+import warnings
+
 import pytest
 import numpy as np
 from numpy.testing import assert_allclose
 
+from tests.physics_helpers import cell_widths, integrate_profiles
 from porousmedialab import desolver
 from porousmedialab.batch import Batch
 from porousmedialab.column import Column
@@ -167,30 +170,36 @@ class TestColumnTransport:
         expected = 1.0 - col.x / col.length
         assert_allclose(profile, expected, atol=0.01)
 
-    @pytest.mark.filterwarnings('ignore::porousmedialab.desolver.TransportStabilityWarning')
     def test_column_advection_pulse(self):
-        """Test that advection moves mass downstream."""
-        length = 10
-        dx = 0.5
-        # Number of spatial grid points is int(length/dx) + 1
-        n_points = int(length / dx) + 1
+        """A Gaussian pulse advects and spreads with the prescribed velocity and diffusivity."""
+        w, D, x0, s0 = 0.5, 0.05, 2.5, 0.25
+        col = Column(length=10, dx=0.05, tend=5, dt=0.01, w=w)
+        x = col.x
+        init_conc = np.exp(-0.5 * ((x - x0) / s0)**2)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', desolver.TransportStabilityWarning)
+            col.add_species(
+                theta=1, name='tracer', D=D, init_conc=init_conc,
+                bc_top_value=0, bc_top_type='dirichlet',
+                bc_bot_value=0, bc_bot_type='flux',
+            )
+            col.solve(verbose=False)
 
-        col = Column(length=length, dx=dx, tend=5.0, dt=0.01, w=0.5)
-        # Initial pulse in middle
-        init_conc = np.zeros(n_points)
-        init_conc[5:7] = 1.0
-        col.add_species(
-            theta=1.0, name='tracer', D=0.01, init_conc=init_conc,
-            bc_top_value=0, bc_top_type='dirichlet',
-            bc_bot_value=0, bc_bot_type='flux'
-        )
-        col.solve(verbose=False)
+        concentration = col.tracer.concentration
+        widths = cell_widths(col)
+        mass = integrate_profiles(concentration, widths)
+        centroid = integrate_profiles(concentration, widths * x) / mass
+        variance = integrate_profiles(concentration, widths * x**2) / mass - centroid**2
+        exact_centroid = x0 + w * col.time
+        exact_variance = s0**2 + 2 * D * col.time
+        assert_allclose(mass, mass[0], rtol=1e-9, atol=0)
+        assert_allclose(centroid, exact_centroid, rtol=0, atol=1e-6)
+        assert_allclose(variance, exact_variance, rtol=1e-6, atol=0)
 
-        # Peak should have moved downstream (higher index)
-        initial_peak_idx = 6
-        final_profile = col.species['tracer']['concentration'][:, -1]
-        final_peak_idx = np.argmax(final_profile)
-        assert final_peak_idx > initial_peak_idx
+        s = np.sqrt(exact_variance[-1])
+        exact = s0 / s * np.exp(-0.5 * ((x - exact_centroid[-1]) / s)**2)
+        # Baseline max error: 1.1562e-3. The 2e-3 ceiling limits the margin.
+        assert_allclose(concentration[:, -1], exact, rtol=0, atol=2e-3)
 
 
 class TestNumericalStability:

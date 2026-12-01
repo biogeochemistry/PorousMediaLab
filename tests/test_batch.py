@@ -5,7 +5,30 @@ import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
 
 from porousmedialab.batch import Batch
+from porousmedialab.lab import NumericalInstabilityError
 from porousmedialab.saver import load_dict_from_hdf5
+
+
+def test_solve_wraps_floating_point_error_and_cleans_up_time(monkeypatch):
+    batch = Batch(tend=0.03, dt=0.01)
+    batch.add_species('C', init_conc=1.0)
+    integrate = Batch.integrate_one_timestep
+
+    def fail_on_second_step(self, i):
+        if i == 2:
+            assert 'TIME' in self.species and 'TIME' in self.dcdt
+            np.array([0.0]) / np.array([0.0])
+        else:
+            integrate(self, i)
+
+    monkeypatch.setattr(Batch, 'integrate_one_timestep', fail_on_second_step)
+    with pytest.raises(NumericalInstabilityError, match='Numerical instability') as caught:
+        batch.solve(verbose=False)
+
+    assert isinstance(caught.value.__cause__, FloatingPointError)
+    assert 'TIME' not in batch.species
+    assert 'TIME' not in batch.dcdt
+    assert 'TIME' not in batch.profiles
 
 
 class TestBatchInitialization:

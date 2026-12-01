@@ -256,14 +256,16 @@ class TestCoefficientOfDetermination:
         r2 = coefficient_of_determination(s, o)
         assert r2 > 0.9  # Should be highly correlated
 
-    def test_matches_rsquared(self):
-        """coefficient_of_determination should match rsquared (sklearn)."""
-        np.random.seed(42)
-        o = np.random.rand(50) * 10
-        s = o + np.random.rand(50) * 1.0
-        r2_ours = coefficient_of_determination(s, o)
-        r2_sklearn = rsquared(s, o)
-        assert_allclose(r2_ours, r2_sklearn, rtol=1e-10)
+    def test_r2_matches_residual_and_total_sums_of_squares(self):
+        observed = np.array([1.0, 2.0, 3.0, 4.0])
+        simulated = np.array([1.0, 2.0, 3.0, 5.0])
+        # SS_res = 1, SS_tot = 5, so R² = 1 - 1 / 5.
+        assert_allclose(coefficient_of_determination(simulated, observed), 0.8, rtol=1e-15, atol=0)
+
+    def test_rsquared_alias_contract(self):
+        observed = np.array([1.0, 2.0, 3.0, 4.0])
+        simulated = np.array([1.0, 2.0, 3.0, 5.0])
+        assert rsquared(simulated, observed) == coefficient_of_determination(simulated, observed)
 
     def test_zero_variance_raises(self):
         """Should raise ValueError when observed has zero variance."""

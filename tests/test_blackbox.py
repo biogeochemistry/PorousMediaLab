@@ -31,8 +31,8 @@ def sum_func(x):
 
 
 def noisy_sphere_func(x):
-    """Sphere function with small noise."""
-    return sum(xi**2 for xi in x) + np.random.rand() * 0.01
+    """Sphere function with a small deterministic perturbation."""
+    return sum(xi**2 for xi in x) + 0.005 * (1 + np.sin(997.0 * np.sum(x)))
 
 
 def parabola_1d_func(x):
@@ -266,7 +266,8 @@ class TestSearch:
                 m=4,
                 batch=2,
                 resfile=resfile,
-                executor=get_mock_executor()
+                executor=get_mock_executor(),
+                seed=17,
             )
             assert os.path.exists(resfile)
             # Check file has content
@@ -290,7 +291,8 @@ class TestSearch:
                 m=8,
                 batch=4,
                 resfile=resfile,
-                executor=get_mock_executor()
+                executor=get_mock_executor(),
+                seed=17,
             )
 
             # Load results and check best point is near minimum
@@ -316,7 +318,8 @@ class TestSearch:
                 m=4,
                 batch=2,
                 resfile=resfile,
-                executor=get_mock_executor()
+                executor=get_mock_executor(),
+                seed=17,
             )
 
             with open(resfile, 'r') as f:
@@ -346,7 +349,8 @@ class TestSearch:
                 m=4,
                 batch=4,
                 resfile=resfile,
-                executor=get_mock_executor()
+                executor=get_mock_executor(),
+                seed=17,
             )
 
             data = np.loadtxt(resfile, delimiter=',', skiprows=1)
@@ -373,7 +377,8 @@ class TestSearch:
                 m=7,
                 batch=3,
                 resfile=resfile,
-                executor=get_mock_executor()
+                executor=get_mock_executor(),
+                seed=17,
             )
 
             data = np.loadtxt(resfile, delimiter=',', skiprows=1)
@@ -396,7 +401,8 @@ class TestSearch:
                 m=6,
                 batch=3,
                 resfile=resfile,
-                executor=get_mock_executor()
+                executor=get_mock_executor(),
+                seed=17,
             )
 
             data = np.loadtxt(resfile, delimiter=',', skiprows=1)
@@ -423,7 +429,8 @@ class TestSearch:
                 m=4,
                 batch=2,
                 resfile=resfile,
-                executor=get_mock_executor()
+                executor=get_mock_executor(),
+                seed=17,
             )
 
             data = np.loadtxt(resfile, delimiter=',', skiprows=1)
@@ -448,7 +455,8 @@ class TestSearch:
                 batch=2,
                 resfile=resfile,
                 rho0=0.3,  # Custom rho0
-                executor=get_mock_executor()
+                executor=get_mock_executor(),
+                seed=17,
             )
             assert os.path.exists(resfile)
         finally:
@@ -469,7 +477,8 @@ class TestSearch:
                 batch=2,
                 resfile=resfile,
                 p=2.0,  # Faster decay
-                executor=get_mock_executor()
+                executor=get_mock_executor(),
+                seed=17,
             )
             assert os.path.exists(resfile)
         finally:
@@ -539,7 +548,8 @@ class TestIntegration:
                 m=8,
                 batch=4,
                 resfile=resfile,
-                executor=get_mock_executor()
+                executor=get_mock_executor(),
+                seed=17,
             )
 
             # Verify results file structure
@@ -570,7 +580,8 @@ class TestIntegration:
                     m=4,
                     batch=batch_size,
                     resfile=resfile,
-                    executor=get_mock_executor()
+                    executor=get_mock_executor(),
+                    seed=17,
                 )
 
                 data = np.loadtxt(resfile, delimiter=',', skiprows=1)
@@ -585,7 +596,7 @@ class TestSearchEdgeCases:
     @pytest.mark.parametrize('objective, rounds', [(lambda x: 0.0, 2), (identity_func, 1)])
     def test_search_handles_zero_objective_and_single_iteration(self, tmp_path, objective, rounds):
         output = tmp_path / 'results.csv'
-        search(objective, [[0, 1]], 3, rounds, 1, output, executor=mock_executor)
+        search(objective, [[0, 1]], 3, rounds, 1, output, executor=mock_executor, seed=17)
 
         results = np.loadtxt(output, delimiter=',', skiprows=1)
         assert results.shape == (3 + rounds, 2)
@@ -595,7 +606,7 @@ class TestSearchEdgeCases:
     def test_search_rejects_nonfinite_objective_values_without_writing_output(self, tmp_path):
         output = tmp_path / 'results.csv'
         with pytest.raises(ValueError, match='finite value'):
-            search(lambda point: np.nan, [[0, 1]], 3, 0, 1, output, executor=mock_executor)
+            search(lambda point: np.nan, [[0, 1]], 3, 0, 1, output, executor=mock_executor, seed=17)
         assert not output.exists()
 
     def test_search_reuses_executor_and_explicit_seed(self, tmp_path):
@@ -641,7 +652,7 @@ class TestSearchEdgeCases:
         output = tmp_path / 'results.csv'
         objective = Mock(return_value=0.0)
         with pytest.raises(ValueError, match=message):
-            search(objective, box, 3, 0, 1, output, executor=mock_executor)
+            search(objective, box, 3, 0, 1, output, executor=mock_executor, seed=17)
         objective.assert_not_called()
         assert not output.exists()
 
@@ -662,7 +673,7 @@ class TestSearchEdgeCases:
         arguments = dict(n=2, m=0, batch=1)
         arguments[parameter] = value
         with pytest.raises(ValueError, match=message):
-            search(sphere_func, [[0, 1]], resfile=output, executor=mock_executor, **arguments)
+            search(sphere_func, [[0, 1]], resfile=output, executor=mock_executor, **arguments, seed=17)
         assert not output.exists()
 
     def test_search_rejects_normalization_overflow(self, tmp_path):
@@ -685,7 +696,7 @@ class TestSearchEdgeCases:
         monkeypatch.setattr('porousmedialab.blackbox.op.minimize', nan_minimize)
         output = tmp_path / 'results.csv'
         with pytest.warns(RuntimeWarning, match='SLSQP'):
-            search(identity_func, [[0, 1]], 3, 2, 2, output, executor=mock_executor)
+            search(identity_func, [[0, 1]], 3, 2, 2, output, executor=mock_executor, seed=17)
 
         results = np.loadtxt(output, delimiter=',', skiprows=1)
         assert results.shape == (6, 2)

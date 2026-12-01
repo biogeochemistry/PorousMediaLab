@@ -1263,11 +1263,6 @@ class TestODESolverError:
         """ODESolverError should be a subclass of RuntimeError."""
         assert issubclass(ODESolverError, RuntimeError)
 
-    def test_ode_solver_error_can_be_raised(self):
-        """ODESolverError should be raiseable with a message."""
-        with pytest.raises(ODESolverError, match="test message"):
-            raise ODESolverError("test message")
-
 
 class TestInputValidation:
     """Tests for input validation in create_template_AL_AR."""
