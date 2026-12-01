@@ -167,6 +167,7 @@ class TestColumnTransport:
         expected = 1.0 - col.x / col.length
         assert_allclose(profile, expected, atol=0.01)
 
+    @pytest.mark.filterwarnings('ignore::porousmedialab.desolver.TransportStabilityWarning')
     def test_column_advection_pulse(self):
         """Test that advection moves mass downstream."""
         length = 10

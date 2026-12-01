@@ -1,12 +1,18 @@
 """Tests for ODE solvers and sparse matrix creation."""
 
+import warnings
+from contextlib import nullcontext
+from itertools import product
+
 import pytest
 import numpy as np
 from numpy.testing import assert_allclose
-from scipy.sparse import issparse, spdiags
+from scipy.sparse import SparseEfficiencyWarning, issparse, spdiags
 from scipy.sparse.linalg import spsolve
 from scipy.special import erfc, erfcx
 
+from porousmedialab import desolver
+from porousmedialab.column import Column
 from porousmedialab.desolver import (
     create_template_AL_AR,
     factorize_transport_matrix,
@@ -21,8 +27,64 @@ from porousmedialab.desolver import (
     ode_integrate_vectorized,
     expression_namespace,
     InvalidBoundaryConditionError,
-    ODESolverError
+    ODESolverError,
+    TransportStabilityWarning,
+    transport_diagnostics,
 )
+
+
+def test_transport_rhs_reuses_csr_output_and_matches_public_matvec(monkeypatch):
+    if desolver._csr_matvec is None:
+        pytest.skip("SciPy does not expose csr_matvec")
+    column = Column(length=1.0, dx=0.25, tend=0.02, dt=0.01, w=0.0)
+    column.add_species(
+        theta=np.linspace(0.4, 0.9, column.N), name='A', D=0.5,
+        init_conc=np.linspace(0.2, 0.9, column.N),
+        bc_top_value=0.3, bc_top_type='dirichlet',
+        bc_bot_value=0.7, bc_bot_type='dirichlet')
+    expected = column.A.AR @ column.profiles['A']
+    first_rhs = column.A.B
+    first_rhs.fill(np.nan)
+
+    def unexpected_public_matvec(*args):
+        pytest.fail("Compatible CSR input reached the public matvec")
+
+    monkeypatch.setattr(type(column.A.AR), "__matmul__", unexpected_public_matvec)
+    column.update_matrices_due_to_bc('A', 0)
+
+    assert column.A.B is first_rhs
+    assert column.A.B.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("reason", [
+    "missing_kernel", "csc", "float32", "strided_profile", "strided_data",
+])
+def test_transport_matvec_falls_back_to_public_matvec(monkeypatch, reason):
+    _, matrix = create_template_AL_AR(
+        np.linspace(0.4, 0.9, 5), 0.5, 0.0, 'dirichlet', 'dirichlet', 0.01, 0.25, 5)
+    profile = np.linspace(0.2, 0.9, 10)
+    if reason == "missing_kernel":
+        monkeypatch.setattr(desolver, "_csr_matvec", None)
+    else:
+        def unexpected_kernel(*args):
+            pytest.fail("Incompatible input reached the CSR kernel")
+
+        monkeypatch.setattr(desolver, "_csr_matvec", unexpected_kernel)
+    if reason == "csc":
+        matrix = matrix.tocsc()
+    if reason == "float32":
+        matrix = matrix.astype(np.float32)
+    if reason == "strided_data":
+        backing = np.empty(2 * matrix.data.size)
+        backing[::2] = matrix.data
+        matrix.data = backing[::2]
+    profile = profile[::2] if reason == "strided_profile" else profile[:5].copy()
+    expected = matrix @ profile
+
+    actual = desolver._transport_matvec(matrix, profile, np.empty(5))
+
+    assert actual.dtype == expected.dtype
+    assert actual.tobytes() == expected.tobytes()
 
 
 class TestCreateTemplateALAR:
@@ -272,7 +334,6 @@ class TestConservativeVariablePorosity:
         expected = 1 - resistance / resistance[-1]
         assert_allclose(concentration, expected, rtol=0, atol=1e-12)
 
-    @pytest.mark.filterwarnings('ignore:Diffusion stability condition may be violated')
     @pytest.mark.parametrize('boundary', ['dirichlet', 'flux'], ids=['dirichlet', 'zero_flux'])
     def test_variable_porosity_convergence_order(self, boundary):
         compaction, duration = 0.15, 2.0
@@ -328,7 +389,6 @@ class TestConservativeVariablePorosity:
         errors = np.asarray(errors)
         assert np.all(np.log2(errors[:-1] / errors[1:]) > 1.9)
 
-    @pytest.mark.filterwarnings('ignore:Diffusion stability condition may be violated')
     @pytest.mark.parametrize('boundary', ['dirichlet', 'flux'], ids=['dirichlet', 'zero_flux'])
     def test_constant_porosity_convergence_order_dt(self, boundary):
         duration = 2.0
@@ -463,7 +523,9 @@ class TestAdvectiveFluxBoundaries:
         x = np.linspace(0, 4, 17)
         phi = POROSITY_PROFILES[theta](x)
         w = w_scale * (1 + 0.5 * np.sin(3 * x))
-        AL, AR = create_template_AL_AR(phi, 1.0, w, 'danckwerts', 'danckwerts', 0.01, 0.25, 17)
+        with pytest.warns(TransportStabilityWarning) if w_scale == 8.0 else nullcontext():
+            AL, AR = create_template_AL_AR(
+                phi, 1.0, w, 'danckwerts', 'danckwerts', 0.01, 0.25, 17)
         h = _cell_widths(17, 0.25)
         assert_allclose(h @ AL.toarray(), h * phi, rtol=0, atol=1e-14)
         assert_allclose(h @ AR.toarray(), h * phi, rtol=0, atol=1e-14)
@@ -479,7 +541,9 @@ class TestAdvectiveFluxBoundaries:
         phi = POROSITY_PROFILES[theta](x)
         w = peclet * D / dx * (1 + 0.3 * np.sin(x))
         g_top, g_bot = 0.3, -0.1
-        C = _transport_history(phi, D, w, top, g_top, bot, g_bot, dt, dx, 1 + np.cos(x) ** 2, steps)
+        with pytest.warns(TransportStabilityWarning) if abs(peclet) == 2.5 else nullcontext():
+            C = _transport_history(
+                phi, D, w, top, g_top, bot, g_bot, dt, dx, 1 + np.cos(x) ** 2, steps)
         mass = (_cell_widths(n, dx) * phi) @ C
         influx = np.full(steps, g_top + g_bot)
         if top == 'neumann':
@@ -493,14 +557,17 @@ class TestAdvectiveFluxBoundaries:
         x = np.linspace(0, 10, 41)
         phi = POROSITY_PROFILES['compaction'](x)
         w = peclet / 0.25 / phi * phi[0]          # constant theta*w
-        C = _transport_history(phi, 1.0, w, 'neumann', 0.0, 'neumann', 0.0, 0.01, 0.25, np.ones(41), 500)
+        with pytest.warns(TransportStabilityWarning) if abs(peclet) == 2.5 else nullcontext():
+            C = _transport_history(
+                phi, 1.0, w, 'neumann', 0.0, 'neumann', 0.0, 0.01, 0.25, np.ones(41), 500)
         assert_allclose(C[:, -1], 1.0, rtol=0, atol=1e-12)
 
     @pytest.mark.parametrize('peclet', [0.03, 1.25, 12.5])
     def test_danckwerts_inlet_with_neumann_outlet_has_a_uniform_steady_state(self, peclet):
         dx, theta, D, g = 0.25, 0.8, 1.0, 10.0
         w = peclet * D / dx
-        c = _steady_transport(np.full(41, theta), D, w, 'danckwerts', g, 'neumann', 0.0, dx)
+        with pytest.warns(TransportStabilityWarning) if peclet == 12.5 else nullcontext():
+            c = _steady_transport(np.full(41, theta), D, w, 'danckwerts', g, 'neumann', 0.0, dx)
         assert_allclose(c, g / (theta * w), rtol=1e-10)
 
     @pytest.mark.parametrize('kind,w', [('danckwerts', 0.5), ('danckwerts', -0.5),
@@ -568,9 +635,11 @@ class TestAdvectiveFluxBoundaries:
             steps = int(round(tend / (0.25 * dx / w)))
             dt = tend / steps
             g = theta * w * c_in
-            C = _transport_history(
-                np.full(n, theta), D, w, 'danckwerts', g, 'neumann', 0.0, dt, dx, np.zeros(n), steps
-            )
+            # The coarsest grid with D=0.04 has Peclet 2.5.
+            with pytest.warns(TransportStabilityWarning) if n == 201 and D == 0.04 else nullcontext():
+                C = _transport_history(
+                    np.full(n, theta), D, w, 'danckwerts', g, 'neumann', 0.0,
+                    dt, dx, np.zeros(n), steps)
             z = (x + w * tend) / (2 * np.sqrt(D * tend))
             gauss = np.exp(-(x - w * tend) ** 2 / (4 * D * tend))
             exact = c_in * (0.5 * erfc((x - w * tend) / (2 * np.sqrt(D * tend)))
@@ -1212,41 +1281,6 @@ class TestInputValidation:
         with pytest.raises(ValueError, match=match):
             create_template_AL_AR(**arguments)
 
-    def test_cfl_warning_issued(self):
-        """Test that CFL warning is issued when coefficient > 0.25."""
-        import warnings
-        phi = np.ones(5)
-        # Create parameters that will violate CFL: s = phi * diff_coef * dt / dx^2
-        # With phi=1, diff_coef=1, dt=1, dx=0.1: s = 1 * 1 * 1 / 0.01 = 100 >> 0.25
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            create_template_AL_AR(
-                phi, diff_coef=1.0, adv_coef=0.0,
-                bc_top_type='dirichlet', bc_bot_type='neumann',
-                dt=1.0, dx=0.1, N=5
-            )
-            # Check that a diffusion stability warning was issued
-            cfl_warnings = [warning for warning in w if "Diffusion stability" in str(warning.message)]
-            assert len(cfl_warnings) > 0, "Expected diffusion stability warning was not issued"
-
-    def test_no_cfl_warning_when_stable(self):
-        """Test that no CFL warning is issued when coefficient <= 0.25."""
-        import warnings
-        phi = np.ones(5)
-        # Create stable parameters: s = phi * diff_coef * dt / dx^2
-        # With phi=1, diff_coef=0.1, dt=0.01, dx=1: s = 1 * 0.1 * 0.01 / 1 = 0.001 < 0.25
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            create_template_AL_AR(
-                phi, diff_coef=0.1, adv_coef=0.0,
-                bc_top_type='dirichlet', bc_bot_type='neumann',
-                dt=0.01, dx=1, N=5
-            )
-            # Check that no CFL warning was issued
-            cfl_warnings = [warning for warning in w if "CFL" in str(warning.message)]
-            assert len(cfl_warnings) == 0, "Unexpected CFL warning was issued"
-
-
 class TestBoundaryConditionCombinations:
     """Check boundary coupling and RHS values across the three boundary kinds."""
 
@@ -1500,3 +1534,121 @@ class TestVectorizedRateFunctionWithoutRates:
         exec(source, expression_namespace(), namespace)
 
         assert namespace['rates_vectorized'](np.zeros((1, 5))).shape == (0, 5)
+
+
+def _spectral_radius(matrix):
+    return np.max(np.abs(np.linalg.eigvals(matrix)))
+
+
+class TestTransportDiagnostics:
+    def test_no_warning_for_large_fourier_number_without_advection(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            create_template_AL_AR(np.ones(5), 1.0, 0.0, 'dirichlet', 'neumann', 1.0, 0.1, 5)
+
+    def test_large_courant_and_fourier_are_informational(self):
+        args = (np.full(5, 0.8), 1.0, 1.0, 'danckwerts', 'neumann', 3.0, 1.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            matrices = create_template_AL_AR(*args, 5)
+        diagnostics = transport_diagnostics(*matrices, *args)
+        assert diagnostics.peclet == pytest.approx(1.0)
+        assert diagnostics.courant == pytest.approx(3.0)
+        assert diagnostics.fourier == pytest.approx(4.5)
+        assert not diagnostics.loses_positivity
+        assert diagnostics.message() is None
+
+    def test_mixed_sign_advection_uses_directional_face_porosity(self):
+        phi = np.array([0.75, 0.25, 0.5])
+        args = (phi, 1.0, [2.0, -1.0, 3.0], 'flux', 'neumann', 0.125, 0.5)
+        with pytest.warns(TransportStabilityWarning, match=r'face Peclet number .*2\.25'):
+            matrices = create_template_AL_AR(*args, 3)
+        diagnostics = transport_diagnostics(*matrices, *args)
+        assert diagnostics.peclet == pytest.approx(2.25)
+        assert diagnostics.courant == pytest.approx(0.75)
+        assert diagnostics.fourier == pytest.approx(17 / 24)
+        assert diagnostics.boundary_peclet == pytest.approx((2.0, 0.0))
+        assert diagnostics.anti_diffusive == ()
+
+    def test_layered_porosity_warns_even_when_cell_peclet_is_small(self):
+        phi = np.repeat([0.9, 0.1], 5)
+        args = (phi, 1.0, -1.0, 'dirichlet', 'dirichlet', 0.1, 0.5)
+        with pytest.warns(TransportStabilityWarning, match=r'face Peclet number .*2\.5'):
+            matrices = create_template_AL_AR(*args, phi.size)
+        assert transport_diagnostics(*matrices, *args).peclet == pytest.approx(2.5)
+
+    @pytest.mark.parametrize('top,bottom,ends', [
+        ('flux', 'neumann', ('top',)),
+        ('danckwerts', 'danckwerts', ('bottom',)),
+        ('danckwerts', 'neumann', ()),
+        ('flux', 'danckwerts', ('top', 'bottom')),
+        ('dirichlet', 'dirichlet', ()),
+    ])
+    def test_two_node_grid_checks_only_active_boundary_rows(self, top, bottom, ends):
+        args = (np.ones(2), 1.0, 5.0, top, bottom, 0.1, 1.0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            matrices = create_template_AL_AR(*args, 2)
+        diagnostics = transport_diagnostics(*matrices, *args)
+        assert diagnostics.anti_diffusive == ends
+        if top == 'dirichlet':
+            assert diagnostics.peclet == 0.0
+            assert caught == []
+        else:
+            assert diagnostics.peclet == 5.0
+            assert len(caught) == 1
+            assert caught[0].category is TransportStabilityWarning
+
+    def test_exact_peclet_threshold_never_warns(self):
+        pairs = (('dirichlet', 'dirichlet'), ('flux', 'dirichlet'),
+                 ('danckwerts', 'danckwerts'), ('dirichlet', 'flux'), ('flux', 'danckwerts'))
+        cases = product((0.1, 0.37, 0.5, 0.9, 1.0), (0.05, 0.1, 0.3, 0.5, 1.0, 2.0),
+                        (0.7, 1.0, 1e-3, 3.3), (1, -1), pairs)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', TransportStabilityWarning)
+            # At cancellation, CSR assembly can insert a boundary entry.
+            warnings.simplefilter('ignore', SparseEfficiencyWarning)
+            for theta, dx, diffusion, direction, (top, bottom) in cases:
+                w = direction * 2 * diffusion / dx
+                dt = dx * dx / diffusion
+                create_template_AL_AR(np.full(9, theta), diffusion, w, top, bottom, dt, dx, 9)
+
+    @pytest.mark.parametrize('theta', [0.1, 0.37, 0.9])
+    def test_above_threshold_warns_independently_of_uniform_porosity(self, theta):
+        with pytest.warns(TransportStabilityWarning, match=r'Peclet number .* \(> 2\)') as caught:
+            create_template_AL_AR(
+                np.full(9, theta), 0.7, 2.1 * 0.7 / 0.05, 'dirichlet', 'dirichlet', 0.001, 0.05, 9)
+        assert len(caught) == 1
+        assert caught[0].filename == __file__
+
+    @pytest.mark.parametrize('n,peclet,top,warning,min_radius,max_radius', [
+        (10, 10.0, 'flux', "top 'neumann' inlet", 1.3, np.inf),
+        (11, 5.0, 'flux', "top 'neumann' inlet", 1.0 - 1e-9, 1.0 + 1e-9),
+        (10, 10.0, 'danckwerts', 'face Peclet', 1.0 - 1e-9, 1.0 + 1e-9),
+    ])
+    def test_inlet_warning_covers_growth_and_negative_concentrations(
+            self, n, peclet, top, warning, min_radius, max_radius):
+        with pytest.warns(TransportStabilityWarning, match=warning) as caught:
+            AL, AR = create_template_AL_AR(np.ones(n), 1.0, peclet, top, 'dirichlet', 0.5, 1.0, n)
+        step = np.linalg.solve(AL.toarray(), AR.toarray())
+        assert min_radius < _spectral_radius(step) <= max_radius
+        assert step.min() < 0
+        if top == 'danckwerts':
+            assert 'anti-diffusive' not in str(caught[0].message)
+
+    @pytest.mark.parametrize('top,min_radius', [('danckwerts', 1.01), ('dirichlet', 1.2)])
+    def test_closed_outlet_can_amplify_perturbations_in_a_compaction_grid(self, top, min_radius):
+        phi = 0.3 + 0.6 * np.exp(-np.linspace(0, 5, 11) / 3)
+        w = phi[0] * 40 / phi
+        with pytest.warns(TransportStabilityWarning, match="bottom 'danckwerts' outlet"):
+            AL, AR = create_template_AL_AR(phi, 1.0, w, top, 'danckwerts', 0.01, 0.5, 11)
+        assert _spectral_radius(np.linalg.solve(AL.toarray(), AR.toarray())) > min_radius
+
+    def test_nonpositive_boundary_diagonal_reports_a_time_step_remedy(self):
+        args = (np.ones(11), 1.0, 20.0, 'dirichlet', 'danckwerts', 1.0, 1.0)
+        with pytest.warns(TransportStabilityWarning, match='non-positive implicit diagonal') as caught:
+            AL, AR = create_template_AL_AR(*args, 11)
+        assert len(caught) == 1
+        assert 'Reduce dt' in str(caught[0].message)
+        assert transport_diagnostics(AL, AR, *args).nonpositive_diagonal == ('bottom',)
+        assert _spectral_radius(np.linalg.solve(AL.toarray(), AR.toarray())) > 2

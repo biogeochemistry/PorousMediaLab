@@ -8,6 +8,8 @@ from numpy.testing import assert_allclose
 from scipy import special
 
 from porousmedialab.column import Column
+from porousmedialab import desolver
+from porousmedialab.desolver import InvalidBoundaryConditionError, TransportStabilityWarning
 
 
 class TestColumnInitialization:
@@ -143,6 +145,7 @@ class TestColumnAddSpecies:
         assert len(col.species['O2']['theta']) == col.N
         assert_allclose(col.species['O2']['theta'], 0.5)
 
+    @pytest.mark.filterwarnings('ignore::porousmedialab.desolver.TransportStabilityWarning')
     def test_add_species_custom_advection(self):
         """Species can have custom advection velocity."""
         col = Column(length=10, dx=1, tend=1.0, dt=0.001, w=0.5)
@@ -154,6 +157,7 @@ class TestColumnAddSpecies:
         )
         assert col.species['O2']['w'] == 0.1
 
+    @pytest.mark.filterwarnings('ignore::porousmedialab.desolver.TransportStabilityWarning')
     def test_add_species_default_advection(self):
         """Species without custom w should use column's w."""
         col = Column(length=10, dx=1, tend=1.0, dt=0.001, w=0.5)
@@ -212,6 +216,7 @@ class TestColumnTransport:
         assert_allclose(top_values, 1.0)
         assert_allclose(bot_values, 0.0)
 
+    @pytest.mark.filterwarnings('ignore::porousmedialab.desolver.TransportStabilityWarning')
     def test_transport_with_advection(self):
         """Transport with advection should show downstream movement."""
         col = Column(length=10, dx=0.1, tend=0.5, dt=0.001, w=1.0)
@@ -307,6 +312,79 @@ class TestColumnReactions:
 class TestColumnBoundaryConditions:
     """Tests for different boundary condition combinations."""
 
+    def test_warning_names_species_and_points_to_matrix_build_caller(self, tmp_path):
+        col = Column(length=4, dx=1, tend=0.02, dt=0.01, w=5)
+        with pytest.warns(TransportStabilityWarning, match="species 'A'") as caught:
+            col.add_species(theta=1, name='A', D=1.0, init_conc=1.0,
+                            bc_top_value=0, bc_top_type='flux',
+                            bc_bot_value=0, bc_bot_type='dirichlet')
+        assert len(caught) == 1
+        assert caught[0].filename == __file__
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', TransportStabilityWarning)
+            col.solve(verbose=False)
+            col.change_boundary_conditions('A', 1, 0.1, 'flux', 0, 'dirichlet')
+        with pytest.warns(TransportStabilityWarning, match="species 'A'") as caught:
+            col.change_boundary_conditions('A', 1, 0.1, 'danckwerts', 0, 'dirichlet')
+        assert len(caught) == 1
+        assert caught[0].filename == __file__
+
+        col.save_final_profiles(directory=tmp_path)
+        with pytest.warns(TransportStabilityWarning, match="species 'A'") as caught:
+            col.load_initial_conditions(directory=tmp_path)
+        assert len(caught) == 1
+        assert caught[0].filename == __file__
+
+    def test_value_and_alias_changes_reuse_matrices_and_apply_values(self, capsys):
+        col = self._deposition_column(0, 'flux', 0.0, 'dirichlet', 0.0)
+        matrices = {key: col.C[key] for key in ('AL', 'AR', 'AL_lu')}
+        col.change_boundary_conditions('C', 0, 0.5, 'flux', 0, 'dirichlet')
+        assert capsys.readouterr().out == ''
+        assert col.C.B[0] == pytest.approx(2 * col.dt / col.dx * 0.5)
+        col.change_boundary_conditions('C', 1, 0.5, 'NEUMANN', 0, 'constant', verbose=True)
+        assert capsys.readouterr().out == f'Boundary conditions changed for C at time {col.time[1]}\n'
+        assert col.C.bc_top_type == 'neumann'
+        assert col.C.bc_bot_type == 'constant'
+        assert all(col.C[key] is old for key, old in matrices.items())
+
+    def test_invalid_boundary_change_preserves_species_and_profile(self):
+        col = self._deposition_column(0, 'flux', 0.0, 'dirichlet', 0.0)
+        before = dict(col.C)
+        previous_profile = col.profiles['C']
+        with pytest.raises(InvalidBoundaryConditionError, match='bottom boundary'):
+            col.change_boundary_conditions('C', 1, 0.5, 'danckwerts', 2, 'invalid')
+        assert col.C.keys() == before.keys()
+        assert all(col.C[key] is value for key, value in before.items())
+        assert col.profiles['C'] is previous_profile
+
+    def test_immobile_species_accepts_none_boundary_types(self):
+        col = Column(length=2, dx=1, tend=0.02, dt=0.01)
+        col.add_species(theta=1, name='A', D=0, init_conc=1, bc_top_value=0,
+                        bc_top_type=None, bc_bot_value=0, bc_bot_type=None,
+                        int_transport=False)
+        col.change_boundary_conditions('A', 1, 3, None, 4, None)
+        assert (col.A.bc_top_type, col.A.bc_top_value) == (None, 3)
+        assert (col.A.bc_bot_type, col.A.bc_bot_value) == (None, 4)
+        assert 'AL_lu' not in col.A
+        assert col.A.concentration[0, 0] == 1
+
+    def test_direct_boundary_type_mutation_revalidates_cached_kinds(self):
+        col = self._deposition_column(0, 'flux', 0.0, 'dirichlet', 0.0)
+        col.C.bc_top_type = 'invalid'
+        with pytest.raises(InvalidBoundaryConditionError, match='top boundary'):
+            col.update_matrices_due_to_bc('C', 0)
+
+    def test_explicit_change_rebuilds_matrix_after_direct_kind_edit(self):
+        col = self._deposition_column(0, 'flux', 0.0, 'dirichlet', 0.0)
+        old_lu = col.C.AL_lu
+        col.C.bc_top_type = 'dirichlet'
+        col.update_matrices_due_to_bc('C', 0)
+        col.change_boundary_conditions('C', 0, 0.5, 'dirichlet', 0, 'dirichlet')
+        assert col.C.AL_lu is not old_lu
+        assert col.C.AL[0, 1] == 0
+        assert col.C.B[0] == 0.5
+
     def test_neumann_neumann_bc(self):
         """Test flux BCs at both boundaries."""
         col = Column(length=10, dx=0.5, tend=0.1, dt=0.001, w=0)
@@ -352,7 +430,8 @@ class TestColumnBoundaryConditions:
 
     def test_danckwerts_deposition_adds_the_prescribed_mass_at_peclet_above_two(self):
         # Cell Péclet number is 2.5.
-        col = self._deposition_column(5, 'danckwerts', 10.0, 'danckwerts', 0.0)
+        with pytest.warns(TransportStabilityWarning, match="bottom 'danckwerts' outlet"):
+            col = self._deposition_column(5, 'danckwerts', 10.0, 'danckwerts', 0.0)
         col.solve(verbose=False)
         C = col.species['C']['concentration']
         assert_allclose(self._inventory(col), 10.0 * col.time, rtol=0, atol=1e-12)
@@ -394,7 +473,8 @@ class TestColumnBoundaryConditions:
 
     def test_flux_deposition_keeps_its_sign_at_peclet_above_two(self):
         """'flux' is the diffusive flux: mass grows by the flux plus the advective inflow."""
-        col = self._deposition_column(5, 'flux', 10.0, 'flux', 0.0)
+        with pytest.warns(TransportStabilityWarning, match="top 'neumann' inlet"):
+            col = self._deposition_column(5, 'flux', 10.0, 'flux', 0.0)
         col.solve(verbose=False)
         C = col.species['C']['concentration']
         mass = self._inventory(col)
@@ -1030,6 +1110,67 @@ class TestColumnTier4Followups:
 
 
 class TestColumnTransportRhsSync:
+    @pytest.mark.parametrize('splitting,expected_builds', [('lie', 1), ('strang', 2)])
+    def test_coupled_step_build_count_and_final_rhs(self, monkeypatch, splitting, expected_builds):
+        col = self._carbonate_column(mixed_bc=True)
+        col.splitting = splitting
+        col.add_species(theta=0.3, name='CO2_g', D=0.5, init_conc=0,
+                        bc_top_value=0, bc_top_type='flux',
+                        bc_bot_value=0, bc_bot_type='flux')
+        col.henry_equilibrium('H2CO3', 'CO2_g', 0.83)
+        col.rates['R'] = '0.2 * H2CO3'
+        col.dcdt['H2CO3'] = '-R'
+        col.H2CO3.bc_top_value = 0.01
+        col.integrate_one_timestep(1)
+
+        builds = []
+        transport_matvec = desolver._transport_matvec
+
+        def count_builds(AR, profile, out):
+            builds.append(AR)
+            return transport_matvec(AR, profile, out)
+
+        monkeypatch.setattr(desolver, '_transport_matvec', count_builds)
+        col.integrate_one_timestep(2)
+        for name, species in col.species.items():
+            if species['int_transport']:
+                assert sum(AR is species.AR for AR in builds) == expected_builds
+
+        col.solve(verbose=False)
+        for name in ('H2CO3', 'HCO3', 'CO3', 'Na', 'CO2_g'):
+            species = col.species[name]
+            profile = col.profiles[name].copy()
+            if name == 'HCO3':
+                profile[0] = species.bc_top_value
+            expected = species.AR @ profile
+            if name == 'H2CO3':
+                expected[0] += 2 * col.dt / col.dx * species.bc_top_value
+            assert_allclose(species.B, expected, rtol=0, atol=1e-14)
+
+    @pytest.mark.parametrize('splitting', ['lie', 'strang'])
+    def test_interrupted_reaction_invalidates_rhs_and_next_step_can_run(self, monkeypatch, splitting):
+        col = Column(length=2, dx=1, tend=0.03, dt=0.01, ode_method='rk4', splitting=splitting)
+        col.add_species(theta=1, name='A', D=1.0, init_conc=1,
+                        bc_top_value=0, bc_top_type='flux',
+                        bc_bot_value=0, bc_bot_type='flux')
+        col.dcdt['A'] = '0.2'
+        dt = col.dt
+        col.integrate_one_timestep(1)
+
+        def interrupt(i):
+            raise RuntimeError('interrupted reaction')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(col, '_integrate_reactions', interrupt)
+            with pytest.raises(RuntimeError, match='interrupted reaction'):
+                col.integrate_one_timestep(2)
+        assert col.A.B is None
+        assert not col._defer_transport_rhs
+        assert col.dt == dt
+        col.integrate_one_timestep(3)
+        assert_allclose(col.profiles['A'], 1 + 2 * dt * 0.2, rtol=0, atol=1e-14)
+        np.testing.assert_array_equal(col.A.B, col.A.AR @ col.profiles['A'])
+
     @pytest.mark.parametrize('bcs', [
         ('dirichlet', 1.0, 'dirichlet', 0.0),
         ('flux', 0.3, 'dirichlet', 0.0),
