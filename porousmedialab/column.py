@@ -432,8 +432,10 @@ class Column(ColumnPlottingMixin, Lab):
         diagnosed.add(key)
 
     def _apply_transport_boundary_change(self, element, i, species):
-        if self.splitting == 'strang' and self._is_equilibrium_species(element):
-            # Keep the reacted boundary concentration for the next projection.
+        initial_acid_base = i == 1 and any(
+            element in component['species'] for component in self.acid_base_components)
+        if initial_acid_base or (self.splitting == 'strang' and self._is_equilibrium_species(element)):
+            # Transport accounts for the pin from the equilibrated profile.
             _, species['B'] = self._boundary_update(element, species, not self._defer_transport_rhs)
             return
         history = species['concentration'][:, i]

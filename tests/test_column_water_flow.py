@@ -363,6 +363,88 @@ def test_t6_acid_base_dirichlet_change_before_first_step_is_booked_once(splittin
 
 
 @pytest.mark.parametrize('splitting', SPLITTINGS)
+@pytest.mark.parametrize('bound', (False, True), ids=('legacy', 'water-flow'))
+@pytest.mark.parametrize('start', ('manual', 'reset', 'solve'))
+@pytest.mark.parametrize('kinds', (('dirichlet', 'flux'), ('flux', 'dirichlet'),
+                                  ('dirichlet', 'dirichlet')))
+def test_step_one_dirichlet_change_conserves_acetate(splitting, bound, start, kinds):
+    def acetate_column():
+        col = Column(1, 0.25, 0.05, 0.01, splitting=splitting, ode_method='rk4')
+        for name in ('HAc', 'Ac', 'Na'):
+            _add(col, name, 1e-3, D=0.1, theta=0.5)
+        col.add_acid(('HAc', 'Ac'), 4.76)
+        col.add_ion('Na', 1)
+        # Exercise the Strang half-reaction steps without changing the inventory.
+        col.rates['inert'] = '0.0'
+        col.dcdt['Na'] = 'inert'
+        if bound:
+            q = np.r_[0, np.full(col.N - 1, 0.012), 0][:, None]
+            col.set_water_flow(_flow(col, q), species=('HAc', 'Ac', 'Na'))
+        return col
+
+    col, reference = acetate_column(), acetate_column()
+    reference.solve(verbose=False)
+    if start == 'reset':
+        col.reset()
+    values = tuple(value if kind == 'dirichlet' else 0
+                   for kind, value in zip(kinds, (3e-3, 4e-3)))
+    _change(col, 'HAc', 1, kinds, values)
+    if start == 'solve':
+        col.solve(verbose=False)
+    else:
+        for i in range(1, col.time.size):
+            col.integrate_one_timestep(i)
+
+    _assert_closure(col, ('HAc', 'Ac'))
+    for name in ('HAc', 'Ac', 'pH'):
+        assert_array_equal(_trace(col, name)[:, 0], _trace(reference, name)[:, 0])
+    flux = col.boundary_flux('HAc', 1)
+    for kind, amount in zip(kinds, (flux.top_flux, flux.bottom_flux)):
+        if kind == 'dirichlet':
+            assert amount < 0
+        else:
+            assert amount == pytest.approx(0, abs=1e-17)
+
+
+@pytest.mark.parametrize('splitting', SPLITTINGS)
+@pytest.mark.parametrize('edit', ('profile', 'history'))
+def test_step_one_pins_preserve_edited_initial_totals_in_mixed_column(splitting, edit):
+    col = _column(splitting=splitting)
+    acetate = ('HAc', 'Ac')
+    carbonate = ('H2CO3', 'HCO3', 'CO3')
+    for name in (*acetate, *carbonate, 'Tracer'):
+        _add(col, name, 0.4 + 0.1 * col.x)
+    col.add_acid(acetate, 4.76)
+    col.add_acid(carbonate, (6.35, 10.33))
+    col.set_water_flow(_synthetic(col), species=carbonate)
+    col.solve(verbose=False)
+
+    changed = 0.7 + 0.2 * col.x
+    expected = [changed + sum(_trace(col, name)[:, 0] for name in forms[1:])
+                for forms in (acetate, carbonate)]
+    for name in ('HAc', 'H2CO3'):
+        if edit == 'profile':
+            col.change_concentration_profile(name, 0, changed.copy())
+        else:
+            _trace(col, name)[:, 0] = changed
+    col.reset()
+    _change(col, 'HAc', 1, ('dirichlet', 'flux'), (0.9, 0))
+    _change(col, 'H2CO3', 1, ('flux', 'dirichlet'), (0, 0.8))
+    _change(col, 'Tracer', 1, ('dirichlet', 'dirichlet'), (0.5, 0.6))
+    for i in range(1, col.time.size):
+        if i == 3:
+            _change(col, 'HAc', i, ('dirichlet', 'dirichlet'), (0.8, 0.9))
+        col.integrate_one_timestep(i)
+
+    for forms, total in zip((acetate, carbonate), expected):
+        assert_allclose(sum(_trace(col, name)[:, 0] for name in forms), total,
+                        rtol=3e-15, atol=0)
+        _assert_closure(col, forms)
+    _assert_closure(col, ('Tracer',))
+    assert_array_equal(_trace(col, 'Tracer')[[0, -1], 1], (0.5, 0.6))
+
+
+@pytest.mark.parametrize('splitting', SPLITTINGS)
 def test_t8_mixed_column_preserves_unbound_species_bytes(splitting):
     legacy, bound = (_column(splitting=splitting) for _ in range(2))
     for col in (legacy, bound):
