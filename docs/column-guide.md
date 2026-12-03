@@ -56,7 +56,7 @@ column.add_species(
     bc_bot_value=0,         # Bottom boundary value
     bc_bot_type='flux',     # Bottom boundary type
     w=None,                 # Species-specific advection (optional)
-    int_transport=True      # Integrate transport
+    mobile=True             # Integrate transport
 )
 ```
 
@@ -68,9 +68,18 @@ column.add_species(
 - `bc_top_value`, `bc_bot_value`: Boundary values
 - `bc_top_type`, `bc_bot_type`: See the boundary types below.
 - `w` (float): Species-specific advection velocity (uses column default if not set)
-- `int_transport` (bool): `True` for species with transport, `False` for immobile species
+- `mobile` (bool or None): Use `False` for immobile species such as solids without bioturbation or reaction accumulators. The default (`None`) follows `int_transport`.
+- `int_transport` (bool): Compatibility alias for `mobile`. Defaults to `True`.
 - `negative_policy` (str or None) overrides the model policy for this species.
 - `allow_negative=True` is the legacy alias for `negative_policy='allow'`.
+
+For an immobile species, supply the phase fraction and initial concentration.
+Omit `D`, `w`, and the boundary conditions. Reactions and equilibria can still
+change its concentration at each node.
+
+```python
+column.add_species(theta=0.1, name='N2_sink', init_conc=0.0, mobile=False)
+```
 
 ## Negative concentrations
 

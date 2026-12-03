@@ -19,6 +19,8 @@ from porousmedialab.richardsmodel import ColumnWaterFlow, _column_faces
 _DIRICHLET = desolver.BoundaryConditionType.DIRICHLET
 _ZERO_BOUNDARY_BUDGET = (0.0,) * 4
 _ZERO_DCDT = '0'
+_MISSING = object()
+_BOUNDARY_FIELDS = ('bc_top_value', 'bc_top_type', 'bc_bot_value', 'bc_bot_type')
 
 
 # One-sided first-derivative stencils at a boundary node, keyed by accuracy
@@ -37,6 +39,16 @@ _FLUX_STENCILS = {
 def _lower_bc_type(bc_type):
     """Lower-case a boundary type string and pass None through."""
     return bc_type.lower() if isinstance(bc_type, str) else bc_type
+
+
+def _real_zero_array(value):
+    try:
+        array = np.asarray(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if array.dtype.kind in 'iuf' and not np.any(array):
+        return array
+    return None
 
 
 def _flow_array(flow, field, shape):
@@ -156,19 +168,19 @@ class Column(ColumnPlottingMixin, Lab):
     def add_species(self,
                     theta,
                     name,
-                    D,
-                    init_conc,
-                    bc_top_value,
-                    bc_top_type,
-                    bc_bot_value,
-                    bc_bot_type,
+                    D=_MISSING,
+                    init_conc=_MISSING,
+                    bc_top_value=_MISSING,
+                    bc_top_type=_MISSING,
+                    bc_bot_value=_MISSING,
+                    bc_bot_type=_MISSING,
                     w=None,
-                    int_transport=True,
+                    int_transport=_MISSING,
                     allow_negative=None,
                     *,
-                    negative_policy=None):
-        """add chemical compund to the column model with boundary
-        conditions
+                    negative_policy=None,
+                    mobile=None):
+        """Add a chemical species to the column model.
 
         Face Peclet numbers above 2 allow central advection to oscillate.
         With uniform porosity the threshold is |w|*dx/D > 2. A 'neumann'
@@ -188,38 +200,102 @@ class Column(ColumnPlottingMixin, Lab):
                 or inward total flux (-theta*D*dC/dx + theta*w*C) for
                 'danckwerts'/'total_flux'. Depth x increases downward.
             bc_top_type {str or None} -- top boundary type. None is valid
-                only with int_transport=False.
+                for species without transport.
             bc_bot_value {float} -- concentration or inward flux as above.
                 Inward flux at the bottom is positive upward. Zero Neumann
                 flux allows advective exchange. Zero Danckwerts flux closes
                 the boundary.
             bc_bot_type {str or None} -- bottom boundary type. None is valid
-                only with int_transport=False.
+                for species without transport.
 
         Keyword Arguments:
+            mobile {bool or None} -- False for an immobile species. Omit D,
+                w and boundary conditions in that case. None follows
+                int_transport, which defaults to True.
+            int_transport {bool} -- compatibility alias for mobile. Legacy
+                calls with int_transport=False may still provide transport fields.
             w {float} -- advective term for this element (default: column value)
-            int_transport {bool} -- integrate transport? (default: {True})
             allow_negative {bool or None} -- True aliases negative_policy='allow'.
                 'Temperature' is signed by default.
             negative_policy {str or None} -- 'clip', 'raise', or 'allow' overrides
                 the model policy. None uses the legacy alias or the model policy.
         """
         self._validate_species_name(name)
-        if int_transport:
-            D = desolver._canonical_diffusion(D, self.N)
+        boundaries = (bc_top_value, bc_top_type, bc_bot_value, bc_bot_type)
+        D, w, boundaries, int_transport = self._resolve_mobility(
+            name, D, w, boundaries, int_transport, mobile)
+        if init_conc is _MISSING:
+            raise TypeError("add_species() missing required argument: 'init_conc'")
+        immobile = mobile is not None and not mobile
+        if not immobile:
+            D = self._transport_diffusion(name, D, boundaries, int_transport)
         signed, policy = self._species_negative_fields(name, allow_negative, negative_policy)
+        top, top_type, bottom, bot_type = boundaries
         species = DotDict(
-            bc_top_value=bc_top_value, bc_top_type=_lower_bc_type(bc_top_type),
-            bc_bot_value=bc_bot_value, bc_bot_type=_lower_bc_type(bc_bot_type),
+            bc_top_value=top, bc_top_type=_lower_bc_type(top_type),
+            bc_bot_value=bottom, bc_bot_type=_lower_bc_type(bot_type),
             theta=np.ones(self.N) * theta, D=D, init_conc=init_conc,
             concentration=np.zeros((self.N, self.time.size)),
             rates=np.zeros((self.N, self.time.size)),
             w=self.w if w is None or w is False else w,
             int_transport=int_transport, allow_negative=signed, negative_policy=policy,
         )
+        if immobile:
+            species['_immobile_declared'] = True
         self._init_boundary_budget(species)
         species['concentration'][:, 0] = init_conc
         self._register_column_species(name, species)
+
+    def _resolve_mobility(self, name, D, w, boundaries, int_transport, mobile):
+        if mobile is None:
+            transported = True if int_transport is _MISSING else int_transport
+        else:
+            if not isinstance(mobile, (bool, np.bool_)):
+                raise ValueError(f"mobile must be True, False or None, got {mobile!r}")
+            transported = bool(mobile)
+            if int_transport is not _MISSING and transported != bool(int_transport):
+                raise ValueError(f"mobile={transported} contradicts int_transport={not transported}")
+            if not transported:
+                return self._immobile_transport_fields(name, D, w, boundaries)
+        return D, w, boundaries, transported
+
+    def _validate_immobile_diffusion(self, name, D):
+        if D is not _MISSING and D is not None:
+            zero = _real_zero_array(D)
+            if zero is None:
+                raise ValueError(f"Immobile species {name!r} takes no diffusion coefficient "
+                                 "(mobile=False); omit D")
+            if zero.shape not in ((), (self.N,)):
+                # Preserve the diffusivity shape error for an off-grid zero array.
+                desolver._canonical_diffusion(zero, self.N)
+
+    def _immobile_transport_fields(self, name, D, w, boundaries):
+        self._validate_immobile_diffusion(name, D)
+        if w is not None and w is not False:
+            zero = _real_zero_array(w)
+            if zero is None or zero.shape not in ((), (self.N,)):
+                raise ValueError(f"Immobile species {name!r} takes no velocity (mobile=False); omit w")
+        given = [field for field, value in zip(_BOUNDARY_FIELDS, boundaries)
+                 if value is not _MISSING and value is not None]
+        if given:
+            raise ValueError(f"Immobile species {name!r} takes no boundary conditions "
+                             f"(mobile=False); omit {', '.join(given)}")
+        return 0.0, 0.0, (None, None, None, None), False
+
+    def _transport_diffusion(self, name, D, boundaries, transported):
+        missing = [field for field, value in zip(('D', *_BOUNDARY_FIELDS), (D, *boundaries))
+                   if value is _MISSING]
+        if missing:
+            raise TypeError(f"add_species() missing required argument(s) for mobile species {name!r}: "
+                            f"{', '.join(missing)}. Declare an immobile species with mobile=False")
+        if not transported:
+            return D
+        zero = _real_zero_array(D)
+        if zero is not None and zero.shape in ((), (self.N,)):
+            raise ValueError(f"Diffusion coefficient must be positive and finite, got 0 for mobile "
+                             f"species {name!r}. Declare an immobile species with "
+                             "add_species(..., mobile=False) and omit D, w and boundary conditions")
+        return desolver._canonical_diffusion(D, self.N)
 
     def _register_column_species(self, name, species):
         transported = species['int_transport']
@@ -316,7 +392,7 @@ class Column(ColumnPlottingMixin, Lab):
             raise ValueError("Select at least one species and list each species only once")
         for name in names:
             if not self.species[name]['int_transport']:
-                raise ValueError(f"Species {name!r} has int_transport=False")
+                raise ValueError(f"Species {name!r} has int_transport=False (immobile, mobile=False)")
         self._validate_water_flow_equilibria(names)
         return names
 
@@ -416,7 +492,10 @@ class Column(ColumnPlottingMixin, Lab):
         update_matrices_due_to_bc(element, i) after editing theta, D or w.
         Call before integrate_one_timestep(i) to record a Dirichlet re-pin
         in the boundary flux for step i. Set verbose=True to print changes.
+        Species declared with mobile=False have no boundary conditions.
         """
+        if self.species.get(element, {}).get('_immobile_declared'):
+            raise ValueError(f"Species {element!r} is immobile (mobile=False) and takes no boundary conditions")
         top_type, bot_type = _lower_bc_type(bc_top_type), _lower_bc_type(bc_bot_type)
         if self.streaming:
             return self._change_streaming_boundary(
@@ -604,7 +683,7 @@ class Column(ColumnPlottingMixin, Lab):
         """Replace effective diffusivity without changing concentrations or budgets."""
         entry = self.species[species]
         if not entry['int_transport']:
-            raise ValueError(f"Species {species!r} has int_transport=False")
+            raise ValueError(f"Species {species!r} has int_transport=False (immobile, mobile=False)")
         D = desolver._canonical_diffusion(D, self.N)
         if self.streaming:
             entry['D'] = D

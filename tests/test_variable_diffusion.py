@@ -153,9 +153,13 @@ def test_positive_bottom_flux_is_upward_into_the_column():
 def test_bad_diffusivity_leaves_model_untouched(D):
     model = Column(1, .125, 1, H, streaming=True)
     message = 'Diffusion coefficient must be a positive finite real scalar or a length-N array (N=9)'
+    add_message = message
+    if (type(D) is int and D == 0) or np.array_equal(D, np.zeros(9, dtype=int)):
+        add_message = ("Diffusion coefficient must be positive and finite, got 0 for mobile species 'A'. "
+                       "Declare an immobile species with add_species(..., mobile=False) and omit D, w and boundary conditions")
     with pytest.raises(ValueError) as error:
         model.add_species(.7, 'A', D, 1, 0, 'flux', 0, 'flux')
-    assert str(error.value) == message
+    assert str(error.value) == add_message
     assert not model.species
     model.add_species(.7, 'A', .1, 1, 0, 'flux', 0, 'flux')
     model.step(H)
