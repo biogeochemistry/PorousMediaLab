@@ -812,7 +812,7 @@ def factorize_transport_matrix(AL):
     return linalg.splu(AL.tocsc())
 
 
-def _ordered_functions(functions):
+def _ordered_functions(functions, *, _deterministic=False):
     """Return auxiliary expressions in dependency order."""
     if not functions:
         return ()
@@ -824,7 +824,8 @@ def _ordered_functions(functions):
         references = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
         # The right-hand side can reuse a same-named species or constant.
         references.discard(name)
-        dependencies[name] = references & expressions.keys()
+        matches = references & expressions.keys()
+        dependencies[name] = sorted(matches) if _deterministic else matches
     return tuple((name, expressions[name])
                  for name in TopologicalSorter(dependencies).static_order())
 
@@ -968,7 +969,27 @@ def ode_integrate(C0, dcdt, rates, coef, dt, solver='rk4', *, functions=None,
     return step(C0, stage)
 
 
-def _append_functions_constants_rates(body, functions, constants, rates, non_negative_rates):
+def _legacy_numpy_scalar(value):
+    """Match the literals emitted for finite NumPy scalars in the SciPy backend."""
+    if isinstance(value, (np.number, np.bool_)) and not isinstance(value, np.timedelta64):
+        if np.isfinite(value):
+            if type(value) is np.float64 or isinstance(value, (np.integer, np.bool_)):
+                return value.item()
+            return ast.literal_eval(str(value))
+    return value
+
+
+def _constant_source(name, value, live_binding):
+    if live_binding is not None:
+        return f'{live_binding}({name!r})' if value is None else value
+    if isinstance(value, np.ndarray) or (
+            isinstance(value, (float, complex, np.number)) and not np.isfinite(value)):
+        return f'_pml_constants[{name!r}]'
+    return str(value)
+
+
+def _append_functions_constants_rates(body, functions, constants, rates, non_negative_rates,
+                                     *, live_binding=None):
     """Appends function, constant, and rate definitions to function body string.
 
     This is a shared helper for ODE function generators.
@@ -983,13 +1004,8 @@ def _append_functions_constants_rates(body, functions, constants, rates, non_neg
     Returns:
         Updated function body string
     """
-    # Keep ordinary scalar source executable without extra bindings.
     for name, value in constants.items():
-        if isinstance(value, np.ndarray) or (
-                isinstance(value, (float, complex, np.number)) and not np.isfinite(value)):
-            source = f'_pml_constants[{name!r}]'
-        else:
-            source = str(value)
+        source = _constant_source(name, value, live_binding)
         body += f'\n\t {name} = {source}'
     for name, expression in _ordered_functions(functions):
         body += f'\n\t {name} = {expression}'
@@ -1122,6 +1138,14 @@ def create_vectorized_ode_function(species,
     Raises:
         ValueError: for an unknown layout
     """
+    return _create_vectorized_ode_function(
+        species, functions, constants, rates, dcdt, N, non_negative_rates,
+        allow_negative, layout=layout)
+
+
+def _create_vectorized_ode_function(
+        species, functions, constants, rates, dcdt, N, non_negative_rates,
+        allow_negative, *, layout, _live_constants=False):
     if not isinstance(layout, str) or layout not in _VECTORIZED_LAYOUTS:
         raise ValueError(f"layout must be 'species' or 'point', got {layout!r}")
     num_species = len(species)
@@ -1132,6 +1156,13 @@ def create_vectorized_ode_function(species,
     shape = shape.format(S=num_species, N=N)
 
     body = "def f_vectorized(t, y):\n"
+    live_binding = None
+    if _live_constants:
+        local_names = set(species) | constants.keys() | functions.keys() | rates.keys()
+        live_binding = '_pml_constant_value'
+        while live_binding in local_names:
+            live_binding += '_'
+        body = f"def f_vectorized(t, y, {live_binding}=_pml_constants):\n"
     body += f"\t y_2d = y.reshape{shape}\n"
     body += f"\t dydt_2d = np.zeros({shape})\n"
 
@@ -1140,7 +1171,9 @@ def create_vectorized_ode_function(species,
         body, species_list, lambda i: 'y_2d' + index.format(i=i), allow_negative)
 
     # Add functions, constants, and rates
-    body = _append_functions_constants_rates(body, functions, constants, rates, non_negative_rates)
+    body = _append_functions_constants_rates(
+        body, functions, constants, rates, non_negative_rates,
+        live_binding=live_binding)
 
     # Add dcdt assignments
     for i, s in enumerate(species_list):
@@ -1264,6 +1297,10 @@ def ode_integrate_scipy(solver, yinit, timestep):
                 f"(LSODA return code {solver.get_return_code()})."
             )
     return solver.y
+
+
+class ReactionFallbackWarning(UserWarning):
+    """The batched stiff reaction solver used the configured SciPy fallback."""
 
 
 class ODESolverError(RuntimeError):

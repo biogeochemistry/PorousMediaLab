@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.5.0] - 2026-12-03
+
+### Added
+- `Column` and `Batch` support the opt-in `batched_stiff` reaction solver
+  with per-node adaptive ROS3 steps, generated analytical Jacobians, and
+  cumulative reaction work and clipping diagnostics. (#104)
+
 ## [4.4.1] - 2026-12-02
 
 ### Fixed

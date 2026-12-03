@@ -18,20 +18,29 @@ column = Column(length=25, dx=0.2, tend=1, dt=0.001, w=0.2)
 - `dt` (float): Timestep
 - `w` (float): Default advection velocity (burial rate)
 - `ode_method` (str): Reaction solver. Options are `'scipy'` (default),
-  `'scipy_sequential'`, `'rk4'` and `'butcher5'`.
+  `'scipy_sequential'`, `'batched_stiff'`, `'rk4'` and `'butcher5'`.
 - `numexpr_threads` (int): Optional process-wide numexpr thread count. Applies
   to `'rk4'`, `'butcher5'` and their rate reconstruction.
 - `splitting` (str): `'lie'` (default) or `'strang'`. Strang splitting gives
   second-order coupling of transport and kinetics. Equilibrium updates still
   use first-order splitting.
-- `rtol`, `atol` (float): Relative and absolute tolerances for the SciPy solvers.
+- `rtol`, `atol` (float): Relative and absolute tolerances for the SciPy and batched stiff solvers.
   Defaults are `1e-3` and `1e-6`. Absolute tolerance is in concentration units.
-- `scipy_method` (str): Integrator for `ode_method='scipy'`. Options are
+- `scipy_method` (str): Integrator for `'scipy'` and the `'batched_stiff'` fallback. Options are
   `'LSODA'` (default), `'BDF'`, `'Radau'`, `'RK45'`, `'RK23'` and `'DOP853'`.
   `'scipy_sequential'` supports only `'LSODA'`.
+- `ode_max_substeps` (int): Maximum attempts per node in a batched reaction
+  call, including rejected steps. The default is `4096`.
 - `non_negative_rates` (bool): `True` (default) sets negative rates to zero.
   Set it to `False` to keep both signs. See [Solver settings](batch-guide.md#solver-settings)
   for tolerance limits and how to preserve mass when the dissolving phase is depleted.
+
+With `'batched_stiff'`, ROS3 adapts its step at each depth using the
+largest scaled species error at that node. Each Strang half has its own
+attempt budget. See [Batched stiff reactions](batch-guide.md#batched-stiff-reactions)
+for the expression grammar, tolerance scaling, and SciPy fallback.
+`column.reaction_solver_stats` reports cumulative work and endpoint clipping
+since `reset()`, including both Strang halves.
 
 ## Adding Species
 
@@ -190,6 +199,9 @@ column.plot_contourplots_of_rates()
 
 The SciPy solvers leave `estimated_rates` at zero during the solve.
 `reconstruct_rates()` evaluates the reaction rates from the stored concentrations.
+For `'batched_stiff'`, reconstruction uses the SciPy rate evaluator, which
+evaluates both branches of `where` eagerly. Keep both rate branches evaluable
+on the stored profiles if you plan to reconstruct rates.
 
 ## Flux Estimation
 
@@ -405,7 +417,9 @@ takes a read-only copy of the input. To detach, first change any
 2. **Grid resolution.** `Column` uses a uniform grid. Choose `dx` small
    enough to put several nodes across the steepest front, such as the
    oxygen penetration depth.
-3. **Solver selection**: Use `ode_method='scipy'` (default) for best performance
+3. **Solver selection.** `'scipy'` is the default and can be faster on fine grids
+   with few species, as in the stiff-chain benchmark. Try `'batched_stiff'` for
+   pointwise stiff kinetics with many interacting species.
 4. **Units**: Common choices:
    - Length: cm
    - Time: years or days

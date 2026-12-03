@@ -15,12 +15,14 @@ batch = Batch(tend=40, dt=1)
 - `tend` (float): End time of simulation (in your chosen time units)
 - `dt` (float): Timestep for integration
 - `ode_method` (str): Reaction solver. Options are `'scipy'` (default),
-  `'scipy_sequential'`, `'rk4'` and `'butcher5'`.
-- `rtol`, `atol` (float): Relative and absolute tolerances for the SciPy solvers.
+  `'scipy_sequential'`, `'batched_stiff'`, `'rk4'` and `'butcher5'`.
+- `rtol`, `atol` (float): Relative and absolute tolerances for the SciPy and batched stiff solvers.
   Defaults are `1e-3` and `1e-6`. Absolute tolerance is in concentration units.
-- `scipy_method` (str): Integrator for `ode_method='scipy'`. Options are
+- `scipy_method` (str): Integrator for `'scipy'` and the `'batched_stiff'` fallback. Options are
   `'LSODA'` (default), `'BDF'`, `'Radau'`, `'RK45'`, `'RK23'` and `'DOP853'`.
   `'scipy_sequential'` supports only `'LSODA'`.
+- `ode_max_substeps` (int): Maximum attempts per node in a batched reaction
+  call, including rejected steps. The default is `4096`.
 - `non_negative_rates` (bool): `True` (default) sets negative rates to zero.
   Set it to `False` to keep both signs.
 
@@ -103,7 +105,7 @@ them on an existing model. Changes take effect at the next reaction step.
   concentrations. Choose an absolute tolerance below the smallest concentration
   you need to resolve, for example `Batch(tend, dt, atol=1e-12)`. PorousMediaLab
   floors concentrations for species that disallow negative values at `1e-16`
-  with the SciPy engines and at `0` with `'rk4'` and `'butcher5'`.
+  with the SciPy and batched stiff engines and at `0` with `'rk4'` and `'butcher5'`.
   With LSODA, avoid `rtol < 100 * eps` (where `eps` is machine epsilon) and
   extreme values such as `atol <= 1e-155` when any state component starts at
   zero, since these settings can cause solver warnings, a return code of `-3`
@@ -124,6 +126,31 @@ them on an existing model. Changes take effect at the next reaction step.
 - **Method.** `'BDF'` and `'Radau'` suit stiff systems. `'RK45'`, `'RK23'` and
   `'DOP853'` suit non-stiff systems. The `'rk4'` and `'butcher5'` engines ignore
   `rtol`, `atol` and `scipy_method`. Their accuracy and stability depend on `dt`.
+
+### Batched stiff reactions
+
+Set `ode_method='batched_stiff'` to use the adaptive ROS3 solver with an
+analytical Jacobian. Each node accepts a step when the largest scaled error
+over its species is at most 1. The error scale for each species is
+`atol + rtol * max(abs(start), abs(trial))`. Results can differ from SciPy
+within the scale of the configured tolerances. The solver clips concentrations
+once when it stores a completed reaction interval.
+
+The analytical path supports finite numeric literals, species and constants,
+arithmetic (`+ - * / **`), single comparisons, and `&`, `|`, and `~` on
+comparisons. It supports `exp`, `log`, `log10`, `sqrt`, `sin`, `cos`,
+`tan`, `abs`, and `where` with positional arguments, including their NumPy
+spellings and `np.absolute`. Use the Batch species `TIME` for kinetics that
+depend on time. Runtime constants can be real scalars, zero-dimensional arrays,
+one-element arrays, or arrays with one value per node.
+
+An unsupported expression, unsupported constant binding, or non-finite
+analytical Jacobian sends the whole reaction call to the configured
+`scipy_method`. `ReactionFallbackWarning` reports the reason once per program
+classification. `reaction_solver_stats` provides a read-only snapshot of
+the route, fallback reason, evaluations, attempts, and endpoint clipping
+accumulated since `reset()`. The property is `None` until the first completed
+batched call and when a legacy solver is selected.
 
 ## Accessing Results
 

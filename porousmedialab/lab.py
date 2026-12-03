@@ -1,6 +1,8 @@
 """ PorousMediaLab super class. Contains all the main methods.
 """
 
+from dataclasses import replace
+from inspect import currentframe
 import keyword
 from numbers import Real
 import time
@@ -13,6 +15,7 @@ import porousmedialab.equilibriumsolver as equilibriumsolver
 import porousmedialab.phcalc as phcalc
 from porousmedialab.dotdict import DotDict
 import porousmedialab.saver as saver
+from porousmedialab import reaction_ir, rosenbrock
 
 
 _EXPRESSION_NAMESPACE = desolver.expression_namespace()
@@ -21,8 +24,19 @@ _RESERVED_SPECIES_NAMES = frozenset(
 ).union(_EXPRESSION_NAMESPACE, _EXPRESSION_NAMESPACE['__builtins__'])
 
 # Lab.dynamic_functions entries owned by create_dynamic_functions.
-_ODE_FUNCTION_KEYS = ('dydt_str', 'dydt', 'solver', 'depth_constants',
-                      'dydt_vectorized_str', 'dydt_vectorized')
+_LEGACY_ODE_FUNCTION_KEYS = ('dydt_str', 'dydt', 'solver', 'depth_constants',
+                             'dydt_vectorized_str', 'dydt_vectorized')
+_BATCHED_FUNCTION_KEYS = ('batched_stiff', 'batched_stiff_fallback')
+_ODE_FUNCTION_KEYS = _LEGACY_ODE_FUNCTION_KEYS + _BATCHED_FUNCTION_KEYS
+
+
+def _reaction_warning_stacklevel():
+    frame = currentframe()
+    level = 0
+    while frame is not None and frame.f_globals.get('__name__', '').startswith('porousmedialab.'):
+        level += 1
+        frame = frame.f_back
+    return max(1, level)
 
 
 class NumericalInstabilityError(RuntimeError):
@@ -70,10 +84,12 @@ class Lab:
     _atol = desolver._SCIPY_ATOL
     _scipy_method = 'LSODA'
     _non_negative_rates = True
+    _ode_max_substeps = 4096
+    _reaction_solver_stats = None
 
     def __init__(self, tend, dt, tstart=0, *, rtol=desolver._SCIPY_RTOL,
                  atol=desolver._SCIPY_ATOL, scipy_method='LSODA',
-                 non_negative_rates=True):
+                 non_negative_rates=True, ode_max_substeps=4096):
         """ init function
 
         initialize the lab class
@@ -84,13 +100,15 @@ class Lab:
 
         Keyword Arguments:
             tstart {float} -- start time of computation (default: {0})
-            rtol {float} -- relative tolerance of the 'scipy' and
-                'scipy_sequential' reaction solvers (default: {1e-3})
+            rtol {float} -- relative tolerance of the SciPy and
+                batched_stiff reaction solvers (default: {1e-3})
             atol {float} -- absolute tolerance of the same solvers, in
                 concentration units (default: {1e-6})
-            scipy_method {str} -- solve_ivp method of ode_method='scipy':
+            scipy_method {str} -- solve_ivp method for scipy and the batched_stiff fallback:
                 'LSODA' (default), 'BDF', 'Radau', 'RK45', 'RK23' or
                 'DOP853'. 'scipy_sequential' supports 'LSODA' only.
+            ode_max_substeps {int} -- attempts per node and batched reaction call
+                (default: 4096).
             non_negative_rates {bool} -- True (default) sets negative rate
                 values to zero. False keeps them, for reversible kinetics.
         """
@@ -114,12 +132,13 @@ class Lab:
         self.atol = atol
         self.scipy_method = scipy_method
         self.non_negative_rates = non_negative_rates
+        self.ode_max_substeps = ode_max_substeps
         # Default spatial resolution; subclasses (Column, Batch) override this.
         self.N = 1
 
     @property
     def rtol(self):
-        """Relative tolerance of the 'scipy' and 'scipy_sequential' solvers."""
+        """Relative tolerance of the SciPy and batched_stiff reaction solvers."""
         return self._rtol
 
     @rtol.setter
@@ -129,7 +148,7 @@ class Lab:
 
     @property
     def atol(self):
-        """Absolute tolerance of the 'scipy' and 'scipy_sequential' solvers."""
+        """Absolute tolerance of the SciPy and batched_stiff reaction solvers."""
         return self._atol
 
     @atol.setter
@@ -139,7 +158,7 @@ class Lab:
 
     @property
     def scipy_method(self):
-        """solve_ivp method used by ode_method='scipy'."""
+        """solve_ivp method for scipy and the batched_stiff fallback."""
         return self._scipy_method
 
     @scipy_method.setter
@@ -149,6 +168,25 @@ class Lab:
                 f"scipy_method must be one of {desolver._SCIPY_METHODS}, got {value!r}")
         self._scipy_method = value
         self._drop_compiled(('solver',))
+
+    @property
+    def ode_max_substeps(self):
+        """Maximum ROS3 attempts per node in one reaction call."""
+        return self._ode_max_substeps
+
+    @ode_max_substeps.setter
+    def ode_max_substeps(self, value):
+        if (not isinstance(value, (int, np.integer))
+                or isinstance(value, (bool, np.timedelta64)) or value <= 0):
+            raise ValueError(f"ode_max_substeps must be a positive integer, got {value!r}")
+        self._ode_max_substeps = int(value)
+
+    @property
+    def reaction_solver_stats(self):
+        """Cumulative work for batched reaction calls since reset."""
+        if self.ode_method == 'batched_stiff':
+            return self._reaction_solver_stats
+        return None
 
     @property
     def non_negative_rates(self):
@@ -549,17 +587,21 @@ class Lab:
         for rate in self.rates:
             self.estimated_rates[rate] = np.zeros((self.N, self.time.size))
 
-    def _exec_ode_function(self, func_str, func_name):
+    def _exec_ode_function(self, func_str, func_name, *, live_constants=False):
         """Execute a dynamically generated ODE function string and return the function.
 
         Arguments:
-            func_str: string containing the function definition
+            func_str: generated source or compiled code for the function
             func_name: name of the function to extract from local namespace
+            live_constants: bind the current mapping for the batched fallback
 
         Returns:
             The compiled function object
         """
         scope = desolver.expression_namespace(self.constants)
+        if live_constants:
+            constants = self.constants
+            scope['_pml_constants'] = lambda name: desolver._legacy_numpy_scalar(constants[name])
         local_vars = {}
         exec(func_str, scope, local_vars)
         return local_vars[func_name]
@@ -575,14 +617,15 @@ class Lab:
                 if sp.get('allow_negative')}
 
     def create_dynamic_functions(self):
-        """Clear compiled ODE entries and compile the active method at run start.
+        """Refresh SciPy solvers and check the batched program structure.
 
-        The 'rk4' and 'butcher5' methods need no compiled entries. After a
-        mid-run method switch, missing entries compile from the current model
-        state and existing entries are reused.
+        After a mid-run method switch, missing entries compile on demand.
         """
-        self._drop_compiled()
-        if self.ode_method == 'scipy':
+        self._drop_compiled(_LEGACY_ODE_FUNCTION_KEYS if self.ode_method == 'batched_stiff'
+                            else _ODE_FUNCTION_KEYS)
+        if self.ode_method == 'batched_stiff':
+            self._batched_program()
+        elif self.ode_method == 'scipy':
             self._compile_vectorized_function()
         elif self.ode_method == 'scipy_sequential':
             self._compile_sequential_functions()
@@ -611,6 +654,56 @@ class Lab:
         self.dynamic_functions['dydt_vectorized'] = self._exec_ode_function(
             vec_func_str, 'f_vectorized')
 
+    def _batched_program_key(self):
+        signed = self._allow_negative_species()
+        return (
+            tuple((name, name in signed) for name in self.species),
+            tuple((name, str(expr)) for name, expr in self.functions.items()),
+            tuple((name, str(expr)) for name, expr in self.rates.items()),
+            tuple(sorted((name, str(expr)) for name, expr in self.dcdt.items())),
+            frozenset(self.constants), self.non_negative_rates, self.N,
+        )
+
+    def _compile_batched(self):
+        key = self._batched_program_key()
+        try:
+            program = reaction_ir.compile_reactions(
+                self.species, self.functions, self.constants, self.rates, self.dcdt,
+                N=self.N, non_negative_rates=self.non_negative_rates,
+                allow_negative=self._allow_negative_species())
+            classification = None
+        except reaction_ir.UnsupportedReaction as exc:
+            program, classification = None, (exc.reason, exc.location, str(exc))
+        self.dynamic_functions['batched_stiff'] = key, program, classification
+
+    def _batched_program(self):
+        entry = self._compiled('batched_stiff', self._compile_batched)
+        if entry[0] != self._batched_program_key():
+            self._drop_compiled(_BATCHED_FUNCTION_KEYS)
+            entry = self._compiled('batched_stiff', self._compile_batched)
+        return entry
+
+    def _batched_fallback_code(self):
+        # Numeric bindings remain live. Other values use the same expression
+        # source as SciPy and invalidate only the fallback when that source changes.
+        sources = {
+            name: None if isinstance(value, (int, float, complex, np.number, np.bool_, np.ndarray))
+            else str(value)
+            for name, value in self.constants.items()
+        }
+        source_key = tuple(sources.items())
+        cached = self.dynamic_functions.get('batched_stiff_fallback')
+        if cached is not None and cached[0] == source_key:
+            return cached[1]
+        source = desolver._create_vectorized_ode_function(
+            self.species, self.functions, sources, self.rates, self.dcdt,
+            self.N, non_negative_rates=self.non_negative_rates,
+            allow_negative=self._allow_negative_species(), layout='point',
+            _live_constants=True)
+        code = compile(source, '<pml-reaction-fallback>', 'exec')
+        self.dynamic_functions['batched_stiff_fallback'] = source_key, code
+        return code
+
     def _compiled(self, key, compile_function):
         """Reuse a cached entry or compile it from the current model state.
 
@@ -622,6 +715,7 @@ class Lab:
 
     def reset(self):
         """Restore the initial profiles and per-step rate arrays."""
+        self._reaction_solver_stats = None
         shape = (self.N, self.time.size)
         for element, species in self.species.items():
             self.profiles[element] = species['concentration'][:, 0]
@@ -767,6 +861,78 @@ class Lab:
             self.profiles[name] = result[idx, :]
             self._refresh_transport_after_reaction(name, i)
 
+    def _batched_fallback(self, initial, key, classification, work):
+        reason, location, message = classification
+        classifications = self.__dict__.setdefault('_reaction_fallback_warnings', set())
+        notice = (key, reason, location)
+        if notice not in classifications:
+            warnings.warn(
+                f"batched_stiff: {message}. Using scipy/{self.scipy_method}.",
+                desolver.ReactionFallbackWarning, stacklevel=_reaction_warning_stacklevel())
+            classifications.add(notice)
+        code = self._batched_fallback_code()
+        dydt = self._exec_ode_function(code, 'f_vectorized', live_constants=True)
+
+        def counted_rhs(t, y):
+            work.rhs_calls += 1
+            work.rhs_node_evals += self.N
+            return dydt(t, y)
+
+        result = desolver.ode_integrate_vectorized(
+            counted_rhs, np.ascontiguousarray(initial.T).ravel(), self.dt,
+            method=self.scipy_method, rtol=self.rtol, atol=self.atol,
+            **self._reaction_jacobian_options())
+        return result.reshape(self.N, -1).T
+
+    def _record_reaction_stats(self, work, route, reason, raw, clipped):
+        previous = self._reaction_solver_stats or rosenbrock.ReactionSolverStats()
+        counters = {
+            name: value + getattr(previous, name)
+            for name, value in vars(work).items()
+        }
+        counters['max_node_attempts'] = max(previous.max_node_attempts, work.max_node_attempts)
+        correction = np.abs(clipped - raw)
+        self._reaction_solver_stats = replace(
+            previous, calls=previous.calls + 1,
+            fallback_calls=previous.fallback_calls + int(reason is not None),
+            last_route=route, last_fallback_reason=reason,
+            clipped_entries=previous.clipped_entries + int(np.count_nonzero(correction)),
+            max_clip_correction=max(previous.max_clip_correction, float(correction.max(initial=0))),
+            **counters)
+
+    def _solve_batched_reactions(self, initial, key, program, classification):
+        work = rosenbrock._Work()
+        if classification is None:
+            try:
+                reaction_ir.validate_constants(self.constants, self.N)
+                result, work = rosenbrock.integrate(
+                    program, initial, self.dt, self.constants, rtol=self.rtol,
+                    atol=self.atol, max_attempts=self.ode_max_substeps, counts=work)
+                return result, work, 'ros3', None
+            except reaction_ir.UnsupportedReaction as exc:
+                classification = exc.reason, exc.location, str(exc)
+            except rosenbrock.SingularTangent as exc:
+                name = tuple(self.species)[exc.row]
+                location = f'dcdt[{name!r}]'
+                reason = 'singular_analytical_jacobian'
+                classification = reason, location, f'{reason} at {location} ({exc})'
+        result = self._batched_fallback(initial, key, classification, work)
+        reason, location, _ = classification
+        return result, work, f'scipy/{self.scipy_method}', f'{reason} at {location}'
+
+    def reactions_integrate_batched(self, i):
+        """Advance all reaction nodes, then clip and commit the complete result."""
+        names = tuple(self.species)
+        initial = np.asarray([self.profiles[name] for name in names], dtype=float)
+        initial = initial.reshape(len(names), self.N)
+        raw, work, route, reason = self._solve_batched_reactions(initial, *self._batched_program())
+        result = self._clip_reaction_concentrations(names, raw)
+        self._record_reaction_stats(work, route, reason, raw, result)
+        for idx, name in enumerate(names):
+            self.species[name]['concentration'][:, i] = result[idx]
+            self.profiles[name] = result[idx]
+            self._refresh_transport_after_reaction(name, i)
+
     def _reaction_bandwidth(self):
         """Half-bandwidth of the point-major reaction Jacobian.
 
@@ -803,7 +969,7 @@ class Lab:
 
     def reconstruct_rates(self):
         """Evaluate reaction rates and concentration changes after a run."""
-        if self.ode_method in ('scipy', 'scipy_sequential'):
+        if self.ode_method in ('scipy', 'scipy_sequential', 'batched_stiff'):
             self._reconstruct_rates_scipy()
         else:
             self._reconstruct_rates_numexpr()
@@ -814,9 +980,7 @@ class Lab:
                 self.species[spc]['concentration'][:, :-1]) / self.dt
 
     def _reconstruct_rates_scipy(self):
-        """Reconstruct rates for the scipy / scipy_sequential solvers using the
-        vectorized generated rate function over all N points per timestep.
-        """
+        """Reconstruct the adaptive solvers' rates over all N points per timestep."""
         # Use vectorized rate function - processes all N spatial points at once
         rates_vec_str = desolver.create_vectorized_rate_function(
             self.species, self.functions, self.constants, self.rates,

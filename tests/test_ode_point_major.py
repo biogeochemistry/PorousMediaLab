@@ -260,9 +260,11 @@ def test_rate_reconstruction_survives_the_next_solve():
     assert_array_equal(col.estimated_rates['r2'], rates)
 
 
-def test_repeated_solve_and_deepcopy_are_bit_identical():
+@pytest.mark.parametrize('method', ['scipy', 'batched_stiff'])
+def test_repeated_solve_and_deepcopy_are_bit_identical(method):
     """no solver history survives between solve() calls or copies."""
     col = _chain()
+    col.ode_method = method
     col.solve(verbose=False)
     first = col.species['B']['concentration'].copy()
     clone = copy.deepcopy(col)
