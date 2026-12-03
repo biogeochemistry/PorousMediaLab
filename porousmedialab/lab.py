@@ -3,7 +3,7 @@
 
 from collections import ChainMap
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from inspect import currentframe
 import keyword
 from numbers import Real
@@ -31,6 +31,7 @@ _LEGACY_ODE_FUNCTION_KEYS = ('dydt_str', 'dydt', 'solver', 'depth_constants',
 _BATCHED_FUNCTION_KEYS = ('batched_stiff', 'batched_stiff_fallback')
 _ODE_FUNCTION_KEYS = _LEGACY_ODE_FUNCTION_KEYS + _BATCHED_FUNCTION_KEYS
 _ACID_BASE_CONSTANT_KEYS = frozenset(('pKa', 'pKw', 'conc_to_molar'))
+_NEGATIVE_POLICIES = ('clip', 'raise', 'allow')
 
 
 def _reaction_warning_stacklevel():
@@ -44,6 +45,46 @@ def _reaction_warning_stacklevel():
 
 class NumericalInstabilityError(RuntimeError):
     """Raised when a simulation hits a floating point instability."""
+
+
+class NegativeConcentrationError(ValueError):
+    """A species fell below the negative tolerance of a simulation stage."""
+
+    def __init__(self, message, *, species=None, node=None, value=None, stage=None,
+                 time_index=None, time=None, tolerance=None, entries=None):
+        super().__init__(message)
+        self.species, self.node, self.value, self.stage = species, node, value, stage
+        self.time_index, self.time = time_index, time
+        self.tolerance, self.entries = tolerance, entries
+
+    def __reduce__(self):
+        return type(self), (str(self),), self.__dict__
+
+
+@dataclass(frozen=True)
+class ClampCount:
+    """Snapshot of reaction endpoint corrections since the last reset."""
+
+    total: int = 0
+    by_species: dict = field(default_factory=dict)
+    beyond_tolerance: int = 0
+    max_correction: float = 0.0
+    floor_lifts: int = 0
+    ceiling_clips: int = 0
+
+
+@dataclass
+class _ClampTally:
+    by_species: dict = field(default_factory=dict)
+    beyond_tolerance: int = 0
+    max_correction: float = 0.0
+    floor_lifts: int = 0
+    ceiling_clips: int = 0
+
+    def snapshot(self):
+        return ClampCount(total=sum(self.by_species.values()), by_species=self.by_species.copy(),
+                          beyond_tolerance=self.beyond_tolerance, max_correction=self.max_correction,
+                          floor_lifts=self.floor_lifts, ceiling_clips=self.ceiling_clips)
 
 
 def _positive_finite(value, name):
@@ -104,6 +145,9 @@ class Lab:
     _non_negative_rates = True
     _ode_max_substeps = 4096
     _reaction_solver_stats = None
+    _negative_policy = 'clip'
+    _negative_tol = None
+    _clamp_tally = None
     _acid_base_pKw = 14.0
     _conc_to_molar = 1.0
     _water_diagnostic_names = (None, None)
@@ -114,7 +158,8 @@ class Lab:
 
     def __init__(self, tend, dt, tstart=0, *, rtol=desolver._SCIPY_RTOL,
                  atol=desolver._SCIPY_ATOL, scipy_method='LSODA',
-                 non_negative_rates=True, ode_max_substeps=4096):
+                 non_negative_rates=True, ode_max_substeps=4096,
+                 negative_policy='clip', negative_tol=None):
         """ init function
 
         initialize the lab class
@@ -136,6 +181,10 @@ class Lab:
                 (default: 4096).
             non_negative_rates {bool} -- True (default) sets negative rate
                 values to zero. False keeps them, for reversible kinetics.
+            negative_policy {str} -- 'clip' (default), 'raise', or 'allow'
+                for species with no explicit policy or signed alias.
+            negative_tol {float or None} -- absolute tolerance in concentration
+                units. None uses the solver tolerances and the species scale.
         """
 
         self.tend = tend
@@ -160,6 +209,8 @@ class Lab:
         self.scipy_method = scipy_method
         self.non_negative_rates = non_negative_rates
         self.ode_max_substeps = ode_max_substeps
+        self.negative_policy = negative_policy
+        self.negative_tol = negative_tol
         # Default spatial resolution; subclasses (Column, Batch) override this.
         self.N = 1
 
@@ -223,6 +274,56 @@ class Lab:
             raise ValueError(f"non_negative_rates must be True or False, got {value!r}")
         self._non_negative_rates = bool(value)
         self._drop_compiled()
+
+    @property
+    def negative_policy(self):
+        """Default policy for negative species concentrations."""
+        return self._negative_policy
+
+    @negative_policy.setter
+    def negative_policy(self, value):
+        if not isinstance(value, str) or value not in _NEGATIVE_POLICIES:
+            raise ValueError(f"negative_policy must be 'clip', 'raise' or 'allow', got {value!r}")
+        self._negative_policy = value
+        self._drop_compiled()
+
+    @property
+    def negative_tol(self):
+        """Absolute negative tolerance, or None for a scale-dependent tolerance."""
+        return self._negative_tol
+
+    @negative_tol.setter
+    def negative_tol(self, value):
+        if value is None:
+            self._negative_tol = None
+            return
+        if isinstance(value, Real) and not isinstance(value, (bool, np.timedelta64)):
+            try:
+                tolerance = float(value)
+            except OverflowError:
+                tolerance = np.inf
+            if 0 <= tolerance < np.inf:
+                self._negative_tol = tolerance
+                return
+        raise ValueError(f"negative_tol must be None or a finite non-negative number, got {value!r}")
+
+    @property
+    def clamp_count(self):
+        """Return a fresh snapshot of committed reaction endpoint corrections."""
+        return ClampCount() if self._clamp_tally is None else self._clamp_tally.snapshot()
+
+    @staticmethod
+    def _species_negative_fields(name, allow_negative, negative_policy):
+        if negative_policy is None:
+            return bool(allow_negative) or name == 'Temperature', None
+        if not isinstance(negative_policy, str) or negative_policy not in _NEGATIVE_POLICIES:
+            raise ValueError(
+                f"negative_policy must be None, 'clip', 'raise' or 'allow', got {negative_policy!r}")
+        signed = negative_policy == 'allow'
+        if allow_negative is not None and bool(allow_negative) != signed:
+            raise ValueError(f"add_species({name!r}): allow_negative={allow_negative!r} conflicts with "
+                             f"negative_policy={negative_policy!r}; pass negative_policy only")
+        return signed, negative_policy
 
     def _drop_compiled(self, keys=_ODE_FUNCTION_KEYS):
         """Drop compiled ODE entries so the next step compiles the current settings."""
@@ -438,18 +539,31 @@ class Lab:
 
     def henry_equilibrium_integrate(self, i):
         """Partition the stored concentrations and refresh transport inputs."""
+        projected = {}
         for eq in self.henry_law_equations:
-            aq, gas = self.species[eq['aq']], self.species[eq['gas']]
+            aq, gas = eq['aq'], eq['gas']
             theta_aq, theta_gas = self._phase_fractions(eq)
-            aq['concentration'][:, i], gas['concentration'][:, i] = (
-                equilibriumsolver.solve_partition_equilibrium(
-                    aq['concentration'][:, i], gas['concentration'][:, i],
-                    eq['Hcc'], theta_aq, theta_gas))
-            for elem in (eq['gas'], eq['aq']):
-                self.profiles[elem] = self.species[elem]['concentration'][:, i]
-                if self.species[elem]['int_transport']:
-                    # The next transport step enforces the boundary condition.
-                    self._update_transport_rhs(elem)
+            aq_values, gas_values = equilibriumsolver.solve_partition_equilibrium(
+                projected.get(aq, self.species[aq]['concentration'][:, i]),
+                projected.get(gas, self.species[gas]['concentration'][:, i]),
+                eq['Hcc'], theta_aq, theta_gas)
+            projected[aq], projected[gas] = aq_values, gas_values
+        self._check_equilibrium_negative(i, projected)
+        for name, values in projected.items():
+            self._write_equilibrium_profile(i, name, values)
+
+    def _check_equilibrium_negative(self, i, projected):
+        rows = {name: projected[name] for name, policy in self._negative_policies().items()
+                if policy == 'raise' and name in projected}
+        refs = {name: self.species[name]['concentration'][:, i] for name in rows}
+        self._check_negative('equilibrium', i, rows, refs)
+
+    def _write_equilibrium_profile(self, i, name, values):
+        species = self.species[name]
+        species['concentration'][:, i] = values
+        self.profiles[name] = species['concentration'][:, i]
+        if species.get('int_transport'):
+            self._update_transport_rhs(name)
 
     def _phase_fractions(self, eq):
         """Return the aqueous and gas volume weights for a partition equation."""
@@ -528,11 +642,14 @@ class Lab:
 
     def acid_base_solve_ph(self, i):
         """Solve charge balance at every node and keep the last node's diagnostics."""
+        pH = self._acid_base_ph_profile(i)
+        self._check_equilibrium_negative(i, {'pH': pH})
+        self._write_equilibrium_profile(i, 'pH', pH)
+
+    def _acid_base_ph_profile(self, i):
         concentrations = self.species['pH']['concentration']
         guess = concentrations[:, i - 1] if i > 0 else None
-        concentrations[:, i] = self._solve_acid_base_profile(
-            i, guess, save_solution=(i == len(self.time) - 1))
-        self.profiles['pH'] = concentrations[:, i]
+        return self._solve_acid_base_profile(i, guess, save_solution=(i == len(self.time) - 1))
 
     def add_partition_equilibrium(self, aq, gas, Hcc, *, gas_water_ratio=None):
         """Register equilibrium between aqueous and gas or sorbed species.
@@ -625,11 +742,16 @@ class Lab:
         self.acid_base_components.append(component)
 
     def add_background_charge(self, name):
-        """Register one signed, nonreacting tracer with unit positive charge."""
+        """Register a nonreacting tracer with unit positive charge.
+
+        Allow signed concentrations unless the species has an explicit policy.
+        """
         if self._background_charge is not None:
             raise ValueError("Only one background charge species may be registered.")
         self.add_ion(name, 1, read_only=True)
-        self.species[name]['allow_negative'] = True
+        species = self.species[name]
+        if species.get('negative_policy') in (None, 'allow'):
+            species.update(negative_policy='allow', allow_negative=True)
         self._background_charge = name
 
     def _validate_new_diagnostics(self, names):
@@ -873,42 +995,40 @@ class Lab:
             i {int} -- step in time
         """
 
-        self.acid_base_solve_ph(i)
-        self.acid_base_update_concentrations(i)
+        if 'raise' in self._negative_policies().values():
+            self._commit_acid_base_projection(i, self._acid_base_ph_profile(i), write_ph=True)
+        else:
+            self.acid_base_solve_ph(i)
+            self.acid_base_update_concentrations(i)
 
     def acid_base_update_concentrations(self, i):
-        """Redistribute each acid-base component's total concentration across
-        its species using the speciation fractions (alpha) at the current pH.
+        """Redistribute component totals using the pH already stored at step i."""
+        self._commit_acid_base_projection(i, self.species['pH']['concentration'][:, i])
 
-        Shared by Batch (N=1) and Column (N>1). ``np.atleast_2d`` normalises the
-        alpha array so the same column indexing works whether ``alpha`` returns
-        a 1-D array (single pH value, Batch) or a 2-D array (pH profile,
-        Column). Components whose species allocate an ``alpha`` field (Batch)
-        also get the fractions stored there.
-
-        Arguments:
-            i {int} -- step in time
-        """
-        pH = self.species['pH']['concentration'][:, i]
+    def _commit_acid_base_projection(self, i, pH, *, write_ph=False):
+        projected = {'pH': pH} if write_ph else {}
+        fractions = {}
         for component in self.acid_base_components:
             if len(component['species']):
-                self._redistribute_acid_base_species(i, pH, component)
+                self._project_acid_base_species(i, pH, component, projected, fractions)
+        self._check_equilibrium_negative(i, projected)
+        for name, values in projected.items():
+            self._write_equilibrium_profile(i, name, values)
+        for name, fraction in fractions.items():
+            if 'alpha' in self.species[name]:
+                self.species[name]['alpha'][:, i] = fraction
         if self.__dict__.get('diagnostics'):
-            self._update_acid_base_diagnostics(i, pH)
+            self._update_acid_base_diagnostics(i, self.species['pH']['concentration'][:, i])
 
-    def _redistribute_acid_base_species(self, i, pH, component):
+    def _project_acid_base_species(self, i, pH, component, projected, fractions):
         species = component['species']
         alphas = np.atleast_2d(component['pH_object'].alpha(pH))
         total = 0
         for name in species:
-            total += self.species[name]['concentration'][:, i]
-        for idx, name in enumerate(species):
-            self.species[name]['concentration'][:, i] = total * alphas[:, idx]
-            self.profiles[name] = self.species[name]['concentration'][:, i]
-            if 'alpha' in self.species[name]:
-                self.species[name]['alpha'][:, i] = alphas[:, idx]
-            if self.species[name].get('int_transport'):
-                self._update_transport_rhs(name)
+            total += projected.get(name, self.species[name]['concentration'][:, i])
+        for name, fraction in zip(species, alphas.T):
+            projected[name] = total * fraction
+            fractions[name] = fraction
 
     def _update_acid_base_diagnostics(self, i, pH):
         for component in self.acid_base_components:
@@ -983,15 +1103,72 @@ class Lab:
         exec(func_str, scope, local_vars)
         return local_vars[func_name]
 
-    def _allow_negative_species(self):
-        """Set of species names exempt from the non-negative concentration floor.
+    def _negative_policies(self):
+        """Resolve concentration policies in species registration order."""
+        model = self._negative_policy
+        policies = {}
+        for name, species in self.species.items():
+            explicit = species.get('negative_policy')
+            if explicit is not None:
+                policies[name] = explicit
+            elif species.get('allow_negative') or (model == 'raise' and species.get('_signed_state')):
+                policies[name] = 'allow'
+            else:
+                policies[name] = model
+        return policies
 
-        Populated from the per-species ``allow_negative`` flag set in
-        ``add_species`` (auto-enabled for 'Temperature'). Used to keep signed
-        state variables (e.g. sub-zero temperature) intact across every ODE path.
-        """
-        return {name for name, sp in self.species.items()
-                if sp.get('allow_negative')}
+    def _allow_negative_species(self):
+        """Species exempt from the non-negative floor in generated RHS code."""
+        return {name for name, policy in self._negative_policies().items() if policy == 'allow'}
+
+    def _negative_tolerance(self, rows, refs):
+        if self._negative_tol is not None:
+            return self._negative_tol
+        scale = np.max(np.abs(rows), axis=-1, where=np.isfinite(rows), initial=0)
+        if refs is not None:
+            ref_scale = np.max(np.abs(refs), axis=-1, where=np.isfinite(refs), initial=0)
+            scale = np.maximum(scale, ref_scale)
+        return self.atol + self.rtol * scale
+
+    def _negative_error(self, stage, i, name, node, value, tolerance, entries):
+        i = int(i)
+        time = float(self.time[i])
+        x = self._negative_node_location(node)
+        noun = 'entry' if entries == 1 else 'entries'
+        message = (f"{name!r} = {value:.6g} at node {node}{x} in the {stage} stage of step {i} "
+                   f"(t = {time:.6g}) is below -{tolerance:.3g} (negative_policy='raise'; "
+                   f"{entries} {noun} below tolerance). Reduce dt or dx, check initial and boundary "
+                   "values, or set negative_policy='allow' for a signed variable.")
+        return NegativeConcentrationError(message, species=name, node=node, value=value,
+                                          stage=stage, time_index=i, time=time,
+                                          tolerance=tolerance, entries=entries)
+
+    def _negative_node_location(self, node):
+        return ''
+
+    def _check_negative(self, stage, i, rows, refs=None):
+        """Check candidate profiles of 'raise' species before committing the stage."""
+        worst = None
+        entries = 0
+        for name, values in rows.items():
+            if not np.any(values < 0):
+                continue
+            tolerance = self._negative_tolerance(values, None if refs is None else refs[name])
+            bad = (values < -tolerance) & np.isfinite(values)
+            count = int(np.count_nonzero(bad))
+            if count:
+                entries += count
+                node = int(np.argmin(np.where(bad, values, np.inf)))
+                value = float(values[node])
+                if worst is None or value < worst[2]:
+                    worst = name, node, value, float(tolerance)
+        if worst is not None:
+            raise self._negative_error(stage, i, *worst, entries)
+
+    def _check_initial_negative(self):
+        rows = {name: self.species[name]['concentration'][:, 0]
+                for name, policy in self._negative_policies().items() if policy == 'raise'}
+        self._check_negative('input', 0, rows)
 
     def create_dynamic_functions(self):
         """Refresh SciPy solvers and check the batched program structure.
@@ -1003,9 +1180,16 @@ class Lab:
         if self.ode_method == 'batched_stiff':
             self._batched_program()
         elif self.ode_method == 'scipy':
-            self._compiled('dydt_vectorized', self._compile_vectorized_function)
+            self._legacy_reaction_function('dydt_vectorized', self._compile_vectorized_function)
         elif self.ode_method == 'scipy_sequential':
-            self._compiled('solver', self._compile_sequential_functions)
+            self._legacy_reaction_function('solver', self._compile_sequential_functions)
+
+    def _legacy_reaction_function(self, key, compile_function):
+        signed = self._allow_negative_species()
+        if signed != self.__dict__.get('_legacy_signed_species'):
+            self._drop_compiled(_LEGACY_ODE_FUNCTION_KEYS)
+            self._legacy_signed_species = signed
+        return self._compiled(key, compile_function)
 
     def _compile_sequential_functions(self):
         """Compile the single-point ODE function and its LSODA solver."""
@@ -1099,6 +1283,7 @@ class Lab:
     def reset(self):
         """Restore the initial profiles and per-step rate arrays."""
         self._reaction_solver_stats = None
+        self._clamp_tally = None
         self._acid_base_ready = False
         shape = (self.N, self.time.size)
         for element, species in self.species.items():
@@ -1113,6 +1298,7 @@ class Lab:
         initiates acid-base system and creates dynamic functions (strings of ODE)
         for reaction solver
         """
+        self._check_initial_negative()
         self._constants_changed_in_run = False
         self._validate_acid_base_names()
         self.add_time_variable()
@@ -1133,6 +1319,9 @@ class Lab:
         """
 
         species = self.species[element]
+        if self._negative_policies()[element] == 'raise':
+            candidate = np.broadcast_to(np.asarray(new_profile, dtype=float), (self.N,))
+            self._check_negative('input', i, {element: candidate}, self.profiles)
         if species['int_transport'] and self._is_equilibrium_species(element):
             species['concentration'][:, i] = new_profile
             self.profiles[element] = species['concentration'][:, i]
@@ -1165,6 +1354,10 @@ class Lab:
             solver=self.ode_method,
             functions=self._expression_functions(),
             non_negative_rates=self.non_negative_rates)
+        policies = self._negative_policies()
+        names = tuple(policies)
+        self._commit_negative_policy(i, names, np.asarray([C_new[name] for name in names]),
+                                     floor=0.0, policies=policies)
 
         # init_rates_arrays() (run in pre_run_methods before the first
         # integration) pre-allocates estimated_rates for every rate, so these
@@ -1173,10 +1366,8 @@ class Lab:
         for rate_name in rates_per_rate:
             self.estimated_rates[rate_name][:, i - 1] = rates_per_rate[rate_name]
 
-        allow_negative = self._allow_negative_species()
         for element in C_new:
-            if element not in allow_negative:
-                # the concentration should be positive
+            if policies[element] == 'clip':
                 C_new[element][C_new[element] < 0] = 0
             self.profiles[element] = C_new[element]
             self.species[element]['concentration'][:, i] = self.profiles[
@@ -1195,7 +1386,7 @@ class Lab:
         species_names = list(self.species)
         yinit = np.empty(len(species_names))
         result = np.empty((len(species_names), self.N))
-        solver = self._compiled('solver', self._compile_sequential_functions)
+        solver = self._legacy_reaction_function('solver', self._compile_sequential_functions)
         constants = self.dynamic_functions['dydt'].__globals__['_pml_constants']
         expression_constants = self._expression_constants()
         constants.update(desolver._runtime_constant_values(expression_constants))
@@ -1214,7 +1405,9 @@ class Lab:
         finally:
             constants.update(depth_constants)
 
-        result = self._clip_reaction_concentrations(species_names, result)
+        raw = result
+        result = self._clip_reaction_concentrations(species_names, raw)
+        self._commit_negative_policy(i, species_names, raw)
         for idx, element in enumerate(species_names):
             self.species[element]['concentration'][:, i] = result[idx]
             self.profiles[element] = self.species[element]['concentration'][:, i]
@@ -1233,7 +1426,7 @@ class Lab:
         Arguments:
             i: step in time
         """
-        dydt = self._compiled('dydt_vectorized', self._compile_vectorized_function)
+        dydt = self._legacy_reaction_function('dydt_vectorized', self._compile_vectorized_function)
         dydt.__globals__['_pml_constants'].update(
             desolver._runtime_constant_values(self._expression_constants()))
         species_names = list(self.species)
@@ -1245,8 +1438,9 @@ class Lab:
             rtol=self.rtol, atol=self.atol, **self._reaction_jacobian_options())
 
         # (N, S) result viewed as (S, N) for the per-species clip and storage.
-        result = self._clip_reaction_concentrations(
-            species_names, result_flat.reshape(self.N, -1).T)
+        raw = result_flat.reshape(self.N, -1).T
+        result = self._clip_reaction_concentrations(species_names, raw)
+        self._commit_negative_policy(i, species_names, raw)
 
         # Update species dictionaries with new concentrations
         for idx, name in enumerate(species_names):
@@ -1321,6 +1515,7 @@ class Lab:
         initial = initial.reshape(len(names), self.N)
         raw, work, route, reason = self._solve_batched_reactions(initial, *self._batched_program())
         result = self._clip_reaction_concentrations(names, raw)
+        self._commit_negative_policy(i, names, raw)
         self._record_reaction_stats(work, route, reason, raw, result)
         for idx, name in enumerate(names):
             self.species[name]['concentration'][:, i] = result[idx]
@@ -1352,14 +1547,54 @@ class Lab:
         return {}
 
     def _clip_reaction_concentrations(self, species_names, concentrations):
-        """Clip the SciPy result while preserving signed species."""
-        allow_negative = self._allow_negative_species()
+        """Apply the endpoint bounds of the SciPy and batched solvers."""
+        policies = self._negative_policies()
         lower_bounds = np.array([
-            -desolver.CONCENTRATION_CLIP_MAX if name in allow_negative
-            else desolver.CONCENTRATION_CLIP_MIN
+            desolver.CONCENTRATION_CLIP_MIN if policies[name] == 'clip'
+            else -desolver.CONCENTRATION_CLIP_MAX
             for name in species_names
         ])
         return np.clip(concentrations, lower_bounds[:, None], desolver.CONCENTRATION_CLIP_MAX)
+
+    def _commit_negative_policy(self, i, names, raw, *,
+                                floor=desolver.CONCENTRATION_CLIP_MIN, policies=None):
+        if policies is None:
+            policies = self._negative_policies()
+        rows = {name: row for name, row in zip(names, raw) if policies[name] == 'raise'}
+        self._check_negative('reaction', i, rows, self.profiles)
+        clip = np.array([policies[name] == 'clip' for name in names], dtype=bool)
+        self._tally_clamps(names, raw, floor, clip)
+
+    def _tally_clamps(self, names, raw, floor, clip):
+        if raw.size == 0:
+            return
+        negative = (raw < 0) & clip[:, None]
+        counts = np.count_nonzero(negative, axis=1)
+        if self._clamp_tally is None:
+            self._clamp_tally = _ClampTally()
+        tally = self._clamp_tally
+        if counts.any():
+            self._tally_negative_clamps(names, raw, floor, negative, counts, tally)
+        if floor > 0:
+            limit = desolver.CONCENTRATION_CLIP_MAX
+            lifts = (raw >= 0) & (raw < floor) & clip[:, None]
+            limits = (raw > limit) | ((raw < -limit) & ~clip[:, None])
+            tally.floor_lifts += int(np.count_nonzero(lifts, axis=1).sum())
+            tally.ceiling_clips += int(np.count_nonzero(limits, axis=1).sum())
+
+    def _tally_negative_clamps(self, names, raw, floor, negative, counts, tally):
+        active = np.flatnonzero(counts)
+        refs = []
+        for idx in active:
+            name = names[idx]
+            tally.by_species[name] = tally.by_species.get(name, 0) + int(counts[idx])
+            refs.append(self.profiles[name])
+        values = raw[active]
+        tolerance = self._negative_tolerance(values, np.asarray(refs))
+        beyond = values < -np.asarray(tolerance)[..., None]
+        tally.beyond_tolerance += int(np.count_nonzero(beyond, axis=1).sum())
+        tally.max_correction = max(tally.max_correction,
+                                   float(floor - np.min(raw, where=negative, initial=0)))
 
     def reconstruct_rates(self):
         """Evaluate reaction rates and concentration changes after a run."""

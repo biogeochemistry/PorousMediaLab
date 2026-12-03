@@ -7,7 +7,7 @@ from scipy.optimize import minimize
 
 from porousmedialab.desolver import ODESolverError
 from porousmedialab.dotdict import DotDict
-from porousmedialab.lab import NumericalInstabilityError
+from porousmedialab.lab import NegativeConcentrationError, NumericalInstabilityError
 from porousmedialab.metrics import norm_rmse
 
 
@@ -131,7 +131,7 @@ class Calibrator:
                 print('{} = {: .4e}'.format(name, self.lab.constants[name]))
         try:
             self.lab.solve(verbose=False)
-        except (ODESolverError, NumericalInstabilityError):
+        except (ODESolverError, NumericalInstabilityError, NegativeConcentrationError):
             # A finite value keeps finite-difference optimizers usable.
             self.error = 1e20
             return self.error

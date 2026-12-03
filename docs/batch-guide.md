@@ -62,7 +62,7 @@ For calibration, `add_measurement(..., depth=2)` selects cell 2.
 ## Adding Species
 
 ```python
-batch.add_species(name='O2', init_conc=0.2, allow_negative=False)
+batch.add_species(name='O2', init_conc=0.2)
 batch.add_species(name='CH4', init_conc=0.001)
 batch.add_species(name='CO2', init_conc=0)
 ```
@@ -70,9 +70,48 @@ batch.add_species(name='CO2', init_conc=0)
 **Parameters:**
 - `name` (str): Name of the chemical species (used in rate expressions)
 - `init_conc` (float): Initial concentration
-- `allow_negative` (bool): Set to `True` to skip the concentration floor for
-  signed variables. The default is `False`. `Temperature` can go negative
-  automatically.
+- `negative_policy` (str or None) overrides the model policy for this species.
+- `allow_negative=True` is the legacy alias for `negative_policy='allow'`.
+
+## Negative concentrations
+
+Set `negative_policy` on a `Batch` or `Column`, and override it for individual
+species with `add_species(..., negative_policy=...)`.
+
+| Policy | Behavior |
+| --- | --- |
+| `'clip'` (default) | Applies the legacy floor at the reaction commit. The explicit solvers use zero. SciPy and `batched_stiff` use `1e-16` and bound the upper endpoint at `1e16`. |
+| `'raise'` | Checks inputs and each transport, equilibrium, and reaction stage before committing its outputs. Retains negatives within tolerance. |
+| `'allow'` | Permits signed concentrations. |
+
+On the adaptive reaction solvers, `'raise'` and `'allow'` use the signed
+endpoint bounds `[-1e16, 1e16]`. The adaptive rate expressions still use the
+legacy positive argument floor for `'clip'` and `'raise'`.
+
+| Priority | Policy source |
+| --- | --- |
+| 1 | Explicit species policy. Passing a contradictory `allow_negative` flag raises `ValueError`. |
+| 2 | Signed species with `allow_negative=True`, including `Temperature` and internal `TIME` by default. `add_background_charge()` sets `'allow'` unless the species has an explicit policy. |
+| 3 | Solver-owned pH uses `'allow'` under a model policy of `'raise'`. |
+| 4 | Model policy. |
+
+By default, the negative tolerance is `atol + rtol * scale`, where `scale` is
+the largest finite absolute concentration for that species across the input
+and output of the stage. Set `negative_tol` to a finite non-negative number
+in concentration units to use an absolute threshold, including zero.
+
+Import `NegativeConcentrationError` from `porousmedialab`. The error reports
+the species, node or Batch cell index, value, stage, step index, time,
+tolerance, and number of violations. Use `reset()` or `solve()` before
+restarting after an error.
+
+`model.clamp_count` returns a snapshot since the last reset. Its fields are
+`total` and `by_species` for negative clipped entries, `beyond_tolerance`
+for the subset below the negative tolerance, and `max_correction` for the
+largest correction of a negative entry. `floor_lifts` counts non-negative
+adaptive endpoints raised to `1e-16`, and `ceiling_clips` counts endpoints
+limited at the bounds of magnitude `1e16`. Call `solve()` to start a new
+run with a fresh count. In a Column, clamping requires a reaction commit.
 
 ## Defining Constants
 

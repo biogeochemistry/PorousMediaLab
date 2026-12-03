@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.8.0] - 2026-12-03
+
+### Added
+- Model and per-species concentration policies with a configurable negative
+  tolerance, stage-specific `NegativeConcentrationError`, and reaction clamp
+  counts exposed by `Lab.clamp_count`. (#110)
+
 ## [4.7.0] - 2026-12-03
 
 ### Added

@@ -13,7 +13,8 @@ class Batch(BatchPlottingMixin, Lab):
 
     def __init__(self, tend, dt, ode_method='scipy', *, N=1, tstart=0,
                  rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
-                 scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096):
+                 scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096,
+                 negative_policy='clip', negative_tol=None):
         """Initialize a closed reactor without spatial transport.
 
         Args:
@@ -35,27 +36,33 @@ class Batch(BatchPlottingMixin, Lab):
                 (default: 4096).
             non_negative_rates (bool): True (default) sets negative rate
                 values to zero. False keeps them for reversible kinetics.
+            negative_policy (str): 'clip' (default), 'raise', or 'allow'.
+            negative_tol (float or None): absolute negative tolerance in
+                concentration units. None uses the solver tolerances and species scale.
         """
         super().__init__(tend, dt, tstart=tstart, rtol=rtol, atol=atol,
                          scipy_method=scipy_method,
                          non_negative_rates=non_negative_rates,
-                         ode_max_substeps=ode_max_substeps)
+                         ode_max_substeps=ode_max_substeps,
+                         negative_policy=negative_policy, negative_tol=negative_tol)
         self.N = _positive_int(N, 'N')
         self.ode_method = ode_method
         if ode_method == 'scipy_sequential':
             self._check_sequential_method()
 
-    def add_species(self, name, init_conc, allow_negative=False):
+    def add_species(self, name, init_conc, allow_negative=None, *, negative_policy=None):
         """Register a chemical species in the batch model.
 
         Args:
             name (string): name of the element. 'TIME' is reserved by the solver.
             init_conc (float or array): uniform scalar or one value per cell
-            allow_negative (bool): if True, the species is exempt from the
-                non-negative concentration floor (it may stay below zero). The
-                name 'Temperature' is auto-enrolled for backward compatibility.
+            allow_negative (bool or None): True aliases negative_policy='allow'.
+                'Temperature' is signed by default.
+            negative_policy (str or None): 'clip', 'raise', or 'allow' overrides
+                the model policy. None uses the legacy alias or the model policy.
         """
         self._validate_species_name(name)
+        signed, policy = self._species_negative_fields(name, allow_negative, negative_policy)
         if self.N > 1:
             expected = (f"{name!r} initial concentration must be a real scalar or "
                         f"shape ({self.N},) for N={self.N}")
@@ -65,9 +72,9 @@ class Batch(BatchPlottingMixin, Lab):
                 raise ValueError(f"{expected}, got an input with no regular shape") from error
             if init_conc.dtype.kind not in 'iuf' or init_conc.shape not in ((), (self.N,)):
                 raise ValueError(f"{expected}, got shape {init_conc.shape} and dtype {init_conc.dtype}")
-        self._register_species(name, init_conc, allow_negative)
+        self._register_species(name, init_conc, signed, policy)
 
-    def _register_species(self, name, init_conc, allow_negative):
+    def _register_species(self, name, init_conc, allow_negative, negative_policy=None):
         self.species[name] = DotDict({})
         self.species[name]['init_conc'] = init_conc
         self.species[name]['concentration'] = np.zeros((self.N,
@@ -78,7 +85,8 @@ class Batch(BatchPlottingMixin, Lab):
             'init_conc']
         self.profiles[name] = self.species[name]['concentration'][:, 0]
         self.species[name]['int_transport'] = False
-        self.species[name]['allow_negative'] = allow_negative or (name == 'Temperature')
+        self.species[name]['allow_negative'] = allow_negative
+        self.species[name]['negative_policy'] = negative_policy
         self.dcdt[name] = '0'
 
     def pre_run_methods(self):
@@ -133,4 +141,5 @@ class Batch(BatchPlottingMixin, Lab):
         """
         self.species.pop('pH', None)
         self.add_species(name='pH', init_conc=7)
+        self.species['pH']['_signed_state'] = True
         self.acid_base_system = self._new_acid_base_system()
