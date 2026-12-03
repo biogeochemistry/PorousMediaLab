@@ -13,7 +13,8 @@ batch = Batch(tend=40, dt=1)
 **Parameters:**
 - `tstart` (float): Start time of simulation (default `0`)
 - `tend` (float): End time of simulation (in your chosen time units)
-- `dt` (float): Timestep for integration
+- `dt` (float): Timestep for integration, or nominal width in streaming mode
+- `streaming` (bool): Keep a two-slot window for caller-controlled time steps (default `False`).
 - `ode_method` (str): Reaction solver. Options are `'scipy'` (default),
   `'scipy_sequential'`, `'batched_stiff'`, `'rk4'` and `'butcher5'`.
 - `N` (int): Number of independent reaction cells (default `1`). Pass it
@@ -198,6 +199,40 @@ batch.solve(verbose=True)
 **Parameters:**
 - `verbose` (bool): If `True`, prints progress and time estimates
 
+## Driving a batch one step at a time
+
+```python
+from porousmedialab import Batch
+
+batch = Batch(tend=1, dt=0.01, N=3, streaming=True)
+batch.add_species("A", [1.0, 2.0, 3.0])
+batch.constants["k"] = 0.1
+batch.dcdt["A"] = "-k * A"
+
+batch.set_constants(k=[0.1, 0.2, 0.3])
+batch.set_state({"A": [1.5, 2.0, 2.5]})
+checkpoint = batch.get_state()
+report = batch.step(0.02)
+updated_profiles = batch.state
+batch.set_state(checkpoint)
+```
+
+Each call to `step(dt)` commits one positive finite width in model time units.
+`tend` is metadata. Read `current_time` and `step_index` to track progress.
+All five reaction solvers support streaming. The `StepReport` inventories and
+reaction, clamp, Henry and acid-base amounts are read-only length-`N` arrays
+in concentration units. Boundary and nonlocal fluxes are zero for Batch.
+Each cell's concentration change is the sum of those four amount arrays.
+
+`state` returns independent physical profile copies. Import through
+`set_state(mapping)` with the full set of physical species. Warm imports
+refresh the pH and diagnostic bindings while leaving the clock and report
+history unchanged. `get_state()` and `set_state(checkpoint)` save and restore
+the rolling state for retries. Restore a checkpoint on a compatible streaming
+model in the same package version and use the same inputs to replay.
+An exception during a step automatically rolls it back. Use `reset()` to
+return to the original setup profiles and allow edits to the model structure.
+
 ## Solver settings
 
 Pass `rtol`, `atol`, `scipy_method` and `non_negative_rates` by keyword or assign
@@ -356,11 +391,14 @@ batch.add_acid(
 batch.add_species(name='Na', init_conc=0.1)
 batch.add_ion(name='Na', charge=1)
 
-# Create the acid-base system
-batch.create_acid_base_system()
+# Create the acid-base system for a history run
+if not batch.streaming:
+    batch.create_acid_base_system()
 ```
 
 After `create_acid_base_system()`, a `pH` species is automatically created and tracked.
+In streaming mode, the first `step()` initializes `TIME` and, when acid-base
+chemistry is configured, `pH`.
 
 ## Acid-base on transported totals
 

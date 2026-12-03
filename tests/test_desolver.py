@@ -1328,7 +1328,7 @@ class TestInputValidation:
         ({'phi': np.empty(0), 'N': 0}, 'N must be an integer >= 2'),
         ({'phi': np.full(1, 0.5), 'N': 1}, 'N must be an integer >= 2'),
         ({'N': 5.0}, 'N must be an integer >= 2'),
-        ({'diff_coef': np.full(5, 1.0)}, 'must be a scalar'),
+        ({'diff_coef': np.full(4, 1.0)}, 'length-N array'),
         ({'diff_coef': np.nan}, 'positive and finite'),
         ({'diff_coef': np.inf}, 'positive and finite'),
     ], ids=[
