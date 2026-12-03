@@ -2,10 +2,11 @@
 
 import pytest
 import numpy as np
-from numpy.testing import assert_allclose
+from numpy.testing import assert_allclose, assert_array_equal
 from scipy.optimize import brentq
 
-from porousmedialab.phcalc import Acid, Neutral, System
+from porousmedialab.phcalc import Acid, Neutral, System, _water_ph
+from tests.physics_helpers import freshwater_pks, mass_action_fractions
 
 
 class TestNeutral:
@@ -374,8 +375,8 @@ class TestScalarSpeciation:
 
     @pytest.mark.parametrize("constants, message", [
         ({"Ka": -1e-5}, "positive"), ({"Ka": 0}, "positive"),
-        ({"Ka": float('inf')}, "finite"), ({"Ka": [[1, 2]]}, "one-dimensional"),
-        ({"pKa": float('nan')}, "finite"), ({"pKa": [[1, 2]]}, "one-dimensional"),
+        ({"Ka": float('inf')}, "finite"), ({"Ka": [[[1, 2]]]}, "per-node"),
+        ({"pKa": float('nan')}, "finite"), ({"pKa": [[[1, 2]]]}, "per-node"),
         ({"pKa": -400}, "positive Ka"), ({"pKa": 400}, "positive Ka"),
     ])
     def test_invalid_constants_raise(self, constants, message):
@@ -644,3 +645,165 @@ class TestPHsolveCompatibility:
             with pytest.warns(RuntimeWarning, match="Unsuccessful pH optimization: test failure"):
                 System().pHsolve(method="Nelder-Mead")
         assert capsys.readouterr() == ("", "")
+
+
+def test_default_charge_brackets_and_roots_preserve_legacy_bits():
+    rng = np.random.default_rng(108)
+    q = np.r_[0.0, rng.normal(size=50) * 10.0**rng.uniform(-20, 20, 50)]
+    term = np.log10(0.5 * np.abs(q) + 0.5 * np.hypot(q, 2e-7))
+    assert_array_equal(_water_ph(q), np.where(q >= 0, 14.0 + term, -term))
+    for _ in range(50):
+        species = [
+            Acid(pKa=[6.35, 10.33], charge=0, conc=10.0**rng.uniform(-10, -1, 25)),
+            Acid(pKa=9.25, charge=1, conc=10.0**rng.uniform(-10, -1, 25)),
+            Neutral(charge=1, conc=rng.normal(size=25) * 1e-3),
+        ]
+        legacy = System(*species)
+        explicit = System(*species, pKw=14.0, conc_to_molar=1.0)
+        legacy.pHsolve()
+        explicit.pHsolve()
+        assert_array_equal(legacy.pHsolution.x, explicit.pHsolution.x)
+        assert legacy.pHsolution.nit == explicit.pHsolution.nit
+
+
+_FRESHWATER = [
+    pytest.param(1, 0, 0.0, 1, id='CO2'),
+    pytest.param(2, 0, 2.0, 1, id='NaHCO3'),
+    pytest.param(1, 1, 0.0, 2, id='NH3'),
+    pytest.param(1, 1, -1.0, 2, id='NH4Cl'),
+    pytest.param(1, 0, 0.0, 3, id='H2S'),
+    pytest.param(0.5, 0, 0.5, 3, id='NaHS'),
+]
+
+
+def _freshwater_case(temperature, total, charge, bg, pk_index):
+    pkw, *pk = freshwater_pks(temperature)
+    pka = pk[pk_index - 1]
+    acid = Acid(pKa=pka, charge=charge, conc=total)
+    return pkw, pka, acid, Neutral(charge=1, conc=bg)
+
+
+def _water_terms(pH, pkw):
+    h = 10.0**(-pH)
+    return h, 10.0**(-pkw) / h
+
+
+@pytest.mark.parametrize('temperature', [0, 5, 15, 25, 30])
+@pytest.mark.parametrize('total,charge,bg,pk_index', _FRESHWATER)
+def test_freshwater_ph_and_fractions_against_molar_reference(temperature, total, charge, bg, pk_index):
+    pkw, pka, acid, ion = _freshwater_case(temperature, total, charge, bg, pk_index)
+    scale = 1e-3
+
+    def balance(pH):
+        h, oh = _water_terms(pH, pkw)
+        fractions = mass_action_fractions(pH, pka)
+        charges = charge - np.arange(fractions.size)
+        return h - oh + scale * (total * (fractions @ charges) + bg)
+
+    expected = brentq(balance, -2, 16, xtol=1e-15)
+    system = System(acid, ion, pKw=pkw, conc_to_molar=scale)
+    system.pHsolve()
+    assert abs(system.pH - expected) <= 1e-10
+    assert_allclose(total * acid.alpha(system.pH),
+                    total * mass_action_fractions(expected, pka), rtol=1e-10, atol=0)
+    h, oh = _water_terms(system.pH, pkw)
+    normalizer = h + oh + scale * (total * max(abs(charge), abs(charge - len(pka))) + abs(bg))
+    residual = abs(balance(system.pH))
+    assert residual / normalizer <= 1e-10
+    assert abs(system.pHsolution.fun - residual) / normalizer <= 1e-14
+
+
+@pytest.mark.parametrize('temperature', [0, 5])
+@pytest.mark.parametrize('total,charge,bg,pk_index', [_FRESHWATER[i] for i in (0, 2, 3, 4, 5)])
+def test_cold_unbuffered_cases_expose_scaling_and_pkw_errors(temperature, total, charge, bg, pk_index):
+    pkw, _, acid, ion = _freshwater_case(temperature, total, charge, bg, pk_index)
+    actual = System(acid, ion, pKw=pkw, conc_to_molar=1e-3)
+    unscaled = System(acid, ion, pKw=pkw)
+    warm_water = System(acid, ion, conc_to_molar=1e-3)
+    for system in (actual, unscaled, warm_water):
+        system.pHsolve()
+    assert abs(actual.pH - unscaled.pH) >= 1.4
+    if (pk_index == 2 and bg == 0) or pk_index == 3 and bg > 0:
+        limit = 0.35 if temperature == 5 and bg > 0 else 0.4
+        assert actual.pH - warm_water.pH >= limit
+
+
+def test_pure_water_ph_tracks_dissociation_at_each_node():
+    pkw, *_ = freshwater_pks([0, 5, 25, 30])
+    water = System(pKw=pkw)
+    water.pHsolve()
+    assert_allclose(water.pHsolution.x, pkw / 2, atol=1e-14, rtol=0)
+
+
+@pytest.mark.parametrize('use_ka', [False, True])
+def test_per_node_acid_constants_match_scalar_solves(use_ka):
+    pkw, carbonate, *_ = freshwater_pks([0, 5, 15, 25, 30])
+    constants = {'Ka': 10.0**(-carbonate[:, ::-1])} if use_ka else {'pKa': carbonate[:, ::-1]}
+    acid = Acid(charge=0, conc=2.0, **constants)
+    system = System(acid, Neutral(charge=1, conc=2.0), pKw=pkw, conc_to_molar=1e-3)
+    system.pHsolve()
+    scalar_ph = []
+    for kw, row in zip(pkw, carbonate):
+        scalar = System(Acid(pKa=row, charge=0, conc=2.0), Neutral(charge=1, conc=2.0),
+                        pKw=kw, conc_to_molar=1e-3)
+        scalar.pHsolve()
+        scalar_ph.append(scalar.pH)
+    assert_allclose(system.pHsolution.x, scalar_ph, rtol=0, atol=1e-13)
+    assert_allclose(acid.alpha(7.5), mass_action_fractions(7.5, carbonate), rtol=1e-12)
+    assert Acid(pKa=carbonate[:1], charge=0).alpha(7.5).shape == (1, 3)
+    with pytest.raises(ValueError, match="one value per pKa row"):
+        acid.alpha([7.5, 8.5])
+
+
+@pytest.mark.filterwarnings('error::RuntimeWarning')
+@pytest.mark.parametrize('total,bg,pka', [
+    (0.0, 0.0, [6.5, 10.5]), (1e-15, 0.0, [6.5, 10.5]),
+    (2.0, -1000.0, [6.5, 10.5]), (2.0, 1000.0, [6.5, 10.5]),
+    (2.0, -1e6, [6.5, 10.5]), (2.0, 1e6, [6.5, 10.5]),
+    (1.0, 3.0, [2.15, 7.20, 12.35]),
+])
+def test_scaled_bracket_handles_dilute_polyprotic_and_extreme_charges(total, bg, pka):
+    pkw, *_ = freshwater_pks(0)
+    acid = Acid(pKa=pka, charge=0, conc=total)
+    system = System(acid, Neutral(charge=1, conc=bg), pKw=pkw, conc_to_molar=1e-3)
+    system.pHsolve()
+    h, oh = _water_terms(system.pH, pkw)
+    alpha = mass_action_fractions(system.pH, pka)
+    residual = h - oh + 1e-3 * (bg - total * (alpha @ np.arange(alpha.size)))
+    assert system.pHsolution.success
+    assert abs(residual) / (h + oh + 1e-3 * (abs(bg) + total * len(pka))) <= 1e-10
+    if total < 1e-14:
+        assert abs(system.pH - pkw / 2) <= 1e-10
+
+
+def test_per_node_scaled_charge_derivative():
+    pkw, carbonate, *_ = freshwater_pks([0, 15, 30])
+    system = System(Acid(pKa=carbonate, charge=0), pKw=pkw, conc_to_molar=1e-3)
+    pH = np.array([4.3, 7.5, 10.2])
+    totals = [np.array([0.75, 1.5, 3.0])]
+    _, derivative = system._charge_balance(pH, totals)
+    step = 1e-5
+    plus, _ = system._charge_balance(pH + step, totals)
+    minus, _ = system._charge_balance(pH - step, totals)
+    assert_allclose(derivative, (plus - minus) / (2 * step), rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize('value', [0, -1, np.inf, np.nan, True, np.bool_(False), [1], 1+0j])
+def test_system_rejects_invalid_molar_scaling(value):
+    with pytest.raises(ValueError, match="conc_to_molar"):
+        System(conc_to_molar=value)
+
+
+@pytest.mark.parametrize('value', [[], [[14]], [14, np.inf], np.nan])
+def test_system_rejects_invalid_pkw(value):
+    system = System()
+    with pytest.raises(ValueError, match="pKw"):
+        system.pKw = value
+    assert system.pKw == 14.0
+
+
+@pytest.mark.parametrize('pkw', [[14], [12, 13, 14]])
+def test_system_rejects_pkw_vectors_that_do_not_match_the_node_count(pkw):
+    system = System(Neutral(charge=1, conc=[0.1, 0.2]), pKw=pkw)
+    with pytest.raises(ValueError, match="one value per node"):
+        system.pHsolve()

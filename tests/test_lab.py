@@ -173,10 +173,10 @@ class TestLabAcidBase:
         with pytest.raises(ValueError, match="pKa values must be finite"):
             lab.add_acid(["HA", "A"], pKa=pka)
 
-    def test_add_acid_rejects_multidimensional_pka(self):
+    def test_add_acid_rejects_wrong_pka_node_count(self):
         lab = Lab(tend=1.0, dt=0.1)
-        with pytest.raises(ValueError, match="pKa must be a scalar or one-dimensional sequence"):
-            lab.add_acid(["HA", "A"], pKa=[[4.76]])
+        with pytest.raises(ValueError, match="one row per model node"):
+            lab.add_acid(["HA", "A"], pKa=[[4.76], [5.0]])
 
     @pytest.mark.parametrize("pka", [np.float32(4.76), np.int64(5), np.array(4.76)])
     def test_add_acid_accepts_numpy_scalar_pka(self, pka):

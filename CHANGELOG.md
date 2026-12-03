@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.6.0] - 2026-12-03
+
+### Added
+- Acid-base speciation on transported totals, with optional per-node pKa and
+  pKw, molar concentration conversion, read-only ions, and a signed background
+  charge tracer. Speciation and water diagnostics are available in rate
+  expressions, and runtime updates refresh equilibrium for the current
+  profiles. (#108)
+
 ## [4.5.0] - 2026-12-03
 
 ### Added

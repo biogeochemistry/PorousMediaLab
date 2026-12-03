@@ -7,9 +7,8 @@ import numexpr as ne
 from pathlib import Path
 
 import porousmedialab.desolver as desolver
-import porousmedialab.phcalc as phcalc
 from porousmedialab.dotdict import DotDict
-from porousmedialab.lab import Lab, NumericalInstabilityError, build_regular_grid
+from porousmedialab.lab import Lab, NumericalInstabilityError, _is_zero_dcdt, build_regular_grid
 from porousmedialab.plotting_mixins import ColumnPlottingMixin
 from porousmedialab.richardsmodel import ColumnWaterFlow, _column_faces
 
@@ -35,14 +34,6 @@ _FLUX_STENCILS = {
 def _lower_bc_type(bc_type):
     """Lower-case a boundary type string and pass None through."""
     return bc_type.lower() if isinstance(bc_type, str) else bc_type
-
-
-def _is_zero_dcdt(expression):
-    """Return True for a literal zero dcdt entry such as '0', '0.0' or 0."""
-    try:
-        return float(expression) == 0.0
-    except (TypeError, ValueError):
-        return False
 
 
 def _flow_array(flow, field, shape):
@@ -624,8 +615,7 @@ class Column(ColumnPlottingMixin, Lab):
             bc_bot_type='dirichlet',
             w=None,
             int_transport=False)
-        self.acid_base_system = phcalc.System(
-            *[c['pH_object'] for c in self.acid_base_components])
+        self.acid_base_system = self._new_acid_base_system()
 
     def _has_reactions(self):
         """Return True when rates or non-zero dcdt expressions need integrating."""
@@ -661,7 +651,7 @@ class Column(ColumnPlottingMixin, Lab):
         if reacting and self.splitting == 'strang':
             self._strang_step(i)
             return
-        if not (reacting or self.henry_law_equations or self.acid_base_components):
+        if not (reacting or self.henry_law_equations or self._has_acid_base()):
             self.transport_integrate(i)
             return
         with self._deferred_transport_rhs():
@@ -674,16 +664,20 @@ class Column(ColumnPlottingMixin, Lab):
     def pre_run_methods(self):
         if self.water_flow is None or not self.acid_base_components:
             return super().pre_run_methods()
-        # Equilibrium overwrites column zero. Keep both versions for bound components.
-        starts = []
-        for component in self.acid_base_components:
-            names = component['species']
-            if all(self.species.get(name, {}).get('_water_flow') for name in names):
-                starts.append({name: self.species[name]['concentration'][:, 0].copy() for name in names})
+        starts = self._bound_acid_starts()
         super().pre_run_methods()
         self._water_flow_acid_start = [
             {name: (initial, self.species[name]['concentration'][:, 0].tobytes())
              for name, initial in start.items()} for start in starts] or None
+
+    def _bound_acid_starts(self):
+        # Legacy equilibrium overwrites column zero for these bound components.
+        starts = []
+        for component in self.acid_base_components:
+            names = component['species']
+            if len(names) and all(self.species.get(name, {}).get('_water_flow') for name in names):
+                starts.append({name: self.species[name]['concentration'][:, 0].copy() for name in names})
+        return starts
 
     def _restore_water_flow_acid_start(self):
         for component in self._water_flow_acid_start:
@@ -788,7 +782,7 @@ class Column(ColumnPlottingMixin, Lab):
         """Apply Henry partitioning followed by acid-base speciation."""
         if henry and self.henry_law_equations:
             self.henry_equilibrium_integrate(i)
-        if self.acid_base_components:
+        if self._has_acid_base():
             self.acid_base_equilibrium_solve(i)
 
     def _integrate_reactions(self, i):

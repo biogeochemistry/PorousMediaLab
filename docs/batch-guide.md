@@ -260,6 +260,46 @@ batch.create_acid_base_system()
 
 After `create_acid_base_system()`, a `pH` species is automatically created and tracked.
 
+## Acid-base on transported totals
+
+Register the total concentration as a species and pass the names of its
+protonation states as diagnostics. For dissolved inorganic carbon (DIC) in
+mmol/L, use `conc_to_molar=1e-3`.
+
+```python
+from porousmedialab import Batch
+
+batch = Batch(tend=1.0, dt=0.01)
+batch.add_species('DIC', init_conc=2.0)
+batch.add_species('Bg', init_conc=0.0)
+batch.add_acid(['CO2', 'HCO3', 'CO3'], [6.35, 10.33], total='DIC')
+batch.add_background_charge('Bg')
+batch.add_water_diagnostics()
+batch.set_acid_base_constants(pKw=14.0, conc_to_molar=1e-3)
+batch.Bg.concentration[:, 0] = batch.background_charge_for_ph(7.5)
+
+batch.constants['k'] = 1.0
+batch.rates['degassing'] = 'k * CO2'
+batch.dcdt['DIC'] = '-degassing'
+batch.solve(verbose=False)
+bicarbonate = batch.HCO3.concentration
+```
+
+During a reaction step, each acid form uses the changing total and the
+fraction from the last equilibrium solve. `H` and `OH` stay fixed until
+the next equilibrium solve. Their concentrations use the same units as
+the total. Histories are available through `batch.diagnostics` or attribute
+access. Each acid-form history includes its `alpha` fraction.
+
+`Bg` is a signed tracer with unit positive charge and a zero reaction term.
+It closes electroneutrality. Calculate total alkalinity separately as a
+diagnostic if your model needs it.
+
+After a run has started, `set_acid_base_constants()` refreshes pH and
+reaction bindings for the current profiles while preserving stored history.
+Pass pKa updates by total name, for example
+`batch.set_acid_base_constants(pKa={'DIC': [6.3, 10.2]})`.
+
 ## Complete Example
 
 ```python
