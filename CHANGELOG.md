@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.11.0] - 2026-12-03
+
+### Added
+- `Lab.add_rate(..., per=...)`, the read-only `rate_basis` view, and
+  `effective_dcdt()` support phase-aware reaction terms without modifying
+  user derivatives. Plain rate assignments keep their original units. (#96)
+- `Column.add_species(..., phase=..., density=...)` supports shared phase
+  fractions and mass-basis solids, with capacity-weighted transport,
+  partitioning, inventories, and streaming amounts. (#96)
+
+### Changed
+- Calcite-Gypsum precipitation and Freeze-Thaw use declared rate bases for
+  phase conversions while preserving the original numerical results.
+- Species named `add_rate`, `rate_basis`, or `effective_dcdt` emit the
+  existing attribute-shadow warning. Access them through `model.species`.
+
 ## [4.10.0] - 2026-12-03
 
 ### Added

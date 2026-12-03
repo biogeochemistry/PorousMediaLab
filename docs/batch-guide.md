@@ -74,6 +74,27 @@ batch.add_species(name='CO2', init_conc=0)
 - `negative_policy` (str or None) overrides the model policy for this species.
 - `allow_negative=True` is the legacy alias for `negative_policy='allow'`.
 
+## Registering rates
+
+Batch has one volume basis per cell. Use `batch.add_rate(name, expression)`
+to declare an aqueous rate, or pass `per=None` for the same behavior and
+metadata as a plain `batch.rates[name] = expression` assignment.
+
+```python
+from porousmedialab import Batch
+
+batch = Batch(1.0, 0.01)
+batch.add_species('A', 1.0)
+batch.add_rate('decay', '0.2 * A', per='aqueous')
+batch.dcdt['A'] = '-decay'
+batch.solve(verbose=False)
+```
+
+Batch accepts only `per='aqueous'` and `per=None`. Neither applies a
+conversion. `batch.rate_basis` is a read-only view of explicitly declared
+bases, and `batch.effective_dcdt()` returns a copy of the derivative
+expressions used by the solvers.
+
 ## Negative concentrations
 
 Set `negative_policy` on a `Batch` or `Column`, and override it for individual

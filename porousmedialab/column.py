@@ -1,6 +1,7 @@
 from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
+from difflib import get_close_matches
 from math import isfinite
 import warnings
 
@@ -9,6 +10,7 @@ import numexpr as ne
 from pathlib import Path
 
 import porousmedialab.desolver as desolver
+from porousmedialab import phase as phase_rates
 from porousmedialab.dotdict import DotDict
 from porousmedialab.lab import (Lab, NumericalInstabilityError, _is_zero_dcdt,
                                  _reaction_warning_stacklevel, build_regular_grid)
@@ -144,15 +146,22 @@ class Column(ColumnPlottingMixin, Lab):
             self._check_sequential_method()
 
     def __setstate__(self, state):
-        # Older reaction-only columns can be restored without flux history.
         attributes, slots = state if isinstance(state, tuple) else (state, {})
         if attributes is not None:
             self.__dict__.update(attributes)
         for name, value in slots.items():
             setattr(self, name, value)
+        # Revalidate cached factors when loading a saved column.
+        self.__dict__.pop('_last_phase_material', None)
         for species in self.__dict__.get('species', {}).values():
+            # Older reaction-only columns can be restored without flux history.
             if '_boundary_history' not in species:
                 self._init_boundary_budget(species)
+            density = species.get('density')
+            if isinstance(density, np.ndarray):
+                density.flags.writeable = False
+            if 'AL' in species and 'AL_lu' not in species:
+                species['AL_lu'] = desolver.factorize_transport_matrix(species['AL'])
 
     @property
     def splitting(self):
@@ -179,7 +188,9 @@ class Column(ColumnPlottingMixin, Lab):
                     allow_negative=None,
                     *,
                     negative_policy=None,
-                    mobile=None):
+                    mobile=None,
+                    phase=None,
+                    density=None):
         """Add a chemical species to the column model.
 
         Face Peclet numbers above 2 allow central advection to oscillate.
@@ -196,9 +207,10 @@ class Column(ColumnPlottingMixin, Lab):
             D {float or array-like} -- effective diffusion at the grid nodes
             init_conc {float or numpy.array} -- initial concentration
             bc_top_value {float} -- concentration for 'dirichlet'/'constant',
-                inward diffusive flux (-theta*D*dC/dx) for 'neumann'/'flux',
-                or inward total flux (-theta*D*dC/dx + theta*w*C) for
-                'danckwerts'/'total_flux'. Depth x increases downward.
+                inward diffusive flux (-kappa*D*dC/dx) for 'neumann'/'flux',
+                or inward total flux (-kappa*D*dC/dx + kappa*w*C) for
+                'danckwerts'/'total_flux'. Depth x increases downward and
+                kappa is theta for volume or theta*density for mass.
             bc_top_type {str or None} -- top boundary type. None is valid
                 for species without transport.
             bc_bot_value {float} -- concentration or inward flux as above.
@@ -212,6 +224,9 @@ class Column(ColumnPlottingMixin, Lab):
             mobile {bool or None} -- False for an immobile species. Omit D,
                 w and boundary conditions in that case. None follows
                 int_transport, which defaults to True.
+            phase {str or None} -- 'aqueous' or 'solid' declares a shared theta.
+            density {float or array-like} -- mass per volume of solids. With
+                phase='solid', concentration is per mass and capacity is theta*density.
             int_transport {bool} -- compatibility alias for mobile. Legacy
                 calls with int_transport=False may still provide transport fields.
             w {float} -- advective term for this element (default: column value)
@@ -240,11 +255,101 @@ class Column(ColumnPlottingMixin, Lab):
             w=self.w if w is None or w is False else w,
             int_transport=int_transport, allow_negative=signed, negative_policy=policy,
         )
+        species.update(self._declared_carrier_fields(name, species['theta'], phase, density))
         if immobile:
             species['_immobile_declared'] = True
         self._init_boundary_budget(species)
         species['concentration'][:, 0] = init_conc
         self._register_column_species(name, species)
+
+    def _declared_carrier_fields(self, name, theta, phase, density):
+        if phase is not None and (not isinstance(phase, str) or phase not in phase_rates.PHASES):
+            raise ValueError(f"phase must be 'aqueous', 'solid' or None, got {phase!r}")
+        if density is not None and phase != 'solid':
+            raise ValueError("density requires phase='solid'")
+        if phase is None:
+            return {}
+        for first, species in self.species.items():
+            if species.get('phase') == phase:
+                phase_rates.validate_shared_theta(name, phase, theta, first, species['theta'])
+                break
+        fields = {'phase': phase}
+        if density is not None:
+            fields['density'] = phase_rates.solid_density(density, self.N)
+        return fields
+
+    @staticmethod
+    def _capacity(species):
+        density = species.get('density')
+        return species['theta'] if density is None else species['theta'] * density
+
+    def _validate_rate_basis(self, per):
+        if per is None:
+            return
+        choices = (*phase_rates.PHASES, *self.species)
+        if isinstance(per, str) and per in choices:
+            return
+        message = f"per must be 'aqueous', 'solid', None or a registered species, got {per!r}"
+        matches = get_close_matches(per, choices) if isinstance(per, str) else []
+        if matches:
+            message += f". Did you mean {', '.join(map(repr, matches))}?"
+        raise ValueError(message)
+
+    def _rate_structure(self, names):
+        declarations = tuple(
+            (name, phase_rates.carrier_token(name, self.species[name]),
+             self.species[name].get('phase'), bool(self.species[name].get('_water_flow')))
+            for name in names if self.species[name].get('phase') is not None
+            or self.species[name].get('density') is not None
+            or self.species[name].get('_water_flow'))
+        return super()._rate_structure(names) + declarations
+
+    def _phase_plan(self):
+        basis = self._rate_bases()
+        if not basis:
+            return self.dcdt, {}
+        tokens = {name: phase_rates.carrier_token(name, entry)
+                  for name, entry in self.species.items()}
+        anchors = phase_rates.phase_anchors(self.species)
+        bound = {name for name, entry in self.species.items() if entry.get('_water_flow')}
+        bound.update(('phase', self.species[name].get('phase')) for name in tuple(bound))
+        return phase_rates.phase_plan(self.dcdt, basis, tokens, anchors, bound)
+
+    def _refresh_phase_factors(self, factors=None, bindings=None):
+        anchors = phase_rates.phase_anchors(self.species)
+        if factors is None:
+            factors = self.__dict__.get('_phase_factors', {})
+            bindings = self.__dict__.get('_phase_bindings', {})
+        # Certify the factors only after every in-place update succeeds.
+        self.__dict__.pop('_last_phase_material', None)
+        for name, (source, target) in factors.items():
+            numerator = self._carrier_capacity(source, anchors)
+            denominator = self._carrier_capacity(target, anchors)
+            np.divide(numerator, denominator, out=bindings[name])
+        self._last_phase_material = self._phase_material_signature(factors)
+
+    def _carrier_capacity(self, token, anchors):
+        kind, name = token
+        if kind == 'phase':
+            return self.species[anchors[name]]['theta']
+        return self._capacity(self.species[name])
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        if state.get('_phase_bindings'):
+            # SuperLU cannot be serialized. Preserve the active matrices and
+            # let the rolling window repopulate its width-specific cache.
+            state['species'] = DotDict({name: self._transport_pickle_state(species)
+                                        for name, species in self.species.items()})
+        return state
+
+    @staticmethod
+    def _transport_pickle_state(species):
+        state = DotDict(species)
+        state.pop('AL_lu', None)
+        if '_lu_cache' in state:
+            state['_lu_cache'] = OrderedDict()
+        return state
 
     def _resolve_mobility(self, name, D, w, boundaries, int_transport, mobile):
         if mobile is None:
@@ -391,6 +496,8 @@ class Column(ColumnPlottingMixin, Lab):
         if not names or len(set(names)) != len(names):
             raise ValueError("Select at least one species and list each species only once")
         for name in names:
+            if self.species[name].get('density') is not None:
+                raise ValueError(f"Species {name!r} has density and cannot be bound to ColumnWaterFlow")
             if not self.species[name]['int_transport']:
                 raise ValueError(f"Species {name!r} has int_transport=False (immobile, mobile=False)")
         self._validate_water_flow_equilibria(names)
@@ -486,10 +593,10 @@ class Column(ColumnPlottingMixin, Lab):
                                    bc_bot_value, bc_bot_type, *, verbose=False):
         """Set boundary values and rebuild matrices if a boundary kind changes.
 
-        In streaming mode, direct edits to theta, D, w and boundary conditions
-        take effect automatically at the next step().
-        In history mode, call template_AL_AR(element) and
-        update_matrices_due_to_bc(element, i) after editing theta, D or w.
+        In streaming mode, direct edits to theta, density, D, w and boundary
+        conditions take effect automatically at the next step().
+        In history mode, call template_AL_AR(element) and update_matrices_due_to_bc(
+        element, i) after editing theta, density, D or w for a transported species.
         Call before integrate_one_timestep(i) to record a Dirichlet re-pin
         in the boundary flux for step i. Set verbose=True to print changes.
         Species declared with mobile=False have no boundary conditions.
@@ -565,7 +672,7 @@ class Column(ColumnPlottingMixin, Lab):
         desolver._apply_boundary_values(
             None, profile, top, species['bc_top_value'],
             bottom, species['bc_bot_value'],
-            species['theta'], species['D'], self.dt, self.dx, rhs=False)
+            self._capacity(species), species['D'], self.dt, self.dx, rhs=False)
 
     def _check_boundary_negative(self, name, i, top_type, top, bottom_type, bottom):
         if self._negative_policies()[name] == 'raise':
@@ -644,8 +751,11 @@ class Column(ColumnPlottingMixin, Lab):
         return new_kinds != species.get('_matrix_bc_kinds', current_kinds)
 
     def template_AL_AR(self, element):
-        """Rebuild the transport matrices and invalidate the cached RHS for a species."""
+        """Refresh phase factors and rebuild any transport matrices for a species."""
         species = self.species[element]
+        if species.get('_immobile_declared'):
+            self._refresh_phase_factors()
+            return
         if species.get('_water_flow'):
             diagnosed = species['_water_flow_diagnosed']
             key = self._warn_water_flow_diagnostics(
@@ -655,24 +765,26 @@ class Column(ColumnPlottingMixin, Lab):
             diagnosed.add(key)
             return
         if self.streaming:
+            self._refresh_phase_factors()
             self._retire_transport_cache(species)
         else:
             self._template_AL_AR(element, species)
 
     def _template_AL_AR(self, element, species):
+        self._refresh_phase_factors()
         species.update(self._build_operator(element, species, species['D'], self.dt), B=None)
 
     def _build_operator(self, name, species, D, width, coefs=None):
-        theta, w = species['theta'], species['w']
+        capacity, w = self._capacity(species), species['w']
         kinds = self._bc_kinds(species)
-        arguments = (theta, D, w, species['bc_top_type'], species['bc_bot_type'], width, self.dx)
+        arguments = (capacity, D, w, species['bc_top_type'], species['bc_bot_type'], width, self.dx)
         AL, AR = desolver._assemble_AL_AR(*arguments, self.N)
         desolver._warn_if_unstable(
             desolver.transport_diagnostics(AL, AR, *arguments), species=name,
             stacklevel=_reaction_warning_stacklevel() + 1)
         lu = desolver.factorize_transport_matrix(AL)
         if coefs is None:
-            coefs = desolver._boundary_budget_coefficients(theta, D, w, self.dx)
+            coefs = desolver._boundary_budget_coefficients(capacity, D, w, self.dx)
         top, bottom = kinds
         window = desolver._prepare_boundary_budget(
             coefs, top is _DIRICHLET, bottom is _DIRICHLET, float(width), self.N == 2)
@@ -713,7 +825,7 @@ class Column(ColumnPlottingMixin, Lab):
         return ()
 
     def _select_operator(self, name, species, width):
-        signature = (self._material_bytes(species['theta']), self._material_bytes(species['w']),
+        signature = (self._material_bytes(self._capacity(species)), self._material_bytes(species['w']),
                      self._material_bytes(species['D']), self.dx)
         cache = species['_lu_cache']
         same_material = signature == species.get('_material_signature')
@@ -732,7 +844,21 @@ class Column(ColumnPlottingMixin, Lab):
             cache.move_to_end(key)
         species.update(entry, B=None)
 
+    def _phase_material_signature(self, factors):
+        unphased = {name for pair in factors.values() for kind, name in pair if kind == 'species'}
+        return tuple(self._phase_material_entry(name, species)
+                     for name, species in self.species.items()
+                     if species.get('phase') is not None or name in unphased)
+
+    def _phase_material_entry(self, name, species):
+        theta = self._material_bytes(species['theta'])
+        density = species.get('density')
+        return name, theta, self._material_bytes(self._capacity(species)) if density is not None else None
+
     def _prepare_stream_transport(self, width, first):
+        signature = self._phase_material_signature(self.__dict__.get('_phase_factors', {}))
+        if signature != self.__dict__.get('_last_phase_material', ()):
+            self._refresh_phase_factors()
         transported = [(name, sp) for name, sp in self.species.items() if sp['int_transport']]
         for name, species in transported:
             self._select_operator(name, species, width)
@@ -782,7 +908,7 @@ class Column(ColumnPlottingMixin, Lab):
             out = species['_rhs_buffer'] = np.empty(self.N)
         profile, B = desolver._apply_boundary_values(
             species.get('AR'), profile, top, species['bc_top_value'],
-            bottom, species['bc_bot_value'], species['theta'], species['D'],
+            bottom, species['bc_bot_value'], self._capacity(species), species['D'],
             self.dt, self.dx, rhs=rhs, out=out)
         if pin_step >= 1:
             if (top is _DIRICHLET and (delta := profile.item(0) - old_top)
@@ -936,7 +1062,7 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _step_weights(self, names):
         volumes = desolver._control_volume_weights(self.N, self.dx)
-        return np.asarray([volumes * self.species[name]['theta'] for name in names]).reshape(len(names), self.N)
+        return np.asarray([volumes * self._capacity(self.species[name]) for name in names]).reshape(len(names), self.N)
 
     def _check_stream_width(self, width):
         if self.splitting == 'strang' and width / 2 == 0 and self._has_reactions():
@@ -953,6 +1079,9 @@ class Column(ColumnPlottingMixin, Lab):
         self._operators(i, first=(i == 1))
 
     def _operators(self, i, first):
+        factors = self.__dict__.get('_phase_factors')
+        if factors:
+            self._validate_phase_factor_names(factors)
         transport = self._transport_stage if self.streaming else self.transport_integrate
         reacting = self._has_reactions()
         if reacting and self.splitting == 'strang':
@@ -1171,8 +1300,8 @@ class Column(ColumnPlottingMixin, Lab):
         """Return the phase capacities for a partition equation."""
         aqueous = self.species[eq['aq']]
         if aqueous.get('_water_flow'):
-            return self.water_flow.storage[:, self._flow_level], self.species[eq['gas']]['theta']
-        return aqueous['theta'], self.species[eq['gas']]['theta']
+            return self.water_flow.storage[:, self._flow_level], self._capacity(self.species[eq['gas']])
+        return self._capacity(aqueous), self._capacity(self.species[eq['gas']])
 
     def _validate_gas_water_ratio(self, ratio):
         raise ValueError("gas_water_ratio applies to Batch; Column takes the "
@@ -1181,10 +1310,10 @@ class Column(ColumnPlottingMixin, Lab):
     def inventory(self, elem, idx=slice(None)):
         """Return the areal amount at the selected stored times.
 
-        Weight concentration by species theta, or by flow.storage at each
+        Weight concentration by species capacity, or by flow.storage at each
         selected time for a bound species. Control volumes use dx at interior
-        nodes and dx/2 at the ends. Units are concentration times length per
-        unit bulk area. An integer idx returns a NumPy scalar.
+        nodes and dx/2 at the ends. Units are substance amount per bulk area.
+        An integer idx returns a NumPy scalar.
         Raises KeyError for an unknown species.
         """
         species = self.species[elem]
@@ -1192,7 +1321,7 @@ class Column(ColumnPlottingMixin, Lab):
             flow = self.water_flow
             return flow.volume @ (flow.storage[:, idx] * species['concentration'][:, idx])
         weights = desolver._control_volume_weights(self.N, self.dx)
-        return (weights * species['theta']) @ species['concentration'][:, idx]
+        return (weights * self._capacity(species)) @ species['concentration'][:, idx]
 
     def boundary_flux(self, elem, idx=slice(None), *, rate=False) -> desolver.BoundaryFlux:
         """Return boundary exchange over the transport steps ending at idx.
@@ -1236,7 +1365,7 @@ class Column(ColumnPlottingMixin, Lab):
     def _estimate_flux(self, elem, idx, order, at_top):
         """Return the outward boundary flux of the stored profile.
 
-        The flux is theta_b * (D * dC/dn -/+ w_b * C_b), where b is the
+        The flux is kappa_b * (D * dC/dn -/+ w_b * C_b), where b is the
         boundary node and dC/dn is a one-sided difference along the inward
         direction, anchored at b.
         """
@@ -1252,26 +1381,26 @@ class Column(ColumnPlottingMixin, Lab):
             raise ValueError(
                 f"order={order} needs at least {order + 1} grid nodes, "
                 f"the column has {self.N}")
-        C, theta = species['concentration'], species['theta']
+        C, capacity = species['concentration'], self._capacity(species)
         coeffs, divisor = _FLUX_STENCILS[order]
         node, step, advective_sign = (0, 1, -1) if at_top else (-1, -1, 1)
         gradient = sum(coeff * C[node + step * k, idx]
                        for k, coeff in enumerate(coeffs)) / (divisor * self.dx)
         # w is a scalar or a per-node array, as in the transport matrices.
-        w_node = np.broadcast_to(species['w'], theta.shape)[node]
+        w_node = np.broadcast_to(species['w'], capacity.shape)[node]
         D = species['D'] if np.ndim(species['D']) == 0 else np.asarray(species['D'])[node]
-        return (theta[node] * D * gradient
-                + advective_sign * theta[node] * w_node * C[node, idx])
+        return (capacity[node] * D * gradient
+                + advective_sign * capacity[node] * w_node * C[node, idx])
 
     def estimate_flux_at_top(self, elem, idx=slice(None, None, None), order=4):
         """Estimate the flux leaving the column through the top boundary.
 
-        Returns -J(0) with J = theta * (-D * dC/dx + w * C), the diffusive
+        Returns -J(0) with J = kappa * (-D * dC/dx + w * C), the diffusive
         plus advective flux, positive in +x (downward). Positive values leave
-        the column (upward) and inflow is negative. theta and w are the values
-        at node 0. dC/dx is a one-sided finite difference of the stored
+        the column (upward) and inflow is negative. kappa is carrier capacity
+        and w is velocity, both evaluated at node 0. dC/dx is a one-sided finite difference of the stored
         profile over the order + 1 nodes next to the boundary. Units:
-        concentration * length / time, per unit bulk area.
+        substance amount per unit time and bulk area.
 
         Reactions and equilibrium can change the stored profile and make
         the estimate differ from the flux through the boundary during
@@ -1302,10 +1431,10 @@ class Column(ColumnPlottingMixin, Lab):
                                 order=4):
         """Estimate the flux leaving the column through the bottom boundary.
 
-        Returns J(L) with J = theta * (-D * dC/dx + w * C), the diffusive
+        Returns J(L) with J = kappa * (-D * dC/dx + w * C), the diffusive
         plus advective flux, positive in +x (downward). Positive values leave
-        the column (downward) and inflow is negative. theta and w are the
-        values at the last node. See estimate_flux_at_top for the derivative,
+        the column (downward) and inflow is negative. kappa and w are evaluated
+        at the last node. See estimate_flux_at_top for the derivative,
         the units, the arguments and the errors.
         For the flux realised by the transport step use boundary_flux.
         Raises ValueError for species that follow a water flow.
