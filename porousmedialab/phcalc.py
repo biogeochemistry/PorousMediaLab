@@ -1,3 +1,4 @@
+from numbers import Real
 import warnings
 
 import numpy as np
@@ -131,12 +132,11 @@ class Acid(object):
     @Ka.setter
     def Ka(self, value):
         Ka = np.array(value, dtype=float, ndmin=1)
-        if Ka.ndim != 1:
-            raise ValueError("Ka must be a scalar or a one-dimensional sequence.")
+        _validate_acid_shape(Ka, "Ka")
         if not np.all(np.isfinite(Ka) & (Ka > 0)):
             raise ValueError("Ka values must be finite and positive.")
         Ka.sort()
-        Ka = Ka[::-1].copy()
+        Ka = Ka[..., ::-1].copy()
         self._set_constants(-np.log10(Ka), Ka)
 
     @property
@@ -152,8 +152,7 @@ class Acid(object):
     @pKa.setter
     def pKa(self, value):
         pKa = np.array(value, dtype=float, ndmin=1)
-        if pKa.ndim != 1:
-            raise ValueError("pKa must be a scalar or a one-dimensional sequence.")
+        _validate_acid_shape(pKa, "pKa")
         if not np.all(np.isfinite(pKa)):
             raise ValueError("pKa values must be finite.")
         pKa.sort()
@@ -167,13 +166,16 @@ class Acid(object):
         pKa.flags.writeable = False
         Ka.flags.writeable = False
         self._pKa, self._Ka = pKa, Ka
-        self._log_beta = np.concatenate(([0.0], -_LN10 * np.cumsum(pKa)))
-        self._k = np.arange(pKa.size + 1, dtype=float)
+        zeros = np.zeros(pKa.shape[:-1] + (1,))
+        self._log_beta = np.concatenate((zeros, -_LN10 * np.cumsum(pKa, axis=-1)), axis=-1)
+        self._k = np.arange(pKa.shape[-1] + 1, dtype=float)
         charges = np.asarray(self._max_charge - self._k, dtype=float)
         charges.flags.writeable = False
         self._charges = charges
 
     def _alpha_2d(self, pH):
+        if self.pKa.ndim == 2 and np.size(pH) not in (1, self.pKa.shape[0]):
+            raise ValueError("pH must be scalar or have one value per pKa row.")
         log_terms = self._log_beta + _LN10 * np.multiply.outer(np.ravel(pH), self._k)
         # Shift the largest log weight to zero before exponentiating.
         log_terms -= log_terms.max(axis=1, keepdims=True)
@@ -183,14 +185,14 @@ class Acid(object):
     def alpha(self, pH):
         """Return the fractions in order from most to least protonated.
 
-        Scalar and one-element inputs return a one-dimensional array. For
-        multiple pH values, each row corresponds to one value in the flattened
-        input. The supported range is |pH| < 300 / max(1, n), where n is the
-        number of dissociable protons.
+        With uniform constants, scalar and one-element inputs return a
+        one-dimensional array. With per-node constants, each row corresponds
+        to one node and a scalar pH applies at all nodes. The supported range
+        is |pH| < 300 / max(1, n), where n is the number of dissociable protons.
         """
         pH = np.asarray(pH, dtype=float)
         fractions = self._alpha_2d(pH)
-        return fractions[0] if pH.size == 1 else fractions
+        return fractions[0] if self.pKa.ndim == 1 and pH.size == 1 else fractions
 
     def _charge_moments(self, pH):
         # Weight the charges directly. Subtracting the mean proton count from
@@ -198,28 +200,86 @@ class Acid(object):
         fractions = self._alpha_2d(pH)
         mean = fractions @ self._charges
         variance = (fractions * (self._charges - mean[:, None])**2).sum(axis=1)
+        if self.pKa.ndim == 2:
+            return mean, variance
         shape = np.shape(pH)
         return mean.reshape(shape), variance.reshape(shape)
 
 
-def _water_ph(charge):
+def _validate_acid_shape(value, name):
+    if value.ndim not in (1, 2) or (value.ndim == 2 and value.shape[0] == 0):
+        raise ValueError(f"{name} must be a scalar, a sequence, or a nonempty per-node array.")
+
+
+def _validate_pkw(value, nodes=None):
+    if np.iscomplexobj(value):
+        raise ValueError("pKw must be real.")
+    pKw = np.array(value, dtype=float)
+    if pKw.ndim == 1 and pKw.size and (nodes is None or pKw.size == nodes):
+        if np.all(np.isfinite(pKw)):
+            pKw.flags.writeable = False
+            return pKw
+    if pKw.ndim == 0 and np.isfinite(pKw):
+        return float(pKw)
+    raise ValueError("pKw must be finite and scalar or have one value per node.")
+
+
+def _validate_conc_to_molar(value):
+    if isinstance(value, Real) and not isinstance(value, (bool, np.timedelta64)):
+        try:
+            scale = float(value)
+        except OverflowError:
+            scale = np.inf
+        if 0 < scale < np.inf:
+            return scale
+    raise ValueError("conc_to_molar must be a positive finite real scalar.")
+
+
+def _water_ph(charge, pKw=14.0):
     """Solve the water charge balance with a constant added charge."""
     # Use half the quadratic denominator to avoid summing two large terms.
-    half_denominator = 0.5 * np.abs(charge) + 0.5 * np.hypot(charge, 2e-7)
+    water = 2.0 * 10.0**(-0.5 * np.asarray(pKw))
+    half_denominator = 0.5 * np.abs(charge) + 0.5 * np.hypot(charge, water)
     log_term = np.log10(half_denominator)
-    return np.where(charge >= 0, 14.0 + log_term, -log_term)
+    return np.where(charge >= 0, pKw + log_term, -log_term)
 
 
 class System(object):
     """Solve the aqueous charge balance of Acid and Neutral species.
 
-    Pass all species in the solution to the constructor. After calling
-    pHsolve, pH is a numpy.float64 and pHsolution is a
-    scipy.optimize.OptimizeResult with the pH and solver diagnostics.
+    Pass all species in the solution to the constructor. pKw can be a scalar
+    or a per-node array. conc_to_molar converts concentrations to mol/L.
+    pHsolution contains pH roots and absolute molar charge residuals. After
+    a single-node solve, pH is also available as a numpy.float64.
     """
 
-    def __init__(self, *species):
+    _pKw = 14.0
+    _conc_to_molar = 1.0
+
+    def __init__(self, *species, pKw=14.0, conc_to_molar=1.0):
         self.species = species
+        self.pKw = pKw
+        self.conc_to_molar = conc_to_molar
+
+    @property
+    def pKw(self):
+        return self._pKw
+
+    @pKw.setter
+    def pKw(self, value):
+        self._pKw = _validate_pkw(value)
+
+    @property
+    def conc_to_molar(self):
+        return self._conc_to_molar
+
+    @conc_to_molar.setter
+    def conc_to_molar(self, value):
+        self._conc_to_molar = _validate_conc_to_molar(value)
+
+    def _has_node_constants(self):
+        return np.ndim(self.pKw) == 1 or any(
+            isinstance(species, Acid) and species.pKa.ndim == 2 for species in self.species)
 
     def _concentrations(self, concs=None):
         if concs is None:
@@ -247,9 +307,9 @@ class System(object):
         # negative. Large charges can still overflow it in floating point.
         with np.errstate(over='ignore'):
             h = 10.0**(-pH)
-            oh = 10.0**(pH - 14.0)
-            derivative = -_LN10 * (h + oh + variance)
-        return charge + (h - oh), derivative
+            oh = 10.0**(pH - self.pKw)
+            derivative = -_LN10 * (h + oh + self.conc_to_molar * variance)
+        return self.conc_to_molar * charge + (h - oh), derivative
 
     def _bracket(self, concs):
         """Bound the root using the minimum and maximum solute charges."""
@@ -261,6 +321,8 @@ class System(object):
                     # _concentrations validated Acid totals as nonnegative and
                     # charges descend, so the endpoints bound each product.
                     charges = species.charge
+                    if species.pKa.ndim == 2:
+                        concentration = np.broadcast_to(concentration, species.pKa.shape[:1])
                     charge_min = charge_min + concentration * charges[-1]
                     charge_max = charge_max + concentration * charges[0]
                 else:
@@ -270,7 +332,10 @@ class System(object):
 
         # The constant-charge balances bound the true balance at every pH.
         # Padding their roots gives strict opposite signs without expansion.
-        return _water_ph(charge_min) - 0.1, _water_ph(charge_max) + 0.1
+        m, pKw = self.conc_to_molar, self.pKw
+        if np.ndim(pKw) and np.shape(charge_min) not in ((), (1,), pKw.shape):
+            raise ValueError("pKw must have one value per node.")
+        return _water_ph(m * charge_min, pKw) - 0.1, _water_ph(m * charge_max, pKw) + 0.1
 
     def _solve_ph(self, guess=None, concs=None, xtol=1e-12, maxiter=100):
         """Solve the charge balance at every node with safeguarded Newton steps."""
@@ -319,10 +384,12 @@ class System(object):
         warnings.warn("pH root finding did not converge.", RuntimeWarning, stacklevel=3)
         return x, maxiter, False
 
-    def _set_solution(self, x, nit, converged):
-        """Set pHsolution from a one-element root array and its diagnostics."""
+    def _set_solution(self, x, nit, converged, fun=None):
+        """Set pHsolution from the roots and their diagnostics."""
+        if fun is None:
+            fun = self._diff_pos_neg(x.item() if x.size == 1 else x)
         self.pHsolution = spo.OptimizeResult(
-            x=x, fun=self._diff_pos_neg(x[0]), success=converged, status=int(not converged),
+            x=x, fun=fun, success=converged, status=int(not converged),
             message='Root finding converged.' if converged else 'Root finding did not converge.',
             nit=nit, nfev=nit + 1)
 
@@ -347,15 +414,7 @@ class System(object):
         if method is not None:
             warnings.warn("pHsolve(method=...) is deprecated. Omit it to use the bracketed "
                           "root finder.", DeprecationWarning, stacklevel=2)
-            if guess_est:
-                phs = np.linspace(0, 14, est_num)
-                guess = phs[self._diff_pos_neg(phs).argmin()]
-            self.pHsolution = spo.minimize(
-                self._diff_pos_neg, float(np.asarray(guess, dtype=float).item()),
-                method=method, tol=1e-5 if tol is None else tol)
-            if not self.pHsolution.success:
-                warnings.warn("Unsuccessful pH optimization: %s" % self.pHsolution.message,
-                              RuntimeWarning, stacklevel=2)
+            self.pHsolution = self._minimize_ph(guess, guess_est, est_num, method, tol)
         else:
             if guess_est:
                 warnings.warn("pHsolve(guess_est=True) is deprecated and has no effect on the "
@@ -367,3 +426,15 @@ class System(object):
             self._set_solution(x, nit, converged)
         if len(self.pHsolution.x) == 1:
             self.pH = np.float64(self.pHsolution.x[0])
+
+    def _minimize_ph(self, guess, guess_est, est_num, method, tol):
+        if guess_est:
+            phs = np.linspace(0, np.asarray(self.pKw).item(), est_num)
+            guess = phs[self._diff_pos_neg(phs).argmin()]
+        result = spo.minimize(
+            self._diff_pos_neg, float(np.asarray(guess, dtype=float).item()),
+            method=method, tol=1e-5 if tol is None else tol)
+        if not result.success:
+            warnings.warn("Unsuccessful pH optimization: %s" % result.message,
+                          RuntimeWarning, stacklevel=3)
+        return result

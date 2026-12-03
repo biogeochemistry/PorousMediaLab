@@ -3,7 +3,6 @@ pH equlibrium simulations
 """
 import numpy as np
 import porousmedialab.desolver as desolver
-import porousmedialab.phcalc as phcalc
 from porousmedialab.dotdict import DotDict
 from porousmedialab.lab import Lab
 from porousmedialab.plotting_mixins import BatchPlottingMixin
@@ -100,7 +99,7 @@ class Batch(BatchPlottingMixin, Lab):
             self.reactions_integrate(i)
         if self.henry_law_equations:
             self.henry_equilibrium_integrate(i)
-        if self.acid_base_components:
+        if self._has_acid_base():
             self.acid_base_equilibrium_solve(i)
 
     def add_time_variable(self):
@@ -127,5 +126,4 @@ class Batch(BatchPlottingMixin, Lab):
         """
         self.species.pop('pH', None)
         self.add_species(name='pH', init_conc=7)
-        self.acid_base_system = phcalc.System(
-            *[c['pH_object'] for c in self.acid_base_components])
+        self.acid_base_system = self._new_acid_base_system()

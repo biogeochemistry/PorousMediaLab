@@ -145,6 +145,46 @@ dimensionless ratio `Hcc = C_aq / C_gas`. Partitioning conserves
 `henry_equilibrium` is an alias. For acid-base equilibrium, follow the
 [Batch Guide](batch-guide.md#advanced-acid-base-equilibrium).
 
+### Transported acid-base totals
+
+Add DIC, background charge, and explicit ions as regular Column species
+with their own transport and boundary conditions. Then register their
+contributions to the charge balance. This example calculates freshwater
+carbonate and water dissociation constants on a 0 to 30 °C profile.
+
+```python
+import numpy as np
+from porousmedialab import Column
+
+column = Column(length=1.0, dx=0.02, tend=1.0, dt=0.01)
+column.add_species(1, 'DIC', 1, 2.0, 2.0, 'dirichlet', 0, 'flux')
+column.add_species(1, 'Ca2', 1, 1.0, 1.0, 'dirichlet', 0, 'flux')
+column.add_species(1, 'Bg', 1, 0.0, 0.0, 'flux', 0, 'flux')
+
+t = 273.15 + np.linspace(0, 30, column.N)
+pkw = 4470.99 / t - 6.0875 + 0.01706 * t
+pk1 = (356.3094 + 0.06091964 * t - 21834.37 / t
+       - 126.8339 * np.log10(t) + 1684915 / t**2)
+pk2 = (107.8871 + 0.03252849 * t - 5151.79 / t
+       - 38.92561 * np.log10(t) + 563713.9 / t**2)
+column.add_acid(['CO2', 'HCO3', 'CO3'], np.column_stack((pk1, pk2)), total='DIC')
+column.add_ion('Ca2', charge=2, read_only=True)
+column.add_background_charge('Bg')
+column.set_acid_base_constants(pKw=pkw, conc_to_molar=1e-3)
+column.change_concentration_profile('Bg', 0, column.background_charge_for_ph(7.5))
+```
+
+A per-node pKa array has shape `(N, number_of_dissociations)`. Supply
+pKw as a scalar or an `(N,)` array. Read-only ions contribute their
+current concentration to the charge balance. Their profiles follow their
+own reaction and transport equations.
+
+Use `inventory('DIC')` and `boundary_flux('DIC')` for the transported
+total. Diagnostic species such as `HCO3` are available through
+`column.diagnostics` and have no inventory or boundary budget of their own.
+Henry partitioning requires registered species. To model gas exchange
+through a diagnostic, use a rate such as `kL * (CO2 - CO2sat)` on DIC.
+
 ## Running the Simulation
 
 ```python

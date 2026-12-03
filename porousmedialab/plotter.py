@@ -94,9 +94,10 @@ def plot_fractions(lab):
     for component in lab.acid_base_components:
         if isinstance(component['pH_object'], Acid):
             plt.figure()
-            for idx in range(len(component['species'])):
-                plt.plot(lab.time, lab.species[component['species'][idx]]
-                         ['alpha'][0, :], label=component['species'][idx])
+            for name in component.get('diagnostics', ()):
+                plt.plot(lab.time, lab.diagnostics[name]['alpha'][0], label=name)
+            for name in component['species']:
+                plt.plot(lab.time, lab.species[name]['alpha'][0], label=name)
             plt.ylabel('Fraction')
             plt.xlabel('Time')
             plt.legend(frameon=1)

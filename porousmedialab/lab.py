@@ -1,6 +1,7 @@
 """ PorousMediaLab super class. Contains all the main methods.
 """
 
+from collections import ChainMap
 from dataclasses import replace
 from inspect import currentframe
 import keyword
@@ -55,6 +56,14 @@ def _positive_finite(value, name):
     raise ValueError(f"{name} must be a positive finite number, got {value!r}")
 
 
+def _is_zero_dcdt(expression):
+    """Return True for a literal zero dcdt entry such as '0', '0.0' or 0."""
+    try:
+        return float(expression) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
 def build_regular_grid(start, end, step, name):
     """Create an inclusive regular grid and reject silently shifted spacing."""
     if step <= 0:
@@ -86,6 +95,12 @@ class Lab:
     _non_negative_rates = True
     _ode_max_substeps = 4096
     _reaction_solver_stats = None
+    _acid_base_pKw = 14.0
+    _conc_to_molar = 1.0
+    _water_diagnostic_names = (None, None)
+    _background_charge = None
+    _acid_base_ready = False
+    _acid_base_binding_ids = ()
 
     def __init__(self, tend, dt, tstart=0, *, rtol=desolver._SCIPY_RTOL,
                  atol=desolver._SCIPY_ATOL, scipy_method='LSODA',
@@ -127,6 +142,8 @@ class Lab:
         self.henry_law_equations = []
         self.acid_base_components = []
         self.acid_base_system = phcalc.System()
+        self.diagnostics = DotDict({})
+        self._acid_base_bindings = {}
         self.ode_method = 'scipy'
         self.rtol = rtol
         self.atol = atol
@@ -213,7 +230,7 @@ class Lab:
                 f"got {self.scipy_method!r}. Use ode_method='scipy' for other SciPy methods.")
 
     def __getattr__(self, attr):
-        """dot-notation access to registered species (e.g. ``lab.O2``).
+        """Dot-notation access to registered species and diagnostics.
 
         ``__getattr__`` runs only when normal attribute lookup fails, so this
         resolves species names to their DotDict. Unknown names raise
@@ -234,12 +251,23 @@ class Lab:
         """
         if attr.startswith('_') or 'species' not in self.__dict__:
             raise AttributeError(attr)
-        try:
-            return self.__dict__['species'][attr]
-        except KeyError:
-            raise AttributeError(
-                f"{type(self).__name__!s} has no attribute or species '{attr}'"
-            ) from None
+        if attr in self.species:
+            return self.species[attr]
+        diagnostics = self.__dict__.get('diagnostics', {})
+        if attr in diagnostics:
+            return diagnostics[attr]
+        raise AttributeError(f"{type(self).__name__!s} has no attribute or species '{attr}'")
+
+    def __getstate__(self):
+        # Generated Python functions and SciPy solver objects cannot be pickled.
+        # Rebuild their namespaces from the restored state on the next step.
+        state = self.__dict__.copy()
+        if self.__dict__.get('_acid_base_bindings'):
+            excluded = (*_ODE_FUNCTION_KEYS, 'rates_vectorized', 'rates_vectorized_str')
+            state['dynamic_functions'] = DotDict({
+                key: value for key, value in self.dynamic_functions.items() if key not in excluded
+            })
+        return state
 
     def _validate_species_name(self, name):
         if (not isinstance(name, str) or not name.isidentifier()
@@ -249,6 +277,8 @@ class Lab:
             raise ValueError(f"Species name {name!r} is reserved by the solver")
         if name in self.species:
             raise ValueError(f"Species {name!r} is already registered")
+        if name in self.__dict__.get('diagnostics', {}):
+            raise ValueError(f"Diagnostic {name!r} is already registered")
         self._warn_on_attribute_shadow(name)
 
     def _warn_on_attribute_shadow(self, name):
@@ -427,37 +457,51 @@ class Lab:
                 f"gas_water_ratio must be a finite non-negative number, got {ratio!r}")
         return float(ratio)
 
-    def _acid_base_totals(self, i):
-        """Return the total concentration of each acid-base component at time index i."""
+    def _has_acid_base(self):
+        return bool(self.acid_base_components or any(self._water_diagnostic_names))
+
+    def _new_acid_base_system(self):
+        return phcalc.System(*(c['pH_object'] for c in self.acid_base_components),
+                             pKw=self._acid_base_pKw, conc_to_molar=self._conc_to_molar)
+
+    def _acid_base_totals(self, i, concentrations=None, *, exclude=None):
+        """Read model-unit component totals from history or the current profiles."""
+        def read(name):
+            if concentrations is not None and name in concentrations:
+                return np.broadcast_to(np.asarray(concentrations[name], dtype=float), (self.N,))
+            if i is None:
+                return self.profiles[name]
+            return self.species[name]['concentration'][:, i]
+
         totals = []
         for component in self.acid_base_components:
-            names = component['species']
-            # Report invalid totals with the component and time index.
-            with np.errstate(invalid='ignore', over='ignore'):
-                total = sum(self.species[name]['concentration'][:, i] for name in names)
-            if not np.all(np.isfinite(total)):
-                raise NumericalInstabilityError(
-                    f"Non-finite total concentration of acid-base component {names} "
-                    f"at time index {i}.")
-            acid_or_ion = component['pH_object']
-            if isinstance(acid_or_ion, phcalc.Acid) and np.any(total < 0):
-                # Attribute the warning to the caller of acid_base_solve_ph.
-                warnings.warn("Negative total concentration of an acid-base component "
-                              "was treated as zero in the pH charge balance.",
-                              RuntimeWarning, stacklevel=3)
-                total = np.maximum(total, 0.0)
-            totals.append(total)
+            name = component.get('total')
+            if name is not None and name == exclude:
+                total = np.zeros(self.N)
+            elif name is not None:
+                total = read(name).copy()
+            else:
+                with np.errstate(invalid='ignore', over='ignore'):
+                    total = sum(read(name) for name in component['species'])
+            totals.append(self._checked_acid_base_total(total, component, i))
         return totals
 
-    def acid_base_solve_ph(self, i):
-        """Solve the acid-base charge balance at every node for time index i.
+    @staticmethod
+    def _checked_acid_base_total(total, component, i):
+        if not np.all(np.isfinite(total)):
+            names = component.get('total', component['species'])
+            raise NumericalInstabilityError(
+                f"Non-finite total concentration of acid-base component {names} "
+                f"at time index {i}.")
+        if isinstance(component['pH_object'], phcalc.Acid) and np.any(total < 0):
+            warnings.warn("Negative total concentration of an acid-base component "
+                          "was treated as zero in the pH charge balance.",
+                          RuntimeWarning, stacklevel=5)
+            return np.maximum(total, 0.0)
+        return total
 
-        The acid-base system keeps the last node's totals and pH. At the final
-        time index, its pHsolution also describes the last node.
-        """
+    def _solve_acid_base_profile(self, i, guess, *, save_solution=False):
         totals = self._acid_base_totals(i)
-        concentrations = self.species['pH']['concentration']
-        guess = concentrations[:, i - 1] if i > 0 else None
         system = self.acid_base_system
         try:
             pH, nit, converged = system._solve_ph(guess, concs=totals)
@@ -468,10 +512,19 @@ class Lab:
         for component, total in zip(self.acid_base_components, totals):
             component['pH_object'].conc = total[-1]
         system.pH = pH[-1]
-        if i == len(self.time) - 1:
-            # Evaluate the residual once per run rather than at every step.
-            system._set_solution(pH[-1:], nit, converged)
-        concentrations[:, i] = pH
+        if save_solution:
+            fun = None
+            if system._has_node_constants():
+                fun = np.abs(system._charge_balance(pH, totals)[0][-1:])
+            system._set_solution(pH[-1:], nit, converged, fun=fun)
+        return pH
+
+    def acid_base_solve_ph(self, i):
+        """Solve charge balance at every node and keep the last node's diagnostics."""
+        concentrations = self.species['pH']['concentration']
+        guess = concentrations[:, i - 1] if i > 0 else None
+        concentrations[:, i] = self._solve_acid_base_profile(
+            i, guess, save_solution=(i == len(self.time) - 1))
         self.profiles['pH'] = concentrations[:, i]
 
     def add_partition_equilibrium(self, aq, gas, Hcc, *, gas_water_ratio=None):
@@ -488,6 +541,7 @@ class Lab:
                 sorbed phase per volume of water. None means equal volumes.
                 Zero represents no gas or sorbed phase volume.
         """
+        self._validate_henry_diagnostics(aq, gas)
         equilibriumsolver._checked(Hcc, "Henry's constant")
         equation = {'aq': aq, 'gas': gas, 'Hcc': Hcc}
         if gas_water_ratio is not None:
@@ -502,44 +556,172 @@ class Lab:
         """
         self.add_partition_equilibrium(aq, gas, Hcc, gas_water_ratio=gas_water_ratio)
 
-    def add_ion(self, name, charge):
-        """add non-dissociative ion in acid-base system
+    def _validate_henry_diagnostics(self, aq, gas):
+        diagnostics = self.__dict__.get('diagnostics', {})
+        if aq in diagnostics or gas in diagnostics:
+            raise ValueError("Henry partitioning requires species, not acid-base diagnostics.")
 
-        Arguments:
-            name {str} -- name of the chemical element
-            charge {float} -- charge of chemical element
-        """
+    def _validate_total(self, name):
+        if name not in self.species:
+            raise ValueError(f"Acid-base total or read-only ion {name!r} must be a registered species.")
+        for component in self.acid_base_components:
+            if name == component.get('total') or name in component['species']:
+                raise ValueError(f"Species {name!r} is already in an acid-base component.")
 
+    def add_ion(self, name, charge, *, read_only=False):
+        """Register a nondissociating ion, optionally reading it without redistribution."""
         ion = phcalc.Neutral(charge=charge, conc=np.nan)
-        self.acid_base_components.append({
-            'species': [name],
-            'pH_object': ion
-        })
+        component = {'species': [name], 'pH_object': ion}
+        if read_only:
+            self._validate_total(name)
+            component.update(species=(), total=name, diagnostics=())
+        else:
+            self._validate_legacy_acid_base_names([name])
+        self.acid_base_components.append(component)
 
-    def add_acid(self, species, pKa, charge=0):
-        """Register an acid with one species name per protonation state.
+    def _validate_legacy_acid_base_names(self, names):
+        read_only = {c['total'] for c in self.acid_base_components if 'total' in c}
+        if read_only.intersection(names):
+            raise ValueError("A read-only total or ion cannot belong to another component.")
 
-        List species from most to least protonated, and supply finite pKa
-        values in ascending order. Each pKa[k] describes dissociation from
-        species[k] to species[k + 1]. A scalar pKa is valid for two species.
-        Charge is the charge of the fully protonated species.
-        """
+    def _validated_acid(self, species, pKa, charge):
         constants = np.array(pKa, dtype=float, ndmin=1)
-        if constants.ndim != 1:
-            raise ValueError("add_acid: pKa must be a scalar or one-dimensional sequence.")
-        if isinstance(species, (str, bytes)) or len(species) != constants.size + 1:
+        if constants.ndim != 1 and not (constants.ndim == 2 and constants.shape[0] == self.N):
+            raise ValueError("add_acid: pKa must be uniform or have one row per model node.")
+        count = constants.shape[-1]
+        if isinstance(species, (str, bytes)) or len(species) != count + 1:
             raise ValueError(
                 "add_acid: species must be a sequence with one name per protonation state "
-                f"(len(species) == len(pKa) + 1). Got {species!r} and {constants.size} pKa value(s).")
-        if not np.all(np.isfinite(constants)):
-            raise ValueError("add_acid: pKa values must be finite.")
-        if np.any(constants[1:] < constants[:-1]):
+                f"(len(species) == len(pKa) + 1). Got {species!r} and {count} pKa value(s).")
+        if np.any(constants[..., 1:] < constants[..., :-1]):
             raise ValueError("add_acid: pKa must be in ascending order.")
-        acid = phcalc.Acid(pKa=constants, charge=charge, conc=np.nan)
-        self.acid_base_components.append({
-            'species': species,
-            'pH_object': acid
-        })
+        return phcalc.Acid(pKa=constants, charge=charge, conc=np.nan)
+
+    def add_acid(self, species, pKa, charge=0, *, total=None):
+        """Register protonation states from most to least protonated.
+
+        Supply ascending pKa values, either uniform or with one row per node.
+        With a registered total, the names identify diagnostics. Otherwise
+        equilibrium redistributes the concentrations of the named species.
+        """
+        acid = self._validated_acid(species, pKa, charge)
+        if total is None:
+            self._validate_legacy_acid_base_names(species)
+            component = {'species': species, 'pH_object': acid}
+        else:
+            self._validate_total(total)
+            self._validate_new_diagnostics(species)
+            for name in species:
+                self._add_diagnostic(name, total=total)
+            component = {'species': (), 'total': total, 'diagnostics': tuple(species),
+                         'pH_object': acid}
+        self.acid_base_components.append(component)
+
+    def add_background_charge(self, name):
+        """Register one signed, nonreacting tracer with unit positive charge."""
+        if self._background_charge is not None:
+            raise ValueError("Only one background charge species may be registered.")
+        self.add_ion(name, 1, read_only=True)
+        self.species[name]['allow_negative'] = True
+        self._background_charge = name
+
+    def _validate_new_diagnostics(self, names):
+        for name in names:
+            self._validate_species_name(name)
+            if name == 'pH' or name in self.constants or name in self.functions or name in self.rates:
+                raise ValueError(f"Acid-base diagnostic {name!r} collides with an expression name.")
+        if len(set(names)) != len(names):
+            raise ValueError("Acid-base diagnostic names must be distinct.")
+
+    def _add_diagnostic(self, name, *, total=None):
+        diagnostics = self.__dict__.setdefault('diagnostics', DotDict({}))
+        bindings = self.__dict__.setdefault('_acid_base_bindings', {})
+        shape = (self.N, self.time.size)
+        diagnostic = diagnostics[name] = DotDict(concentration=np.zeros(shape))
+        if total is not None:
+            diagnostic['total'] = total
+            diagnostic['alpha'] = np.zeros(shape)
+        bindings[self._diagnostic_binding_name(name, diagnostic)] = np.zeros(self.N)
+
+    @staticmethod
+    def _diagnostic_binding_name(name, diagnostic):
+        return '_pml_alpha_' + name if 'alpha' in diagnostic else name
+
+    def add_water_diagnostics(self, hydrogen='H', hydroxide='OH'):
+        """Expose hydrogen and hydroxide concentrations in model units."""
+        if any(self._water_diagnostic_names):
+            raise ValueError("Water diagnostics are already registered.")
+        names = [name for name in (hydrogen, hydroxide) if name is not None]
+        self._validate_new_diagnostics(names)
+        for name in names:
+            self._add_diagnostic(name)
+        self._water_diagnostic_names = hydrogen, hydroxide
+
+    def _acid_constant_updates(self, pKa):
+        acids = {}
+        for component in self.acid_base_components:
+            acid = component['pH_object']
+            if isinstance(acid, phcalc.Acid):
+                names = component.get('diagnostics', component['species'])
+                key = component.get('total', names[0])
+                acids[key] = acid, names
+        updates = []
+        for key, constants in pKa.items():
+            acid, names = acids[key]
+            updates.append((acid, self._validated_acid(names, constants, acid.charge[0])))
+        return updates
+
+    def set_acid_base_constants(self, *, pKa=None, pKw=None, conc_to_molar=None):
+        """Validate all updates, then refresh speciation for the current profiles.
+
+        Map pKa updates by total name or first legacy species name. pKw can
+        be scalar or per-node. conc_to_molar converts model units to mol/L.
+        Stored history stays intact.
+        """
+        updates = self._acid_constant_updates({} if pKa is None else pKa)
+        pKw = self._acid_base_pKw if pKw is None else phcalc._validate_pkw(pKw, self.N)
+        scale = (self._conc_to_molar if conc_to_molar is None
+                 else phcalc._validate_conc_to_molar(conc_to_molar))
+        for acid, updated in updates:
+            acid._set_constants(updated.pKa, updated.Ka)
+        self._acid_base_pKw, self._conc_to_molar = pKw, scale
+        self.acid_base_system.pKw = pKw
+        self.acid_base_system.conc_to_molar = scale
+        if self._acid_base_ready:
+            pH = self._solve_acid_base_profile(None, self.profiles['pH'], save_solution=True)
+            self.profiles['pH'] = pH
+            self._update_acid_base_diagnostics(None, pH)
+
+    def background_charge_for_ph(self, pH, concentrations=None, *, i=0):
+        """Calculate the background tracer concentration for a prescribed pH."""
+        if self._background_charge is None:
+            raise ValueError("Register a background charge species first.")
+        pH = np.broadcast_to(np.asarray(pH, dtype=float), (self.N,))
+        if not np.all(np.isfinite(pH)):
+            raise ValueError("pH must be finite.")
+        totals = self._acid_base_totals(i, concentrations, exclude=self._background_charge)
+        system = self._new_acid_base_system()
+        charge, _ = system._charge_balance(pH, totals)
+        return -charge / system.conc_to_molar
+
+    def _validate_acid_base_names(self):
+        diagnostics = self.__dict__.get('diagnostics')
+        if diagnostics:
+            self._validate_diagnostic_expressions(diagnostics)
+        for component in self.acid_base_components:
+            if 'total' in component and component['total'] not in self.species:
+                raise ValueError(f"Acid-base total or ion {component['total']!r} is unregistered.")
+        for equation in self.henry_law_equations:
+            self._validate_henry_diagnostics(equation['aq'], equation['gas'])
+        background = self._background_charge
+        if background is not None and not _is_zero_dcdt(self.dcdt.get(background)):
+            raise ValueError("Background charge must have a zero reaction term.")
+
+    def _validate_diagnostic_expressions(self, diagnostics):
+        for namespace in (self.constants, self.functions, self.rates):
+            for name in namespace:
+                if name in diagnostics or name.startswith('_pml_'):
+                    raise ValueError(f"Expression name {name!r} is reserved for acid-base diagnostics.")
 
     def acid_base_equilibrium_solve(self, i):
         """solves acid-base equilibrium equations
@@ -564,21 +746,71 @@ class Lab:
         Arguments:
             i {int} -- step in time
         """
+        pH = self.species['pH']['concentration'][:, i]
         for component in self.acid_base_components:
-            species = component['species']
-            alphas = np.atleast_2d(
-                component['pH_object'].alpha(
-                    self.species['pH']['concentration'][:, i]))
-            total = 0
-            for name in species:
-                total += self.species[name]['concentration'][:, i]
-            for idx, name in enumerate(species):
-                self.species[name]['concentration'][:, i] = total * alphas[:, idx]
-                self.profiles[name] = self.species[name]['concentration'][:, i]
-                if 'alpha' in self.species[name]:
-                    self.species[name]['alpha'][:, i] = alphas[:, idx]
-                if self.species[name].get('int_transport'):
-                    self._update_transport_rhs(name)
+            if len(component['species']):
+                self._redistribute_acid_base_species(i, pH, component)
+        if self.__dict__.get('diagnostics'):
+            self._update_acid_base_diagnostics(i, pH)
+
+    def _redistribute_acid_base_species(self, i, pH, component):
+        species = component['species']
+        alphas = np.atleast_2d(component['pH_object'].alpha(pH))
+        total = 0
+        for name in species:
+            total += self.species[name]['concentration'][:, i]
+        for idx, name in enumerate(species):
+            self.species[name]['concentration'][:, i] = total * alphas[:, idx]
+            self.profiles[name] = self.species[name]['concentration'][:, i]
+            if 'alpha' in self.species[name]:
+                self.species[name]['alpha'][:, i] = alphas[:, idx]
+            if self.species[name].get('int_transport'):
+                self._update_transport_rhs(name)
+
+    def _update_acid_base_diagnostics(self, i, pH):
+        for component in self.acid_base_components:
+            names = component.get('diagnostics')
+            if names:
+                self._update_acid_diagnostics(i, pH, component, names)
+        hydrogen, hydroxide = self._water_diagnostic_names
+        if hydrogen is not None:
+            self._write_water_diagnostic(i, hydrogen, 10.0**(-pH) / self._conc_to_molar)
+        if hydroxide is not None:
+            self._write_water_diagnostic(i, hydroxide,
+                                         10.0**(pH - self._acid_base_pKw) / self._conc_to_molar)
+
+    def _update_acid_diagnostics(self, i, pH, component, names):
+        alpha = np.atleast_2d(component['pH_object'].alpha(pH))
+        for name, fraction in zip(names, alpha.T):
+            diagnostic = self.diagnostics[name]
+            self._acid_base_bindings['_pml_alpha_' + name][:] = fraction
+            if i is not None:
+                diagnostic['alpha'][:, i] = fraction
+                total = self.species[component['total']]['concentration'][:, i]
+                diagnostic['concentration'][:, i] = total * fraction
+
+    def _write_water_diagnostic(self, i, name, values):
+        self._acid_base_bindings[name][:] = values
+        if i is not None:
+            self.diagnostics[name]['concentration'][:, i] = values
+
+    def _expression_functions(self):
+        diagnostics = self.__dict__.get('diagnostics')
+        if not diagnostics:
+            return self.functions
+        generated = {name: f"{d['total']} * _pml_alpha_{name}" for name, d in diagnostics.items()
+                     if 'alpha' in d}
+        return {**generated, **self.functions}
+
+    def _expression_constants(self):
+        bindings = self.__dict__.get('_acid_base_bindings')
+        return ChainMap(self.constants, bindings) if bindings else self.constants
+
+    def _acid_base_histories(self):
+        return {
+            self._diagnostic_binding_name(name, d): d.get('alpha', d['concentration'])
+            for name, d in self.__dict__.get('diagnostics', {}).items()
+        }
 
     def init_rates_arrays(self):
         """allocates zero matrices for rates
@@ -598,9 +830,9 @@ class Lab:
         Returns:
             The compiled function object
         """
-        scope = desolver.expression_namespace(self.constants)
+        constants = self._expression_constants()
+        scope = desolver.expression_namespace(constants)
         if live_constants:
-            constants = self.constants
             scope['_pml_constants'] = lambda name: desolver._legacy_numpy_scalar(constants[name])
         local_vars = {}
         exec(func_str, scope, local_vars)
@@ -626,15 +858,15 @@ class Lab:
         if self.ode_method == 'batched_stiff':
             self._batched_program()
         elif self.ode_method == 'scipy':
-            self._compile_vectorized_function()
+            self._compiled('dydt_vectorized', self._compile_vectorized_function)
         elif self.ode_method == 'scipy_sequential':
-            self._compile_sequential_functions()
+            self._compiled('solver', self._compile_sequential_functions)
 
     def _compile_sequential_functions(self):
         """Compile the single-point ODE function and its LSODA solver."""
         self._check_sequential_method()
         func_str = desolver.create_ode_function(
-            self.species, self.functions, self.constants, self.rates, self.dcdt,
+            self.species, self._expression_functions(), self._expression_constants(), self.rates, self.dcdt,
             non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species())
         self.dynamic_functions['dydt_str'] = func_str
@@ -642,12 +874,12 @@ class Lab:
         self.dynamic_functions['solver'] = desolver.create_solver(
             self.dynamic_functions['dydt'], rtol=self.rtol, atol=self.atol)
         self.dynamic_functions['depth_constants'] = desolver._depth_constants(
-            self.constants, self.N)
+            self._expression_constants(), self.N)
 
     def _compile_vectorized_function(self):
         """Compile the point-major ODE function for all N points."""
         vec_func_str = desolver.create_vectorized_ode_function(
-            self.species, self.functions, self.constants, self.rates, self.dcdt,
+            self.species, self._expression_functions(), self._expression_constants(), self.rates, self.dcdt,
             self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species(), layout='point')
         self.dynamic_functions['dydt_vectorized_str'] = vec_func_str
@@ -658,17 +890,17 @@ class Lab:
         signed = self._allow_negative_species()
         return (
             tuple((name, name in signed) for name in self.species),
-            tuple((name, str(expr)) for name, expr in self.functions.items()),
+            tuple((name, str(expr)) for name, expr in self._expression_functions().items()),
             tuple((name, str(expr)) for name, expr in self.rates.items()),
             tuple(sorted((name, str(expr)) for name, expr in self.dcdt.items())),
-            frozenset(self.constants), self.non_negative_rates, self.N,
+            frozenset(self._expression_constants()), self.non_negative_rates, self.N,
         )
 
     def _compile_batched(self):
         key = self._batched_program_key()
         try:
             program = reaction_ir.compile_reactions(
-                self.species, self.functions, self.constants, self.rates, self.dcdt,
+                self.species, self._expression_functions(), self._expression_constants(), self.rates, self.dcdt,
                 N=self.N, non_negative_rates=self.non_negative_rates,
                 allow_negative=self._allow_negative_species())
             classification = None
@@ -689,14 +921,14 @@ class Lab:
         sources = {
             name: None if isinstance(value, (int, float, complex, np.number, np.bool_, np.ndarray))
             else str(value)
-            for name, value in self.constants.items()
+            for name, value in self._expression_constants().items()
         }
         source_key = tuple(sources.items())
         cached = self.dynamic_functions.get('batched_stiff_fallback')
         if cached is not None and cached[0] == source_key:
             return cached[1]
         source = desolver._create_vectorized_ode_function(
-            self.species, self.functions, sources, self.rates, self.dcdt,
+            self.species, self._expression_functions(), sources, self.rates, self.dcdt,
             self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species(), layout='point',
             _live_constants=True)
@@ -709,6 +941,12 @@ class Lab:
 
         A mid-run method switch compiles only the entries missing from the cache.
         """
+        bindings = self.__dict__.get('_acid_base_bindings')
+        if bindings:
+            binding_ids = tuple(id(array) for array in bindings.values())
+            if binding_ids != self._acid_base_binding_ids:
+                self._drop_compiled()
+                self._acid_base_binding_ids = binding_ids
         if key not in self.dynamic_functions:
             compile_function()
         return self.dynamic_functions[key]
@@ -716,6 +954,7 @@ class Lab:
     def reset(self):
         """Restore the initial profiles and per-step rate arrays."""
         self._reaction_solver_stats = None
+        self._acid_base_ready = False
         shape = (self.N, self.time.size)
         for element, species in self.species.items():
             self.profiles[element] = species['concentration'][:, 0]
@@ -729,12 +968,14 @@ class Lab:
         initiates acid-base system and creates dynamic functions (strings of ODE)
         for reaction solver
         """
+        self._validate_acid_base_names()
         self.add_time_variable()
-        if len(self.acid_base_components) > 0:
+        if self._has_acid_base():
             self.create_acid_base_system()
             self.acid_base_equilibrium_solve(0)
         self.create_dynamic_functions()
         self.init_rates_arrays()
+        self._acid_base_ready = self._has_acid_base()
 
     def change_concentration_profile(self, element, i, new_profile):
         """change concentration in profile vectors
@@ -773,10 +1014,10 @@ class Lab:
             self.profiles,
             self.dcdt,
             self.rates,
-            self.constants,
+            self._expression_constants(),
             self.dt,
             solver=self.ode_method,
-            functions=self.functions,
+            functions=self._expression_functions(),
             non_negative_rates=self.non_negative_rates)
 
         # init_rates_arrays() (run in pre_run_methods before the first
@@ -904,9 +1145,10 @@ class Lab:
         work = rosenbrock._Work()
         if classification is None:
             try:
-                reaction_ir.validate_constants(self.constants, self.N)
+                constants = self._expression_constants()
+                reaction_ir.validate_constants(constants, self.N)
                 result, work = rosenbrock.integrate(
-                    program, initial, self.dt, self.constants, rtol=self.rtol,
+                    program, initial, self.dt, constants, rtol=self.rtol,
                     atol=self.atol, max_attempts=self.ode_max_substeps, counts=work)
                 return result, work, 'ros3', None
             except reaction_ir.UnsupportedReaction as exc:
@@ -983,38 +1225,28 @@ class Lab:
         """Reconstruct the adaptive solvers' rates over all N points per timestep."""
         # Use vectorized rate function - processes all N spatial points at once
         rates_vec_str = desolver.create_vectorized_rate_function(
-            self.species, self.functions, self.constants, self.rates,
+            self.species, self._expression_functions(), self._expression_constants(), self.rates,
             self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species())
         self.dynamic_functions['rates_vectorized_str'] = rates_vec_str
         self.dynamic_functions['rates_vectorized'] = self._exec_ode_function(
             rates_vec_str, 'rates_vectorized')
 
-        # Pre-compute arrays outside loop
-        num_species = len(self.species)
-        species_list = list(self.species.keys())
-        rate_names = list(self.rates.keys())
-        num_timesteps = len(self.time)
+        conc = np.asarray([species['concentration'] for species in self.species.values()])
         rate_func = self.dynamic_functions['rates_vectorized']
-
-        # Build concentration array: (num_species, N, num_timesteps)
-        conc_3d = np.zeros((num_species, self.N, num_timesteps))
-        for idx, name in enumerate(species_list):
-            conc_3d[idx, :, :] = self.species[name]['concentration']
-
-        # Process all N points at once per timestep
-        is_single_rate = len(self.rates) == 1
-        if is_single_rate:
-            rate_name = rate_names[0]
-            for idx_t in range(num_timesteps):
-                # conc_2d shape: (num_species, N)
-                self.estimated_rates[rate_name][:, idx_t] = rate_func(conc_3d[:, :, idx_t])
-        else:
-            for idx_t in range(num_timesteps):
-                # rates shape: (num_rates, N)
-                rates = rate_func(conc_3d[:, :, idx_t])
-                for idx, rate_name in enumerate(rate_names):
-                    self.estimated_rates[rate_name][:, idx_t] = rates[idx, :]
+        histories = self._acid_base_histories()
+        bindings = self.__dict__.get('_acid_base_bindings', {})
+        current = {name: bindings[name].copy() for name in histories}
+        try:
+            for i in range(len(self.time)):
+                for name, history in histories.items():
+                    bindings[name][:] = history[:, i]
+                rates = np.atleast_2d(rate_func(conc[:, :, i]))
+                for name, rate in zip(self.rates, rates):
+                    self.estimated_rates[name][:, i] = rate
+        finally:
+            for name, values in current.items():
+                bindings[name][:] = values
 
     def _reconstruct_rates_numexpr(self):
         """Reconstruct rates for the explicit (rk4 / butcher5) solvers by
@@ -1030,7 +1262,8 @@ class Lab:
         for name, values in desolver._depth_constants(constants, self.N).items():
             constants[name] = values[:, None]
         conc = {name: species['concentration'] for name, species in self.species.items()}
-        functions = desolver._ordered_functions(self.functions)
+        constants.update(self._acid_base_histories())
+        functions = desolver._ordered_functions(self._expression_functions())
         rates = desolver._evaluate_rates(
             functions, self.rates, {**constants, **conc}, self.non_negative_rates)
         for name, rate in rates.items():
