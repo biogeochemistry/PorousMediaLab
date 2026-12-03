@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.9.0] - 2026-12-03
+
+### Added
+- Streaming `Batch` and `Column` steps with caller-selected widths, a two-slot
+  state window, and `StepReport` inventory and exchange amounts. (#106)
+- Checkpoints via `get_state()` and `set_state()`, physical profile import
+  and export via `set_state(mapping)` and `state`, and automatic step rollback.
+- Depth-dependent diffusivity, conservative harmonic face conductance,
+  `Column.update_diffusion()`, and a bounded per-species streaming LU cache.
+
+### Changed
+- Column diffusivity validation rejects boolean inputs, uses one error for invalid
+  scalars and arrays, and requires positive, finite diffusive face conductance.
+
+The model attributes `step`, `state`, `get_state`, `set_state`,
+`current_time`, `step_index`, `streaming`, and `update_diffusion` can shadow
+species of the same name. Access those species through `species[name]`.
+The report's nonlocal exchange field is spelled `nonlocal_`.
+
 ## [4.8.0] - 2026-12-03
 
 ### Added

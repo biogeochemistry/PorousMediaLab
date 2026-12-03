@@ -154,12 +154,10 @@ def transport_diagnostics(AL, AR, phi, diff_coef, adv_coef, bc_top_type, bc_bot_
         raise ValueError("AL and AR must have matching square shapes")
     if N < 2:
         raise ValueError(f"N must be an integer >= 2, got {N}")
-    phi, w = _validate_transport_inputs(phi, diff_coef, adv_coef, dt, dx, N)
+    phi, w, diff_coef = _validate_transport_inputs(phi, diff_coef, adv_coef, dt, dx, N)
     top, bottom = _validate_bc_combination(bc_top_type, bc_bot_type)
-    phi_face = 2 * phi[:-1] * (phi[1:] / (phi[:-1] + phi[1:]))
-    cell_peclet = w * dx / diff_coef
-    pe_up = (phi[1:] / phi_face) * cell_peclet[1:]
-    pe_lo = -(phi[:-1] / phi_face) * cell_peclet[:-1]
+    pe_up, pe_lo, advective_peclet, face_scale, coupling_tol = (
+        _transport_peclet(phi, w, diff_coef, dt, dx))
     # Dirichlet rows have no neighbour entry, including on a two-node grid.
     if top is BoundaryConditionType.DIRICHLET:
         pe_up = pe_up[1:]
@@ -167,14 +165,29 @@ def transport_diagnostics(AL, AR, phi, diff_coef, adv_coef, bc_top_type, bc_bot_
         pe_lo = pe_lo[:-1]
     peclet = max(float(np.max(pe_up, initial=0.0)), float(np.max(pe_lo, initial=0.0)))
     boundary_peclet, anti_diffusive, nonpositive = _boundary_diagnostics(
-        AL, top, bottom, phi * cell_peclet, phi_face)
-    coupling_tol = _PECLET_TOL * (phi_face * diff_coef * abs(dt) / dx / dx)
+        AL, top, bottom, advective_peclet, face_scale)
     return TransportDiagnostics(
         peclet=peclet, courant=float(np.max(np.abs(w)) * dt / dx),
         fourier=float(np.max(1.0 - AR.diagonal() / phi)),
         boundary_peclet=boundary_peclet, anti_diffusive=anti_diffusive,
         nonpositive_diagonal=nonpositive, _boundary_kinds=(top, bottom),
         loses_positivity=not _is_transport_m_matrix(AL, coupling_tol))
+
+
+def _transport_peclet(phi, w, D, dt, dx):
+    if np.ndim(D) == 0:
+        face = _harmonic_porosity(phi)
+        cell = w * dx / D
+        upper = (phi[1:] / face) * cell[1:]
+        lower = -(phi[:-1] / face) * cell[:-1]
+        conductance = face * D
+        advection = phi * cell
+    else:
+        face = conductance = _face_conductance(phi, D)
+        advection = phi * w * dx
+        upper, lower = advection[1:] / face, -advection[:-1] / face
+    tolerance = _PECLET_TOL * (conductance * abs(dt) / dx / dx)
+    return upper, lower, advection, face, tolerance
 
 
 def _boundary_diagnostics(AL, top, bottom, advective_peclet, phi_face):
@@ -287,8 +300,10 @@ def _water_flow_bc_kinds(top, bottom):
 
 
 def _water_flow_conductance(theta, D, spacing):
-    left, right = theta[:-1], theta[1:]
-    return D * (2 * left * (right / (left + right))) / spacing
+    D = _uniform_diffusion(D)
+    if np.ndim(D) == 0:
+        return D * _harmonic_porosity(theta) / spacing
+    return _face_conductance(theta, D[:, None]) / spacing
 
 
 def _water_flow_weight(q, advection):
@@ -417,7 +432,7 @@ def _water_flow_pivot_failure(diagonal, lower, upper, tolerance):
 
 def _water_flow_diagnostics(flow, D, kinds, advection):
     """Return one warning message if a window loses positivity or has boundary growth."""
-    _validate_diffusion_coefficient(D)
+    D = _validated_diffusion(D, flow.theta.shape[0])
     if flow.q.shape[1] == 0:
         return None
     with np.errstate(over='ignore', divide='ignore', invalid='ignore'):
@@ -499,12 +514,70 @@ def _summarize_water_flow_diagnostics(flow, loss0, loss1, cu, cd, G1, growth, fa
             f"explicit diagonal loss {diagonal_loss[window]:.6g}.")
 
 
-def _validate_diffusion_coefficient(diff_coef):
-    if diff_coef is not None and np.ndim(diff_coef) != 0:
-        raise ValueError(
-            "Diffusion coefficient must be a scalar; spatially varying D is not supported")
-    if diff_coef is None or not np.isfinite(diff_coef) or diff_coef <= 0:
-        raise ValueError(f"Diffusion coefficient must be positive and finite, got {diff_coef}")
+def _validated_diffusion(D, N, *, legacy_errors=False):
+    message = ("Diffusion coefficient must be a positive finite real scalar "
+               f"or a length-N array (N={N})")
+    try:
+        values = np.asarray(D)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(message) from None
+    if legacy_errors and values.ndim == 0:
+        message = f"Diffusion coefficient must be positive and finite, got {D}"
+    if values.shape not in ((), (N,)) or values.dtype.kind not in 'iuf':
+        raise ValueError(message)
+    with np.errstate(over='ignore', under='ignore'):
+        values = np.asarray(values, dtype=float)
+    if not np.all(np.isfinite(values)) or np.any(values <= 0):
+        raise ValueError(message)
+    return values if values.ndim else D
+
+
+def _canonical_diffusion(D, N):
+    validated = _validated_diffusion(D, N)
+    if np.ndim(validated) == 0:
+        return validated[()] if isinstance(validated, np.ndarray) else validated
+    values = validated.copy()
+    values.flags.writeable = False
+    return values
+
+
+def _uniform_diffusion(D):
+    if np.isscalar(D):
+        return D
+    values = np.asarray(D)
+    if values.ndim == 0:
+        return D
+    return values[0] if np.all(values == values[0]) else values
+
+
+def _harmonic_porosity(theta):
+    left, right = theta[:-1], theta[1:]
+    return 2 * left * (right / (left + right))
+
+
+def _face_conductance(theta, D):
+    with np.errstate(over='ignore', under='ignore', invalid='ignore', divide='ignore'):
+        if np.ndim(D) == 0:
+            K = _harmonic_porosity(theta) * D
+        else:
+            K = _variable_face_conductance(theta, D)
+    if not np.all(np.isfinite(K)) or np.any(K <= 0):
+        raise ValueError("Diffusive face conductance must be positive and finite")
+    return K
+
+
+def _variable_face_conductance(theta, D):
+    left, right = theta[:-1], theta[1:]
+    D_left, D_right = np.broadcast_arrays(D[:-1], D[1:])
+    equal = np.broadcast_to(D_left == D_right, left.shape)
+    K = np.empty_like(left)
+    left_D, right_D = np.broadcast_to(D_left, left.shape), np.broadcast_to(D_right, right.shape)
+    lo, hi = left[equal], right[equal]
+    K[equal] = (2 * lo * (hi / (lo + hi))) * left_D[equal]
+    a, b = left[~equal] * left_D[~equal], right[~equal] * right_D[~equal]
+    lo, hi = np.minimum(a, b), np.maximum(a, b)
+    K[~equal] = lo / (0.5 + 0.5 * (lo / hi))
+    return K
 
 
 def _validate_transport_inputs(phi, diff_coef, adv_coef, dt, dx, N):
@@ -518,13 +591,13 @@ def _validate_transport_inputs(phi, diff_coef, adv_coef, dt, dx, N):
         raise ValueError("Porosity (phi) must be finite")
     if np.any(phi <= 0):
         raise ValueError("Porosity (phi) cannot contain zero or negative values")
-    _validate_diffusion_coefficient(diff_coef)
+    D = _uniform_diffusion(_validated_diffusion(diff_coef, N, legacy_errors=True))
     w = np.broadcast_to(np.asarray(adv_coef, dtype=float), phi.shape)
     if not np.all(np.isfinite(w)):
         raise ValueError("Advection coefficient must be finite")
     if np.ndim(dt) != 0 or not np.isfinite(dt):
         raise ValueError(f"dt must be a finite scalar, got {dt}")
-    return phi, w
+    return phi, w, D
 
 
 def _boundary_row(kind, phi_b, s_b, q_b, q_n, inward):
@@ -561,7 +634,7 @@ def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
             volume, converted to float64 before assembly. Material interfaces
             lie on faces between nodes. For an interface at a node, supply
             the cell average at that node.
-        diff_coef (float): Scalar diffusion coefficient D.
+        diff_coef (float or array-like): Positive scalar or length-N diffusivity.
         adv_coef (float or array-like): Advection coefficient w, as a scalar
             or a length-N array.
         bc_top_type (str): Top boundary condition type.
@@ -576,7 +649,7 @@ def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
     Raises:
         ValueError: If dx is not finite and positive, N is not an integer >= 2, phi has a shape
             other than (N,) or contains nonfinite or nonpositive values, or
-            diff_coef is not a finite positive scalar, or adv_coef or dt is nonfinite.
+            diff_coef is not a finite positive scalar or length-N array, or adv_coef or dt is nonfinite.
         InvalidBoundaryConditionError: If either boundary type is invalid.
     """
     AL, AR = _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, N)
@@ -588,22 +661,21 @@ def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
 def _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, N):
     if not isinstance(N, (int, np.integer)) or N < 2:
         raise ValueError(f"N must be an integer >= 2, got {N}")
-    phi, w = _validate_transport_inputs(phi, diff_coef, adv_coef, dt, dx, N)
+    phi, w, diff_coef = _validate_transport_inputs(phi, diff_coef, adv_coef, dt, dx, N)
     q = phi * w * dt / dx
-    # This form of the harmonic mean returns phi exactly for equal neighbours.
-    phi_face = 2 * phi[:-1] * (phi[1:] / (phi[:-1] + phi[1:]))
-    s_face = phi_face * diff_coef * dt / dx / dx
+    s_face = _face_conductance(phi, diff_coef) * dt / dx / dx
     # spdiags indexes by column. Column j couples to row j+1 through face
     # j+1/2 and to row j-1 through face j-1/2.
     s_lo = np.append(s_face, 0.0)
     s_up = np.insert(s_face, 0, 0.0)
+    s_diagonal = _diffusion_diagonal(s_lo, s_up)
     AL = spdiags(
-        [-s_lo / 2 - q / 4, phi + (s_lo + s_up) / 2, -s_up / 2 + q / 4], [-1, 0, 1],
+        [-s_lo / 2 - q / 4, phi + s_diagonal, -s_up / 2 + q / 4], [-1, 0, 1],
         N,
         N,
         format='csr')
     AR = spdiags(
-        [s_lo / 2 + q / 4, phi - (s_lo + s_up) / 2, s_up / 2 - q / 4], [-1, 0, 1], N, N,
+        [s_lo / 2 + q / 4, phi - s_diagonal, s_up / 2 - q / 4], [-1, 0, 1], N, N,
         format='csr')
 
     top_type, bot_type = _validate_bc_combination(bc_top_type, bc_bot_type)
@@ -613,6 +685,15 @@ def _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, 
     AL[-1, -1], AL[-1, -2], AR[-1, -1], AR[-1, -2] = _boundary_row(
         bot_type, phi[-1], s_face[-1], q[-1], q[-2], -1)
     return AL, AR
+
+
+def _diffusion_diagonal(lower, upper):
+    # Retain scalar rounding unless the pre-halving sum overflows.
+    with np.errstate(over='ignore'):
+        total = lower + upper
+    if np.all(np.isfinite(total)):
+        return total / 2
+    return lower / 2 + upper / 2
 
 
 @dataclass(frozen=True)
@@ -646,12 +727,15 @@ def _boundary_budget_coefficients(phi, diff_coef, adv_coef, dx):
     top, top_next, bottom_prev, bottom = map(float, (phi[0], phi[1], phi[-2], phi[-1]))
     q_top = top * float(w[0])
     q_bottom = bottom * float(w[-1])
-    # Match the harmonic face porosity used by _assemble_AL_AR.
-    top_face = 2 * top * (top_next / (top + top_next))
-    bottom_face = 2 * bottom_prev * (bottom / (bottom_prev + bottom))
-    diff_coef, dx = float(diff_coef), float(dx)
-    top_diffusion = top_face * diff_coef / dx
-    bottom_diffusion = bottom_face * diff_coef / dx
+    D, dx = _uniform_diffusion(diff_coef), float(dx)
+    if np.ndim(D) == 0:
+        top_face = 2 * top * (top_next / (top + top_next))
+        bottom_face = 2 * bottom_prev * (bottom / (bottom_prev + bottom))
+        top_diffusion = top_face * float(D) / dx
+        bottom_diffusion = bottom_face * float(D) / dx
+    else:
+        K = _face_conductance(phi, D)
+        top_diffusion, bottom_diffusion = float(K[0]) / dx, float(K[-1]) / dx
     half_dx = dx / 2
     return (
         top_diffusion + q_top / 2, -top_diffusion + top_next * float(w[1]) / 2,
@@ -726,7 +810,7 @@ def update_matrices_due_to_bc(AR, profile, phi, diff_coef, adv_coef,
     """
     top_type, bot_type = _validate_bc_combination(bc_top_type, bc_bot_type)
     return _apply_boundary_values(AR, profile, top_type, bc_top, bot_type, bc_bot,
-                                  phi, diff_coef, dt, dx)
+                                  phi, _validated_diffusion(diff_coef, N), dt, dx)
 
 
 def _compatible_csr_arrays(indptr, indices, data):
@@ -775,20 +859,25 @@ def _apply_boundary_values(AR, profile, top_type, bc_top, bot_type, bc_bot,
         profile[-1] = bc_bot
     if not rhs:
         return profile, None
-    if not top_fixed:
-        phi_top = phi[0]
-        s_top = phi_top * diff_coef * dt / dx / dx
-        top_forcing = float(_flux_forcing(bc_top, s_top, phi_top, diff_coef, dx))
-    if not bottom_fixed:
-        phi_bottom = phi[-1]
-        s_bot = phi_bottom * diff_coef * dt / dx / dx
-        bottom_forcing = float(_flux_forcing(bc_bot, s_bot, phi_bottom, diff_coef, dx))
+    D = _uniform_diffusion(diff_coef)
+    top_forcing = 0.0 if top_fixed else _boundary_forcing(bc_top, phi[0], D, dt, dx)
+    bottom_forcing = 0.0 if bottom_fixed else _boundary_forcing(bc_bot, phi[-1], D, dt, dx)
+    # Validate both forcing values before overwriting a reusable RHS.
     B = _transport_matvec(AR, profile, out)
     if not top_fixed:
         B[0] = B[0] + top_forcing
     if not bottom_fixed:
         B[-1] = B[-1] + bottom_forcing
     return profile, B
+
+
+def _boundary_forcing(value, theta, D, dt, dx):
+    if value == 0:
+        return 0.0
+    if np.ndim(D) != 0:
+        return 2 * dt / dx * value
+    s_b = theta * D * dt / dx / dx
+    return float(_flux_forcing(value, s_b, theta, D, dx))
 
 
 def linear_alg_solver(A, B):

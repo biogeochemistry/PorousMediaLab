@@ -7,11 +7,12 @@ try:
     __version__ = _version('porousmedialab')
 except _PackageNotFoundError:
     # Keep the source-tree fallback in sync with pyproject.toml.
-    __version__ = '4.8.0'
+    __version__ = '4.9.0'
 
-__all__ = ['Batch', 'Calibrator', 'Column', 'NegativeConcentrationError', '__version__']
+__all__ = ['Batch', 'Calibrator', 'Column', 'NegativeConcentrationError',
+           'StepReport', 'StepState', '__version__']
 _EXPORT_MODULES = {'Batch': '.batch', 'Calibrator': '.calibrator', 'Column': '.column',
-                   'NegativeConcentrationError': '.lab'}
+                   'NegativeConcentrationError': '.lab', 'StepReport': '.lab', 'StepState': '.lab'}
 
 
 def __getattr__(name):

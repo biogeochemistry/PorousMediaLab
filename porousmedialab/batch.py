@@ -11,10 +11,12 @@ from porousmedialab.plotting_mixins import BatchPlottingMixin
 class Batch(BatchPlottingMixin, Lab):
     """Independent reaction cells with no spatial transport."""
 
+    _stream_time_species = True
+
     def __init__(self, tend, dt, ode_method='scipy', *, N=1, tstart=0,
                  rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
                  scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096,
-                 negative_policy='clip', negative_tol=None):
+                 negative_policy='clip', negative_tol=None, streaming=False):
         """Initialize a closed reactor without spatial transport.
 
         Args:
@@ -44,7 +46,8 @@ class Batch(BatchPlottingMixin, Lab):
                          scipy_method=scipy_method,
                          non_negative_rates=non_negative_rates,
                          ode_max_substeps=ode_max_substeps,
-                         negative_policy=negative_policy, negative_tol=negative_tol)
+                         negative_policy=negative_policy, negative_tol=negative_tol,
+                         streaming=streaming)
         self.N = _positive_int(N, 'N')
         self.ode_method = ode_method
         if ode_method == 'scipy_sequential':
@@ -73,6 +76,7 @@ class Batch(BatchPlottingMixin, Lab):
             if init_conc.dtype.kind not in 'iuf' or init_conc.shape not in ((), (self.N,)):
                 raise ValueError(f"{expected}, got shape {init_conc.shape} and dtype {init_conc.dtype}")
         self._register_species(name, init_conc, signed, policy)
+        self._remember_seed(name)
 
     def _register_species(self, name, init_conc, allow_negative, negative_policy=None):
         self.species[name] = DotDict({})
@@ -84,12 +88,15 @@ class Batch(BatchPlottingMixin, Lab):
         self.species[name]['concentration'][:, 0] = self.species[name][
             'init_conc']
         self.profiles[name] = self.species[name]['concentration'][:, 0]
+        if self.streaming:
+            self.species[name]['concentration'][:, 1] = self.profiles[name]
         self.species[name]['int_transport'] = False
         self.species[name]['allow_negative'] = allow_negative
         self.species[name]['negative_policy'] = negative_policy
         self.dcdt[name] = '0'
 
     def pre_run_methods(self):
+        self._assert_setup()
         if self.N > 1:
             for name, profile in self.profiles.items():
                 if not np.isfinite(profile).all():
@@ -102,8 +109,12 @@ class Batch(BatchPlottingMixin, Lab):
         Args:
             i (TYPE): Description
         """
+        self._require_history("integrate_one_timestep")
         if i == 1:
             self.pre_run_methods()
+        self._operators(i, first=(i == 1))
+
+    def _operators(self, i, first):
         if self.ode_method == 'scipy':
             self.reactions_integrate_vectorized(i)
         elif self.ode_method == 'scipy_sequential':
@@ -119,12 +130,15 @@ class Batch(BatchPlottingMixin, Lab):
 
     def add_time_variable(self):
         """Refresh the internal TIME species used by time-dependent expressions."""
+        self._assert_setup()
+        self._require_initialization_stage('add_time_variable')
         self.species.pop('TIME', None)
         self._register_species('TIME', self.time[0], allow_negative=True)
         self.dcdt['TIME'] = '1'
 
     def reconstruct_rates(self):
         """Reconstruct rates with TIME taken from the model time grid."""
+        self._require_history("reconstruct_rates")
         if 'TIME' in self.species:
             # A manually stepped run still owns its TIME history.
             return super().reconstruct_rates()
@@ -139,6 +153,8 @@ class Batch(BatchPlottingMixin, Lab):
         """creates an object of acid-base system stores it as instance variable
         creates variable 'pH' with initial pH=7.
         """
+        self._assert_setup()
+        self._require_initialization_stage('create_acid_base_system')
         self.species.pop('pH', None)
         self.add_species(name='pH', init_conc=7)
         self.species['pH']['_signed_state'] = True

@@ -15,7 +15,8 @@ column = Column(length=25, dx=0.2, tend=1, dt=0.001, w=0.2)
 - `dx` (float): Grid spacing (mesh size)
 - `tstart` (float): Start time of simulation (default `0`)
 - `tend` (float): End time of simulation
-- `dt` (float): Timestep
+- `dt` (float): Timestep, or nominal width in streaming mode
+- `streaming` (bool): Keep a two-slot window for caller-controlled time steps (default `False`).
 - `w` (float): Default advection velocity (burial rate)
 - `ode_method` (str): Reaction solver. Options are `'scipy'` (default),
   `'scipy_sequential'`, `'batched_stiff'`, `'rk4'` and `'butcher5'`.
@@ -62,7 +63,7 @@ column.add_species(
 **Parameters:**
 - `theta` (float or array): Porosity for dissolved species, (1-porosity) for solids
 - `name` (str): Species identifier
-- `D` (float): Effective diffusion coefficient
+- `D` (float or length-`N` array): Positive effective diffusivity at the grid nodes
 - `init_conc` (float or array): Initial concentration profile
 - `bc_top_value`, `bc_bot_value`: Boundary values
 - `bc_top_type`, `bc_bot_type`: See the boundary types below.
@@ -228,6 +229,90 @@ through a diagnostic, use a rate such as `kL * (CO2 - CO2sat)` on DIC.
 ```python
 column.solve(verbose=True)
 ```
+
+## Streaming time steps
+
+Choose `streaming=True` to advance a column from a coupled driver. Pass a
+positive finite width in model time units to each `step(dt)`. The model starts
+at `tstart`, and `tend` is metadata. `current_time` and `step_index` advance
+when the step commits. The constructor's `dt` stays available as the nominal
+width.
+
+```python
+import numpy as np
+from porousmedialab import Column
+
+column = Column(length=4, dx=0.1, tend=1, dt=0.01, streaming=True)
+column.add_species(theta=0.8, name="A", D=0.02 + 0.01 * column.x,
+                   init_conc=1, bc_top_value=1, bc_top_type="dirichlet",
+                   bc_bot_value=0, bc_bot_type="flux")
+column.change_boundary_conditions("A", None, 1.2, "dirichlet", 0, "flux")
+checkpoint = column.get_state()
+reports = [column.step(0.01)]
+if reports[0].top_flux["A"] < -0.0082:
+    column.set_state(checkpoint)
+    reports = [column.step(0.005), column.step(0.005)]
+
+column.update_diffusion("A", np.full(column.N, 0.03))
+```
+
+`StepReport` holds the start and end inventories and time-integrated exchanges
+for each registered physical species. Amounts are in concentration times length
+per unit bulk area, with outward flux positive at each boundary. Use
+`top_flux - top_advective` or `bottom_flux - bottom_advective` for the
+diffusive exchange including Dirichlet re-pins. For each species the discrete
+balance, to round-off and the residual of the transport solve, is
+
+```text
+inventory_end - inventory_start = -top_flux - bottom_flux - nonlocal_
+                                 + reaction_amounts + clamp_amounts
+                                 + henry_amounts + acid_base_amounts
+```
+
+`nonlocal_` is zero in this release. `reaction_amounts` use the solver
+endpoint before clipping or re-pinning. `clamp_amounts` include all endpoint
+projections. `clamp_count`, `clamp_counts` and `reaction_solver_stats` report
+work within the step. The two latter fields include the step-local maxima.
+The report and its mappings are read-only.
+
+`get_state()` captures a `StepState` for replay in the same version on a
+compatible streaming model. Capture it after applying the inputs for the next
+step. Restoring it reinstates profiles, clock, equilibrium bindings and
+telemetry. Keep the inputs for the retried step, including boundary values,
+constants, diffusivity and solver options, consistent with the checkpoint.
+A failed `step()` automatically restores the preceding committed state.
+
+Read `column.state` for independent copies of the live physical profiles and
+pass a mapping with the same species keys and one length-`N` array per species
+to `set_state(mapping)`. This import refreshes chemistry diagnostics on warm
+models, and the next step takes its starting inventory from the imported
+profiles. `reset()` restores the setup seeds and allows changes to the model
+structure. Use `inventory(..., -1)`, `boundary_flux(..., -1)` and the flux
+estimators at index `-1` for current results. The last boundary rate uses the
+actual width of the committed step. Save reports externally for a longer
+history. Indexed integration, `solve()`, rate reconstruction, HDF5 export
+and `ColumnWaterFlow` require history mode.
+
+Pass `None` or the next logical step index to `change_boundary_conditions`
+to change inputs for the next step. Use index `0` during setup to update initial
+Dirichlet pins and reset seeds. Each transported species retains up to eight
+LU factorizations by step width and canonical boundary kinds. Boundary values
+reuse factors. Changing `theta`, `w`, or `D` retires that species' factors.
+
+## Depth-dependent diffusion
+
+Supply one effective diffusivity per node, such as a molecular diffusivity
+adjusted for local tortuosity plus a mixing diffusivity. The finite-volume
+operator takes the harmonic mean of the neighbouring products `theta * D`.
+This preserves a single conservative flux through interfaces where both
+properties jump. Scalar and uniform-array diffusivities use the same
+arithmetic. The flux estimators use the local endpoint value of `D`.
+
+Call `update_diffusion(name, D)` between steps. It keeps concentrations and
+recorded exchanges intact and stores an independent copy of an array input.
+In streaming mode the next call to `step()` factors the updated operator for
+its width. History mode rebuilds the operator immediately. A positive
+prescribed diffusive flux at the bottom still points upward into the column.
 
 ## Accessing Results
 

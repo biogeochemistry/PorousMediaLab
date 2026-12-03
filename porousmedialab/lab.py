@@ -3,11 +3,15 @@
 
 from collections import ChainMap
 from collections.abc import Mapping
+from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from inspect import currentframe
 import keyword
+from math import isfinite, isnan
 from numbers import Real
 import time
+from types import MappingProxyType
 import warnings
 
 import numpy as np
@@ -66,7 +70,7 @@ class ClampCount:
     """Snapshot of reaction endpoint corrections since the last reset."""
 
     total: int = 0
-    by_species: dict = field(default_factory=dict)
+    by_species: Mapping[str, int] = field(default_factory=dict)
     beyond_tolerance: int = 0
     max_correction: float = 0.0
     floor_lifts: int = 0
@@ -85,6 +89,223 @@ class _ClampTally:
         return ClampCount(total=sum(self.by_species.values()), by_species=self.by_species.copy(),
                           beyond_tolerance=self.beyond_tolerance, max_correction=self.max_correction,
                           floor_lifts=self.floor_lifts, ceiling_clips=self.ceiling_clips)
+
+
+@dataclass(frozen=True, eq=False)
+class StepReport:
+    """Inventory and time-integrated exchanges for one committed step."""
+
+    t0: float
+    t1: float
+    dt: float
+    step_index: int
+    inventory_start: Mapping[str, float | np.ndarray]
+    inventory_end: Mapping[str, float | np.ndarray]
+    top_flux: Mapping[str, float]
+    top_advective: Mapping[str, float]
+    bottom_flux: Mapping[str, float]
+    bottom_advective: Mapping[str, float]
+    nonlocal_: Mapping[str, float]
+    reaction_amounts: Mapping[str, float | np.ndarray]
+    clamp_amounts: Mapping[str, float | np.ndarray]
+    henry_amounts: Mapping[str, float | np.ndarray]
+    acid_base_amounts: Mapping[str, float | np.ndarray]
+    clamp_count: int
+    clamp_counts: ClampCount
+    reaction_solver_stats: rosenbrock.ReactionSolverStats | None
+
+
+@dataclass(frozen=True, eq=False)
+class StepState:
+    """Picklable checkpoint for a compatible streaming model in this version."""
+
+    schema: tuple
+    current_time: float
+    step_index: int
+    slot_times: np.ndarray
+    last_width: float
+    started: bool
+    acid_base_ready: bool
+    profiles: dict
+    species_slots: dict
+    diagnostic_slots: dict
+    estimated_rates: dict
+    bindings: dict
+    ph_state: tuple
+    reaction_solver_stats: rosenbrock.ReactionSolverStats | None
+    clamp_counts: ClampCount | None
+    boundary: dict
+
+
+_SLOT_FIELDS = ('concentration', 'rates', 'alpha')
+_STREAM_STRUCTURE_ERROR = "streaming model structure changed. Call reset() before stepping"
+
+
+def _copy_slots(entries):
+    return {name: {key: entry[key].copy() for key in _SLOT_FIELDS if key in entry}
+            for name, entry in entries.items()}
+
+
+def _matches_array(row, shape):
+    return (isinstance(row, np.ndarray) and row.shape == shape
+            and row.dtype == np.float64 and np.isfinite(row).all())
+
+
+def _matches_arrays(values, names, shape):
+    return (isinstance(values, Mapping) and values.keys() == set(names)
+            and all(_matches_array(row, shape) for row in values.values()))
+
+
+def _matches_slots(slots, fields, shape):
+    return (isinstance(slots, Mapping) and slots.keys() == fields.keys()
+            and all(_matches_arrays(slots[name], keys, shape) for name, keys in fields.items()))
+
+
+def _matches_boundary_window(window):
+    if not isinstance(window, tuple) or len(window) != 2:
+        return False
+    history, pending = window
+    return (isinstance(history, tuple) and len(history) == 4
+            and all(_matches_boundary_values(row, 2) for row in history)
+            and _matches_boundary_values(pending, 4))
+
+
+def _matches_boundary_values(values, size):
+    return (isinstance(values, tuple) and len(values) == size
+            and all(_checkpoint_real(value) for value in values))
+
+
+def _checkpoint_real(value, *, allow_nan=False):
+    try:
+        value = _clock_time(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return isfinite(value) or (allow_nan and isnan(value))
+
+
+def _write_slots(entries, slots):
+    for name, fields in slots.items():
+        for key, values in fields.items():
+            entries[name][key][:] = values
+
+
+def _streaming_grid(tstart, tend):
+    message = "streaming requires finite tstart and tend with tend >= tstart"
+    try:
+        start, end = (_clock_time(value) for value in (tstart, tend))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(message) from None
+    if not -np.inf < start <= end < np.inf:
+        raise ValueError(message)
+    return np.array([start, start])
+
+
+def _clock_time(value):
+    if not isinstance(value, Real) or isinstance(value, (bool, np.timedelta64)):
+        raise ValueError
+    return float(value)
+
+
+def _merge_reaction_stats(previous, step):
+    if previous is None or step is None:
+        return previous if step is None else step
+    maxima = ('max_node_attempts', 'max_clip_correction')
+    route = ('last_route', 'last_fallback_reason')
+    fields = {name: value + getattr(previous, name)
+              for name, value in vars(step).items() if name not in (*maxima, *route)}
+    fields.update({name: max(getattr(previous, name), getattr(step, name)) for name in maxima})
+    return replace(step, **fields)
+
+
+def _merge_clamp_counts(previous, step):
+    if step is None:
+        step = previous
+    elif previous is not None:
+        counts = previous.by_species.copy()
+        for name, count in step.by_species.items():
+            counts[name] = counts.get(name, 0) + count
+        return _ClampTally(counts, previous.beyond_tolerance + step.beyond_tolerance,
+                           max(previous.max_correction, step.max_correction),
+                           previous.floor_lifts + step.floor_lifts,
+                           previous.ceiling_clips + step.ceiling_clips)
+    if step is None:
+        return None
+    return _ClampTally(dict(step.by_species), step.beyond_tolerance, step.max_correction,
+                       step.floor_lifts, step.ceiling_clips)
+
+
+def _reported_amounts(names, values):
+    if values.ndim == 1:
+        return MappingProxyType(dict(zip(names, map(float, values))))
+    amounts = {}
+    for name, row in zip(names, values):
+        row = row.copy()
+        row.flags.writeable = False
+        amounts[name] = row
+    return MappingProxyType(amounts)
+
+
+class _StepLedger:
+    def __init__(self, names, profiles, N, weights):
+        self.names = names
+        self.weights = weights
+        self.rows = {name: row for row, name in enumerate(names)}
+        self.initial = self.inventory(profiles, N)
+        shape = self.initial.shape
+        self.reaction_amounts = np.zeros(shape)
+        self.clamp_amounts = np.zeros(shape)
+        self.henry_amounts = np.zeros(shape)
+        self.acid_base_amounts = np.zeros(shape)
+
+    def inventory(self, profiles, N):
+        rows = np.asarray([profiles[name] for name in self.names]).reshape(len(self.names), N)
+        if self.weights is None:
+            return rows
+        return np.einsum('ij,ij->i', self.weights, rows)
+
+    def reaction(self, names, initial, raw, result):
+        # The generated states are appended after the registered species.
+        count = len(self.names)
+        if names[:count] != self.names:
+            order = [names.index(name) for name in self.names]
+            initial, raw, result = initial[order], raw[order], result[order]
+        else:
+            initial, raw, result = initial[:count], raw[:count], result[:count]
+        self.reaction_amounts += self._reduce(raw - initial)
+        self.clamp_amounts += self._reduce(result - raw)
+
+    def equilibrium(self, label, model, i, projected):
+        amounts = getattr(self, label)
+        for name, result in projected.items():
+            row = self.rows.get(name)
+            if row is not None:
+                current = model.species[name]['concentration'][:, i]
+                change = result - current
+                amounts[row] += change if self.weights is None else self.weights[row] @ change
+
+    def _reduce(self, rows):
+        if self.weights is None:
+            return rows
+        return np.einsum('ij,ij->i', self.weights, rows)
+
+    def report(self, model, t0, width):
+        names = self.names
+        fluxes = [MappingProxyType(dict(zip(names, map(float, values))))
+                  for values in zip(*model._stream_fluxes(names))]
+        if not fluxes:
+            fluxes = [MappingProxyType({})] * 4
+        counts = model.clamp_count
+        counts = replace(counts, by_species=MappingProxyType(counts.by_species))
+        return StepReport(
+            t0, float(model.time[1]), width, model.step_index + 1,
+            _reported_amounts(names, self.initial),
+            _reported_amounts(names, self.inventory(model.profiles, model.N)),
+            *fluxes, MappingProxyType(dict.fromkeys(names, 0.0)),
+            _reported_amounts(names, self.reaction_amounts),
+            _reported_amounts(names, self.clamp_amounts),
+            _reported_amounts(names, self.henry_amounts),
+            _reported_amounts(names, self.acid_base_amounts),
+            counts.total, counts, model.reaction_solver_stats)
 
 
 def _positive_finite(value, name):
@@ -155,11 +376,19 @@ class Lab:
     _acid_base_ready = False
     _acid_base_binding_ids = ()
     _constants_changed_in_run = False
+    _streaming = False
+    _stream_time_species = False
+    _stream_started = False
+    _stream_initializing = False
+    _step_active = False
+    _step_ledger = None
+    _step_index = 0
+    _last_step_width = 0.0
 
     def __init__(self, tend, dt, tstart=0, *, rtol=desolver._SCIPY_RTOL,
                  atol=desolver._SCIPY_ATOL, scipy_method='LSODA',
                  non_negative_rates=True, ode_max_substeps=4096,
-                 negative_policy='clip', negative_tol=None):
+                 negative_policy='clip', negative_tol=None, streaming=False):
         """ init function
 
         initialize the lab class
@@ -187,9 +416,7 @@ class Lab:
                 units. None uses the solver tolerances and the species scale.
         """
 
-        self.tend = tend
-        self.dt = dt
-        self.time = build_regular_grid(tstart, tend, dt, "time")
+        self._init_time(tstart, tend, dt, streaming)
         self.species = DotDict({})
         self.dynamic_functions = DotDict({})
         self.profiles = DotDict({})
@@ -213,6 +440,472 @@ class Lab:
         self.negative_tol = negative_tol
         # Default spatial resolution; subclasses (Column, Batch) override this.
         self.N = 1
+
+    def _init_time(self, tstart, tend, dt, streaming):
+        if not isinstance(streaming, (bool, np.bool_)):
+            raise ValueError(f"streaming must be True or False, got {streaming!r}")
+        self._streaming = bool(streaming)
+        self.tend = tend
+        if self.streaming:
+            self.time = _streaming_grid(tstart, tend)
+            self.dt = _positive_finite(dt, 'dt')
+            self._stream_seeds = {}
+        else:
+            self.time = build_regular_grid(tstart, tend, dt, "time")
+            self.dt = dt
+        self._stream_start = self._current_time = float(self.time[0])
+
+    @property
+    def streaming(self):
+        """Whether the model keeps a rolling window for explicit steps."""
+        return self._streaming
+
+    @property
+    def current_time(self):
+        """Time at the last committed streaming step."""
+        return self.__dict__.get('_current_time', float(self.time[0]))
+
+    @property
+    def step_index(self):
+        """Number of committed streaming steps since construction or reset."""
+        return self._step_index
+
+    def _require_history(self, operation):
+        if self.streaming:
+            message = f"{operation}() requires streaming=False"
+            if operation == 'change_concentration_profile':
+                message += ". Use set_state()"
+            raise RuntimeError(message)
+
+    def _require_step_stage(self, operation):
+        if self.streaming and not self._step_active:
+            self._require_history(operation)
+
+    def _require_initialization_stage(self, operation):
+        if not self._stream_initializing:
+            self._require_history(operation)
+
+    @contextmanager
+    def _stream_initialization(self):
+        self._stream_initializing = True
+        try:
+            yield
+        finally:
+            self._stream_initializing = False
+
+    def _require_streaming(self, operation):
+        if not self.streaming:
+            raise RuntimeError(f"{operation}() requires streaming=True")
+        if type(self) is Lab:
+            raise NotImplementedError(
+                f"{operation} must be implemented by a Lab subclass (e.g. Batch, Column)")
+
+    def _assert_setup(self):
+        if self.streaming and self._stream_started:
+            raise RuntimeError(_STREAM_STRUCTURE_ERROR)
+
+    def _remember_seed(self, name):
+        if self.streaming and name not in self._generated_stream_names():
+            self._stream_seeds[name] = self.profiles[name].copy()
+
+    def _generated_stream_names(self):
+        names = ('TIME',) if self._stream_time_species else ()
+        return names + (('pH',) if self._has_acid_base() else ())
+
+    def _physical_species(self):
+        generated = self._generated_stream_names()
+        return tuple(name for name in self.species if name not in generated)
+
+    def _component_structure(self):
+        return tuple(
+            (tuple(c['species']), c.get('total'), c.get('diagnostics'),
+             type(c['pH_object']).__name__, tuple(np.atleast_1d(c['pH_object'].charge)))
+            for c in self.acid_base_components)
+
+    def _stream_structure(self, names, *, checkpoint=False):
+        dcdt = self.dcdt.items()
+        if checkpoint:
+            physical = set(names)
+            dcdt = ((name, expr) for name, expr in dcdt if name in physical)
+        return (tuple((name, self.species[name]['int_transport']) for name in names),
+                tuple((name, str(expr)) for name, expr in self.rates.items()),
+                tuple((name, str(expr)) for name, expr in dcdt),
+                tuple((name, str(expr)) for name, expr in self.functions.items()),
+                tuple((eq['aq'], eq['gas']) for eq in self.henry_law_equations),
+                self._component_structure(), self._diagnostic_structure(),
+                self._water_diagnostic_names, self._background_charge)
+
+    def _diagnostic_structure(self):
+        return tuple((name, diagnostic.get('total'), 'alpha' in diagnostic)
+                     for name, diagnostic in self.diagnostics.items())
+
+    def _stream_schema(self):
+        return (2, type(self), self.N, self.streaming, self._generated_stream_names(),
+                self._stream_structure(self._physical_species(), checkpoint=True))
+
+    def _checkpoint_species_fields(self, started):
+        fields = {name: tuple(key for key in _SLOT_FIELDS if key in self.species[name])
+                  for name in self._physical_species()}
+        if started:
+            generated_fields = _SLOT_FIELDS if self._stream_time_species else _SLOT_FIELDS[:2]
+            fields.update(dict.fromkeys(self._generated_stream_names(), generated_fields))
+        return fields
+
+    def _valid_checkpoint_payload(self, state):
+        if not self._valid_checkpoint_phase(state):
+            return False
+        row, slots = (self.N,), (self.N, 2)
+        species = self._checkpoint_species_fields(state.started)
+        diagnostics = {name: tuple(key for key in _SLOT_FIELDS if key in diagnostic)
+                       for name, diagnostic in self.diagnostics.items()}
+        rates = self.rates if state.started else ()
+        return all((
+            _matches_arrays(state.profiles, species, row),
+            _matches_slots(state.species_slots, species, slots),
+            _matches_slots(state.diagnostic_slots, diagnostics, slots),
+            _matches_arrays(state.estimated_rates, rates, slots),
+            _matches_arrays(state.bindings, self._acid_base_bindings, row),
+            _matches_array(state.slot_times, (2,)),
+            _checkpoint_real(state.current_time),
+            state.reaction_solver_stats is None
+            or isinstance(state.reaction_solver_stats, rosenbrock.ReactionSolverStats),
+            state.clamp_counts is None or (isinstance(state.clamp_counts, ClampCount)
+                                          and isinstance(state.clamp_counts.by_species, Mapping)),
+            self._valid_checkpoint_ph(state.ph_state, state.acid_base_ready),
+            self._valid_checkpoint_boundary(state.boundary, species),
+        ))
+
+    def _valid_checkpoint_phase(self, state):
+        return (type(state.started) is bool and type(state.acid_base_ready) is bool
+                and state.acid_base_ready == (state.started and self._has_acid_base())
+                and type(state.step_index) is int
+                and (state.step_index > 0 if state.started else state.step_index == 0)
+                and _checkpoint_real(state.last_width)
+                and (state.last_width > 0 if state.started else state.last_width == 0))
+
+    def _valid_checkpoint_ph(self, saved, ready):
+        if not isinstance(saved, tuple) or len(saved) != 3:
+            return False
+        pH, solution, concentrations = saved
+        return all((
+            pH is None or _checkpoint_real(pH),
+            solution is None or (isinstance(solution, Mapping) and _matches_array(solution.get('x'), (1,))),
+            isinstance(concentrations, tuple) and len(concentrations) == len(self.acid_base_components)
+            and all(_checkpoint_real(value, allow_nan=not ready) for value in concentrations),
+        ))
+
+    def _valid_checkpoint_boundary(self, boundary, species):
+        # Column records a window for every species, including generated pH.
+        names = {name for name in species
+                 if '_boundary_history' in self.species.get(name, {})
+                 or (name == 'pH' and not self._stream_time_species and self._has_acid_base())}
+        return (isinstance(boundary, Mapping) and boundary.keys() == names
+                and all(_matches_boundary_window(window) for window in boundary.values()))
+
+    def _stream_snapshot(self, schema=(), *, copy_ph=False):
+        system = self.acid_base_system
+        solution = getattr(system, 'pHsolution', None)
+        if copy_ph:
+            solution = deepcopy(solution)
+        ph_state = (getattr(system, 'pH', None), solution,
+                    tuple(c['pH_object'].conc for c in self.acid_base_components))
+        boundary = {name: (tuple(tuple(side) for side in sp['_boundary_history']),
+                           tuple(sp['_boundary_pending']))
+                    for name, sp in self.species.items() if '_boundary_history' in sp}
+        tally = self._clamp_tally
+        return StepState(
+            schema, self.current_time, self.step_index, self.time.copy(), self._last_step_width,
+            self._stream_started, self._acid_base_ready,
+            {name: profile.copy() for name, profile in self.profiles.items()},
+            _copy_slots(self.species), _copy_slots(self.diagnostics),
+            {name: rate.copy() for name, rate in self.estimated_rates.items()},
+            {name: value.copy() for name, value in self._acid_base_bindings.items()},
+            ph_state, self._reaction_solver_stats, None if tally is None else tally.snapshot(), boundary)
+
+    def get_state(self) -> StepState:
+        """Capture a checkpoint without advancing the model."""
+        self._require_streaming('get_state')
+        return self._stream_snapshot(self._stream_schema(), copy_ph=True)
+
+    @property
+    def state(self) -> dict[str, np.ndarray]:
+        """Return independent float64 copies of the live physical profiles."""
+        self._require_streaming('state')
+        return {name: self.profiles[name].copy() for name in self._physical_species()}
+
+    def set_state(self, state: StepState | Mapping) -> None:
+        """Restore a checkpoint or replace the live physical profiles."""
+        self._require_streaming('set_state')
+        if isinstance(state, StepState):
+            self._restore_checkpoint(state)
+        elif isinstance(state, Mapping):
+            self._import_profiles(state)
+        else:
+            raise TypeError("state must be a StepState or a mapping of species profiles")
+
+    @contextmanager
+    def _stream_transaction(self):
+        saved = self._stream_snapshot()
+        original_system = self.acid_base_system
+        original_species = self.species.copy()
+        original_dcdt = self.dcdt.copy()
+        original_functions = self.dynamic_functions.copy()
+        original_profiles = self.profiles.copy()
+        original_rates = self.estimated_rates.copy()
+        fingerprint = self.__dict__.get('_stream_fingerprint')
+        changed = self._constants_changed_in_run
+        try:
+            yield saved
+        except BaseException:
+            self.species.clear()
+            self.species.update(original_species)
+            self.dcdt.clear()
+            self.dcdt.update(original_dcdt)
+            self.dynamic_functions.clear()
+            self.dynamic_functions.update(original_functions)
+            self.acid_base_system = original_system
+            self._stream_fingerprint = fingerprint
+            self._constants_changed_in_run = changed
+            self._write_stream_snapshot(saved)
+            for name, values in saved.profiles.items():
+                original_profiles[name][:] = values
+            for name, values in saved.estimated_rates.items():
+                original_rates[name][:] = values
+            self.profiles.update(original_profiles)
+            self.estimated_rates.update(original_rates)
+            raise
+
+    def _write_stream_snapshot(self, state, *, copy_ph=False):
+        _write_slots(self.species, state.species_slots)
+        _write_slots(self.diagnostics, state.diagnostic_slots)
+        self.profiles.clear()
+        self.profiles.update({name: row.copy() for name, row in state.profiles.items()})
+        self.estimated_rates.clear()
+        self.estimated_rates.update({name: values.copy() for name, values in state.estimated_rates.items()})
+        for name, values in state.bindings.items():
+            self._acid_base_bindings[name][:] = values
+        self._restore_stream_ph(state.ph_state, copy_ph)
+        self._restore_boundary_windows(state.boundary)
+        self.time[:] = state.slot_times
+        self._current_time, self._step_index = state.current_time, state.step_index
+        self._last_step_width = state.last_width
+        self._stream_started, self._acid_base_ready = state.started, state.acid_base_ready
+        self._reaction_solver_stats = state.reaction_solver_stats
+        self._clamp_tally = _merge_clamp_counts(None, state.clamp_counts)
+
+    def _restore_stream_ph(self, saved, copy_solution):
+        pH, solution, concentrations = saved
+        system = self.acid_base_system
+        for key, value in (('pH', pH), ('pHsolution', solution)):
+            if value is None:
+                vars(system).pop(key, None)
+            else:
+                setattr(system, key, deepcopy(value) if copy_solution else value)
+        for component, conc in zip(self.acid_base_components, concentrations):
+            component['pH_object'].conc = conc
+
+    def _restore_boundary_windows(self, boundary):
+        for name, (history, pending) in boundary.items():
+            species = self.species[name]
+            for side, values in zip(species['_boundary_history'], history):
+                side[:] = values
+            species['_boundary_pending'][:] = pending
+            if species['int_transport']:
+                species['B'] = None
+
+    def _restore_checkpoint(self, state):
+        if state.schema != self._stream_schema() or not self._valid_checkpoint_payload(state):
+            raise ValueError("state does not match this streaming model")
+        self._check_stream_structure()
+        with self._stream_transaction():
+            if state.started and not self._stream_started:
+                self._initialize_stream_structure()
+            elif self._stream_started and not state.started:
+                self.reset()
+            self._write_stream_snapshot(state, copy_ph=True)
+            if state.started:
+                self._stream_fingerprint = self._stream_structure(tuple(self.species))
+
+    def _initialize_stream_structure(self):
+        # Warm checkpoints already contain the result of initial speciation.
+        self._validate_acid_base_names()
+        with self._stream_initialization():
+            self.add_time_variable()
+            if self._has_acid_base():
+                self.create_acid_base_system()
+            self.init_rates_arrays()
+
+    def _input_profile(self, name, value):
+        message = f"state profile for {name!r} must be a finite real array of shape ({self.N},)"
+        try:
+            row = np.asarray(value)
+            if row.dtype.kind not in 'iuf' or row.shape != (self.N,):
+                raise ValueError(message)
+            with np.errstate(over='ignore', under='ignore'):
+                row = row.astype(float, copy=True)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(message) from None
+        if not np.all(np.isfinite(row)):
+            raise ValueError(message)
+        return row
+
+    def _import_profiles(self, mapping):
+        names = self._physical_species()
+        if set(mapping) != set(names):
+            raise ValueError("state must contain exactly the registered physical species")
+        self._check_stream_structure()
+        rows = {name: self._input_profile(name, mapping[name]) for name in names}
+        requested = self._negative_policies()
+        checked = {name: row for name, row in rows.items() if requested[name] == 'raise'}
+        slot = int(self._stream_started)
+        self._check_negative('input', slot, checked, self.profiles)
+        with self._stream_transaction():
+            for name, row in rows.items():
+                concentration = self.species[name]['concentration']
+                if slot:
+                    concentration[:, slot] = row
+                else:
+                    concentration[:, :] = row[:, None]
+                self.profiles[name] = concentration[:, slot]
+                if self.species[name]['int_transport']:
+                    self.species[name]['B'] = None
+            if self._acid_base_ready:
+                self._refresh_imported_chemistry()
+
+    def _refresh_imported_chemistry(self):
+        self._refresh_acid_base_constants()
+        pH = self.profiles['pH']
+        self.species['pH']['concentration'][:, 1] = pH
+        self._update_acid_base_diagnostics(1, pH)
+        for component in self.acid_base_components:
+            self._refresh_legacy_alpha(component, pH)
+
+    def _refresh_legacy_alpha(self, component, pH):
+        names = component['species']
+        if names and 'alpha' in self.species[names[0]]:
+            alpha = np.atleast_2d(component['pH_object'].alpha(pH))
+            for name, fraction in zip(names, alpha.T):
+                self.species[name]['alpha'][:, 1] = fraction
+
+    def _check_stream_structure(self):
+        if self._stream_started and self._stream_structure(tuple(self.species)) != self._stream_fingerprint:
+            raise RuntimeError(_STREAM_STRUCTURE_ERROR)
+
+    def step(self, dt) -> StepReport:
+        """Advance by a positive finite width and report all discrete exchanges."""
+        self._require_streaming('step')
+        if self._step_active:
+            raise RuntimeError("step() is already in progress")
+        width = _positive_finite(dt, 'dt')
+        t0 = self.current_time
+        t1 = float(t0 + width)
+        if not t0 < t1 < np.inf:
+            raise ValueError("dt must advance time to a finite value")
+        self._check_stream_width(width)
+        self._check_stream_structure()
+        return self._run_stream_step(t0, t1, width)
+
+    def _run_stream_step(self, t0, t1, width):
+        nominal = self.dt
+        with self._stream_transaction() as saved:
+            self._step_active = True
+            try:
+                self.time[:] = t0, t1
+                self.dt = width
+                self._reaction_solver_stats = self._clamp_tally = None
+                with np.errstate(invalid='raise'):
+                    report = self._advance_stream_step(t0, width)
+                self._commit_stream_step(saved, report)
+                return report
+            except FloatingPointError as error:
+                raise NumericalInstabilityError(
+                    "Numerical instability. Adjust dt and dx manually.") from error
+            finally:
+                self.dt = nominal
+                self._step_active = False
+                self._step_ledger = None
+
+    def _advance_stream_step(self, t0, width):
+        first = not self._stream_started
+        names = self._physical_species()
+        self._step_ledger = _StepLedger(names, self.profiles, self.N, self._step_weights(names))
+        for name, profile in self.profiles.items():
+            self.species[name]['concentration'][:, 0] = profile
+        if first:
+            self.pre_run_methods()
+            self._stream_fingerprint = self._stream_structure(tuple(self.species))
+        self._prepare_stream_transport(width, first)
+        self._operators(1, first)
+        return self._step_ledger.report(self, t0, width)
+
+    def _commit_stream_step(self, saved, report):
+        self._commit_stream_transport()
+        for entries in (self.species, self.diagnostics):
+            for entry in entries.values():
+                for field in _SLOT_FIELDS:
+                    if field in entry:
+                        entry[field][:, 0] = entry[field][:, 1]
+        self._current_time, self._step_index = report.t1, report.step_index
+        self._last_step_width, self._stream_started = report.dt, True
+        self._reaction_solver_stats = _merge_reaction_stats(
+            saved.reaction_solver_stats, self._reaction_solver_stats)
+        tally = self._clamp_tally
+        self._clamp_tally = _merge_clamp_counts(
+            saved.clamp_counts, None if tally is None else tally.snapshot())
+
+    def _check_stream_width(self, width):
+        pass
+
+    def _prepare_stream_transport(self, width, first):
+        pass
+
+    def _commit_stream_transport(self):
+        pass
+
+    def _step_weights(self, names):
+        return None
+
+    def _stream_fluxes(self, names):
+        return [(0.0, 0.0, 0.0, 0.0)] * len(names)
+
+    def _reset_streaming(self):
+        for name in self._generated_stream_names():
+            if name in self._stream_seeds:
+                continue
+            self.species.pop(name, None)
+            self.profiles.pop(name, None)
+            self.dcdt.pop(name, None)
+        for name in self.profiles.keys() - self.species.keys():
+            self.profiles.pop(name)
+        for name, species in self.species.items():
+            if name not in self._stream_seeds:
+                self._remember_seed(name)
+            self._reset_species_slots(name, species)
+        self._reset_diagnostic_slots()
+        self.estimated_rates.clear()
+        self._drop_compiled()
+        self.acid_base_system = self._new_acid_base_system()
+        for component in self.acid_base_components:
+            component['pH_object'].conc = np.nan
+        self.time[:] = self._stream_start
+        self._current_time, self._step_index = self._stream_start, 0
+        self._last_step_width, self._stream_started = 0.0, False
+        self._stream_fingerprint = None
+
+    def _reset_diagnostic_slots(self):
+        for diagnostic in self.diagnostics.values():
+            for values in diagnostic.values():
+                if isinstance(values, np.ndarray):
+                    values.fill(0)
+        for values in self._acid_base_bindings.values():
+            values.fill(0)
+
+    def _reset_species_slots(self, name, species):
+        for field in _SLOT_FIELDS:
+            if field in species:
+                species[field].fill(0)
+        species['concentration'][:, :] = self._stream_seeds[name][:, None]
+        self.profiles[name] = species['concentration'][:, 0]
 
     @property
     def rtol(self):
@@ -378,6 +1071,7 @@ class Lab:
         return state
 
     def _validate_species_name(self, name):
+        self._assert_setup()
         if (not isinstance(name, str) or not name.isidentifier()
                 or keyword.iskeyword(name) or name.startswith('_')):
             raise ValueError(f"Invalid species name: {name!r}")
@@ -414,6 +1108,7 @@ class Lab:
         Contract method: implemented by spatial models (``Column``). Zero-D
         models such as ``Batch`` have no transport and do not call this.
         """
+        self._require_history("transport_integrate")
         raise NotImplementedError(
             "transport_integrate is only defined for spatial models (e.g. Column)"
         )
@@ -424,6 +1119,7 @@ class Lab:
         Contract method: each concrete model (``Batch``, ``Column``) defines its
         own transport/reaction/equilibrium ordering.
         """
+        self._require_history("integrate_one_timestep")
         raise NotImplementedError(
             "integrate_one_timestep must be implemented by a Lab subclass "
             "(e.g. Batch, Column)"
@@ -473,6 +1169,7 @@ class Lab:
         """concentrations and rate profiles in the
         hdf5 files
         """
+        self._require_history("save_results_in_hdf5")
         self.reconstruct_rates()
         concentrations = {k: v['concentration'] for k, v in self.species.items()}
 
@@ -493,6 +1190,7 @@ class Lab:
             with estimation of computational time etc.
         """
 
+        self._require_history("solve")
         self.reset()
         try:
             with np.errstate(invalid='raise'):
@@ -539,6 +1237,7 @@ class Lab:
 
     def henry_equilibrium_integrate(self, i):
         """Partition the stored concentrations and refresh transport inputs."""
+        self._require_step_stage('henry_equilibrium_integrate')
         projected = {}
         for eq in self.henry_law_equations:
             aq, gas = eq['aq'], eq['gas']
@@ -549,6 +1248,8 @@ class Lab:
                 eq['Hcc'], theta_aq, theta_gas)
             projected[aq], projected[gas] = aq_values, gas_values
         self._check_equilibrium_negative(i, projected)
+        if self._step_ledger is not None:
+            self._step_ledger.equilibrium("henry_amounts", self, i, projected)
         for name, values in projected.items():
             self._write_equilibrium_profile(i, name, values)
 
@@ -642,6 +1343,7 @@ class Lab:
 
     def acid_base_solve_ph(self, i):
         """Solve charge balance at every node and keep the last node's diagnostics."""
+        self._require_step_stage('acid_base_solve_ph')
         pH = self._acid_base_ph_profile(i)
         self._check_equilibrium_negative(i, {'pH': pH})
         self._write_equilibrium_profile(i, 'pH', pH)
@@ -665,6 +1367,7 @@ class Lab:
                 sorbed phase per volume of water. None means equal volumes.
                 Zero represents no gas or sorbed phase volume.
         """
+        self._assert_setup()
         self._validate_henry_diagnostics(aq, gas)
         equilibriumsolver._checked(Hcc, "Henry's constant")
         equation = {'aq': aq, 'gas': gas, 'Hcc': Hcc}
@@ -694,6 +1397,7 @@ class Lab:
 
     def add_ion(self, name, charge, *, read_only=False):
         """Register a nondissociating ion, optionally reading it without redistribution."""
+        self._assert_setup()
         ion = phcalc.Neutral(charge=charge, conc=np.nan)
         component = {'species': [name], 'pH_object': ion}
         if read_only:
@@ -728,6 +1432,7 @@ class Lab:
         With a registered total, the names identify diagnostics. Otherwise
         equilibrium redistributes the concentrations of the named species.
         """
+        self._assert_setup()
         acid = self._validated_acid(species, pKa, charge)
         if total is None:
             self._validate_legacy_acid_base_names(species)
@@ -778,6 +1483,7 @@ class Lab:
 
     def add_water_diagnostics(self, hydrogen='H', hydroxide='OH'):
         """Expose hydrogen and hydroxide concentrations in model units."""
+        self._assert_setup()
         if any(self._water_diagnostic_names):
             raise ValueError("Water diagnostics are already registered.")
         names = [name for name in (hydrogen, hydroxide) if name is not None]
@@ -995,6 +1701,7 @@ class Lab:
             i {int} -- step in time
         """
 
+        self._require_step_stage('acid_base_equilibrium_solve')
         if 'raise' in self._negative_policies().values():
             self._commit_acid_base_projection(i, self._acid_base_ph_profile(i), write_ph=True)
         else:
@@ -1003,6 +1710,7 @@ class Lab:
 
     def acid_base_update_concentrations(self, i):
         """Redistribute component totals using the pH already stored at step i."""
+        self._require_step_stage('acid_base_update_concentrations')
         self._commit_acid_base_projection(i, self.species['pH']['concentration'][:, i])
 
     def _commit_acid_base_projection(self, i, pH, *, write_ph=False):
@@ -1012,6 +1720,8 @@ class Lab:
             if len(component['species']):
                 self._project_acid_base_species(i, pH, component, projected, fractions)
         self._check_equilibrium_negative(i, projected)
+        if self._step_ledger is not None:
+            self._step_ledger.equilibrium("acid_base_amounts", self, i, projected)
         for name, values in projected.items():
             self._write_equilibrium_profile(i, name, values)
         for name, fraction in fractions.items():
@@ -1079,6 +1789,7 @@ class Lab:
         """allocates zero matrices for rates
         """
 
+        self._require_initialization_stage('init_rates_arrays')
         for rate in self.rates:
             self.estimated_rates[rate] = np.zeros((self.N, self.time.size))
 
@@ -1131,8 +1842,7 @@ class Lab:
         return self.atol + self.rtol * scale
 
     def _negative_error(self, stage, i, name, node, value, tolerance, entries):
-        i = int(i)
-        time = float(self.time[i])
+        i, time = self._negative_cursor(i)
         x = self._negative_node_location(node)
         noun = 'entry' if entries == 1 else 'entries'
         message = (f"{name!r} = {value:.6g} at node {node}{x} in the {stage} stage of step {i} "
@@ -1142,6 +1852,13 @@ class Lab:
         return NegativeConcentrationError(message, species=name, node=node, value=value,
                                           stage=stage, time_index=i, time=time,
                                           tolerance=tolerance, entries=entries)
+
+    def _negative_cursor(self, i):
+        if self._step_active:
+            return self.step_index + 1, float(self.time[1])
+        if self.streaming:
+            return self.step_index, self.current_time
+        return int(i), float(self.time[int(i)])
 
     def _negative_node_location(self, node):
         return ''
@@ -1285,6 +2002,8 @@ class Lab:
         self._reaction_solver_stats = None
         self._clamp_tally = None
         self._acid_base_ready = False
+        if self.streaming:
+            self._reset_streaming()
         shape = (self.N, self.time.size)
         for element, species in self.species.items():
             self.profiles[element] = species['concentration'][:, 0]
@@ -1298,15 +2017,18 @@ class Lab:
         initiates acid-base system and creates dynamic functions (strings of ODE)
         for reaction solver
         """
+        self._assert_setup()
+        self._require_step_stage('pre_run_methods')
         self._check_initial_negative()
         self._constants_changed_in_run = False
         self._validate_acid_base_names()
-        self.add_time_variable()
-        if self._has_acid_base():
-            self.create_acid_base_system()
-            self.acid_base_equilibrium_solve(0)
-        self.create_dynamic_functions()
-        self.init_rates_arrays()
+        with self._stream_initialization():
+            self.add_time_variable()
+            if self._has_acid_base():
+                self.create_acid_base_system()
+                self.acid_base_equilibrium_solve(0)
+            self.create_dynamic_functions()
+            self.init_rates_arrays()
         self._acid_base_ready = self._has_acid_base()
 
     def change_concentration_profile(self, element, i, new_profile):
@@ -1318,6 +2040,7 @@ class Lab:
             new_profile {np.array} -- vector of new concetrations
         """
 
+        self._require_history("change_concentration_profile")
         species = self.species[element]
         if self._negative_policies()[element] == 'raise':
             candidate = np.broadcast_to(np.asarray(new_profile, dtype=float), (self.N,))
@@ -1345,6 +2068,7 @@ class Lab:
             self.update_matrices_due_to_bc(element, i)
 
     def reactions_integrate(self, i):
+        self._require_step_stage('reactions_integrate')
         C_new, rates_per_elem, rates_per_rate = desolver.ode_integrate(
             self.profiles,
             self.dcdt,
@@ -1356,8 +2080,11 @@ class Lab:
             non_negative_rates=self.non_negative_rates)
         policies = self._negative_policies()
         names = tuple(policies)
-        self._commit_negative_policy(i, names, np.asarray([C_new[name] for name in names]),
-                                     floor=0.0, policies=policies)
+        raw = np.asarray([C_new[name] for name in names])
+        self._commit_negative_policy(i, names, raw, floor=0.0, policies=policies)
+        if self._step_ledger is not None:
+            lower = np.array([0.0 if policies[name] == 'clip' else -np.inf for name in names])
+            self._record_stream_reaction(names, raw, np.maximum(raw, lower[:, None]))
 
         # init_rates_arrays() (run in pre_run_methods before the first
         # integration) pre-allocates estimated_rates for every rate, so these
@@ -1383,6 +2110,7 @@ class Lab:
             i {int} -- step in time
         """
 
+        self._require_step_stage('reactions_integrate_scipy')
         species_names = list(self.species)
         yinit = np.empty(len(species_names))
         result = np.empty((len(species_names), self.N))
@@ -1408,6 +2136,8 @@ class Lab:
         raw = result
         result = self._clip_reaction_concentrations(species_names, raw)
         self._commit_negative_policy(i, species_names, raw)
+        if self._step_ledger is not None:
+            self._record_stream_reaction(species_names, raw, result)
         for idx, element in enumerate(species_names):
             self.species[element]['concentration'][:, i] = result[idx]
             self.profiles[element] = self.species[element]['concentration'][:, i]
@@ -1426,6 +2156,7 @@ class Lab:
         Arguments:
             i: step in time
         """
+        self._require_step_stage('reactions_integrate_vectorized')
         dydt = self._legacy_reaction_function('dydt_vectorized', self._compile_vectorized_function)
         dydt.__globals__['_pml_constants'].update(
             desolver._runtime_constant_values(self._expression_constants()))
@@ -1441,6 +2172,8 @@ class Lab:
         raw = result_flat.reshape(self.N, -1).T
         result = self._clip_reaction_concentrations(species_names, raw)
         self._commit_negative_policy(i, species_names, raw)
+        if self._step_ledger is not None:
+            self._record_stream_reaction(species_names, raw, result)
 
         # Update species dictionaries with new concentrations
         for idx, name in enumerate(species_names):
@@ -1510,6 +2243,7 @@ class Lab:
 
     def reactions_integrate_batched(self, i):
         """Advance all reaction nodes, then clip and commit the complete result."""
+        self._require_step_stage('reactions_integrate_batched')
         names = tuple(self.species)
         initial = np.asarray([self.profiles[name] for name in names], dtype=float)
         initial = initial.reshape(len(names), self.N)
@@ -1517,10 +2251,16 @@ class Lab:
         result = self._clip_reaction_concentrations(names, raw)
         self._commit_negative_policy(i, names, raw)
         self._record_reaction_stats(work, route, reason, raw, result)
+        if self._step_ledger is not None:
+            self._step_ledger.reaction(names, initial, raw, result)
         for idx, name in enumerate(names):
             self.species[name]['concentration'][:, i] = result[idx]
             self.profiles[name] = result[idx]
             self._refresh_transport_after_reaction(name, i)
+
+    def _record_stream_reaction(self, names, raw, result):
+        initial = np.asarray([self.profiles[name] for name in names])
+        self._step_ledger.reaction(tuple(names), initial, raw, result)
 
     def _reaction_bandwidth(self):
         """Half-bandwidth of the point-major reaction Jacobian.
@@ -1598,6 +2338,7 @@ class Lab:
 
     def reconstruct_rates(self):
         """Evaluate reaction rates and concentration changes after a run."""
+        self._require_history("reconstruct_rates")
         if self._constants_changed_in_run:
             warnings.warn("reconstruct_rates() uses the current constants at every stored time. "
                           "Historical constants from set_constants() are unavailable.",
