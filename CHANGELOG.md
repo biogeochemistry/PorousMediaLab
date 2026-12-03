@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.7.0] - 2026-12-03
+
+### Added
+- `Batch(N=...)` simulates independent reaction cells with per-cell profiles,
+  equilibrium, and zero-based cell selection in plots and calibration. (#109)
+- `Lab.set_constants()` atomically updates scalar, per-cell, and acid-base
+  constants between integration steps. (#109)
+
+### Fixed
+- Constant changes between manual steps take effect on both SciPy reaction
+  routes. Deep-copied SciPy models use their own constant arrays. (#109)
+
+### Changed
+- Lab-generated legacy reaction source reads numeric constants at runtime.
+  Rate reconstruction warns when it uses current constants for a run with
+  constant updates. (#109)
+
 ## [4.6.0] - 2026-12-03
 
 ### Added

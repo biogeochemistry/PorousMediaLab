@@ -2,6 +2,7 @@
 """
 
 from collections import ChainMap
+from collections.abc import Mapping
 from dataclasses import replace
 from inspect import currentframe
 import keyword
@@ -29,6 +30,7 @@ _LEGACY_ODE_FUNCTION_KEYS = ('dydt_str', 'dydt', 'solver', 'depth_constants',
                              'dydt_vectorized_str', 'dydt_vectorized')
 _BATCHED_FUNCTION_KEYS = ('batched_stiff', 'batched_stiff_fallback')
 _ODE_FUNCTION_KEYS = _LEGACY_ODE_FUNCTION_KEYS + _BATCHED_FUNCTION_KEYS
+_ACID_BASE_CONSTANT_KEYS = frozenset(('pKa', 'pKw', 'conc_to_molar'))
 
 
 def _reaction_warning_stacklevel():
@@ -54,6 +56,13 @@ def _positive_finite(value, name):
         if 0 < tolerance < np.inf:
             return tolerance
     raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+
+
+def _positive_int(value, name):
+    if (not isinstance(value, (int, np.integer))
+            or isinstance(value, (bool, np.timedelta64)) or value <= 0):
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return int(value)
 
 
 def _is_zero_dcdt(expression):
@@ -101,6 +110,7 @@ class Lab:
     _background_charge = None
     _acid_base_ready = False
     _acid_base_binding_ids = ()
+    _constants_changed_in_run = False
 
     def __init__(self, tend, dt, tstart=0, *, rtol=desolver._SCIPY_RTOL,
                  atol=desolver._SCIPY_ATOL, scipy_method='LSODA',
@@ -193,10 +203,7 @@ class Lab:
 
     @ode_max_substeps.setter
     def ode_max_substeps(self, value):
-        if (not isinstance(value, (int, np.integer))
-                or isinstance(value, (bool, np.timedelta64)) or value <= 0):
-            raise ValueError(f"ode_max_substeps must be a positive integer, got {value!r}")
-        self._ode_max_substeps = int(value)
+        self._ode_max_substeps = _positive_int(value, 'ode_max_substeps')
 
     @property
     def reaction_solver_stats(self):
@@ -657,6 +664,109 @@ class Lab:
             self._add_diagnostic(name)
         self._water_diagnostic_names = hydrogen, hydroxide
 
+    def set_constants(self, values=None, /, **kwargs):
+        """Atomically update existing numeric constants between integration steps.
+
+        Pass a mapping, keyword arguments, or both with disjoint keys. Each
+        value must be a finite real scalar or have shape (N,). Array inputs
+        are copied into Lab-owned storage. pKa, pKw and conc_to_molar can
+        update the acid-base system in the same call.
+        """
+        if values is not None:
+            if not isinstance(values, Mapping):
+                raise TypeError("set_constants() requires a mapping as its positional argument")
+            duplicates = values.keys() & kwargs.keys()
+            if duplicates:
+                raise TypeError(f"set_constants() got multiple values for {sorted(duplicates)}")
+            kwargs = {**values, **kwargs}
+        if not kwargs:
+            return
+
+        acid_base = self._split_constant_updates(kwargs)
+        plan = self._constant_update_plan(kwargs)
+        if acid_base:
+            self._apply_acid_base_constants(self._validate_acid_base_constants(**acid_base))
+        if plan:
+            self._apply_constant_updates(plan)
+        if '_constants_changed_in_run' in self.__dict__:
+            self._constants_changed_in_run = True
+
+    def _split_constant_updates(self, updates):
+        unknown = updates.keys() - self.constants.keys() - _ACID_BASE_CONSTANT_KEYS
+        if unknown:
+            raise KeyError(f"Unknown constants: {sorted(unknown, key=str)}")
+        acid_base = {}
+        for name in updates.keys() & _ACID_BASE_CONSTANT_KEYS:
+            if name not in self.constants:
+                acid_base[name] = updates.pop(name)
+            elif self.acid_base_components:
+                raise ValueError(f"{name!r} is both a constant and an acid-base keyword; "
+                                 "rename the constant or call set_acid_base_constants()")
+        return acid_base
+
+    def _numeric_binding(self, value):
+        if isinstance(value, np.ndarray):
+            return value.dtype.kind in 'iuf' and value.shape in ((), (1,), (self.N,))
+        return (isinstance(value, (int, float, np.integer, np.floating))
+                and not isinstance(value, (bool, np.timedelta64)))
+
+    def _constant_value(self, name, value):
+        expected = f"constant {name!r} requires a finite real scalar or shape ({self.N},) for N={self.N}"
+        try:
+            array = np.asarray(value)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"{expected}, got {type(value).__name__} with no regular shape") from error
+        if array.dtype.kind in 'iuf' and array.shape in ((), (self.N,)):
+            with np.errstate(over='ignore'):
+                normalized = np.asarray(array, dtype=np.float64)
+            if np.isfinite(normalized).all():
+                return float(normalized) if normalized.ndim == 0 else normalized
+        raise ValueError(f"{expected}, got shape {array.shape} and dtype {array.dtype}")
+
+    def _constant_update_plan(self, updates):
+        owned = self.__dict__.get('_constant_arrays', {})
+        plan = {}
+        for name, value in updates.items():
+            current = self.constants[name]
+            if not self._numeric_binding(current):
+                raise ValueError(f"constant {name!r} holds {type(current).__name__}; "
+                                 f"set_constants updates numeric constants only (scalar or shape ({self.N},))")
+            value = self._constant_value(name, value)
+            if not isinstance(value, np.ndarray):
+                plan[name] = (value, None)
+                continue
+            target = owned.get(name)
+            if target is not current or target.shape != value.shape or target.dtype != value.dtype:
+                target = None
+            if target is not None and not target.flags.writeable:
+                raise ValueError(f"Lab-owned array for constant {name!r} is read-only")
+            plan[name] = (value, target)
+
+        self._copy_constant_sources(plan)
+        return plan
+
+    @staticmethod
+    def _copy_constant_sources(plan):
+        # Prepare fresh owned arrays and capture sources that overlap any
+        # existing target before assigning to it.
+        targets = [target for _, target in plan.values() if target is not None]
+        for name, (value, target) in plan.items():
+            if isinstance(value, np.ndarray):
+                if target is None or any(np.may_share_memory(value, other) for other in targets):
+                    plan[name] = (value.copy(), target)
+
+    def _apply_constant_updates(self, plan):
+        owned = self.__dict__.setdefault('_constant_arrays', {})
+        for name, (value, target) in plan.items():
+            if target is not None:
+                target[:] = value
+            else:
+                self.constants[name] = value
+                if isinstance(value, np.ndarray):
+                    owned[name] = value
+                else:
+                    owned.pop(name, None)
+
     def _acid_constant_updates(self, pKa):
         acids = {}
         for component in self.acid_base_components:
@@ -678,19 +788,52 @@ class Lab:
         be scalar or per-node. conc_to_molar converts model units to mol/L.
         Stored history stays intact.
         """
+        plan = self._validate_acid_base_constants(pKa=pKa, pKw=pKw, conc_to_molar=conc_to_molar)
+        self._apply_acid_base_constants(plan)
+
+    def _validate_acid_base_constants(self, *, pKa=None, pKw=None, conc_to_molar=None):
         updates = self._acid_constant_updates({} if pKa is None else pKa)
         pKw = self._acid_base_pKw if pKw is None else phcalc._validate_pkw(pKw, self.N)
         scale = (self._conc_to_molar if conc_to_molar is None
                  else phcalc._validate_conc_to_molar(conc_to_molar))
-        for acid, updated in updates:
-            acid._set_constants(updated.pKa, updated.Ka)
-        self._acid_base_pKw, self._conc_to_molar = pKw, scale
-        self.acid_base_system.pKw = pKw
-        self.acid_base_system.conc_to_molar = scale
-        if self._acid_base_ready:
-            pH = self._solve_acid_base_profile(None, self.profiles['pH'], save_solution=True)
-            self.profiles['pH'] = pH
+        return updates, pKw, scale
+
+    def _apply_acid_base_constants(self, plan):
+        updates, pKw, scale = plan
+        system = self.acid_base_system
+        previous = self._acid_base_pKw, self._conc_to_molar
+        system_state = vars(system).copy()
+        component_states = [(c['pH_object'], vars(c['pH_object']).copy())
+                            for c in self.acid_base_components]
+        try:
+            for acid, updated in updates:
+                acid._set_constants(updated.pKa, updated.Ka)
+            self._acid_base_pKw, self._conc_to_molar = pKw, scale
+            system.pKw = pKw
+            system.conc_to_molar = scale
+            if self._acid_base_ready:
+                self._refresh_acid_base_constants()
+        except Exception:
+            self._acid_base_pKw, self._conc_to_molar = previous
+            for obj, state in (*component_states, (system, system_state)):
+                vars(obj).clear()
+                vars(obj).update(state)
+            raise
+
+    def _refresh_acid_base_constants(self):
+        current_ph = self.profiles['pH']
+        saved_ph = current_ph.copy()
+        bindings = self._acid_base_bindings
+        saved_bindings = {name: values.copy() for name, values in bindings.items()}
+        try:
+            pH = self._solve_acid_base_profile(None, current_ph, save_solution=True)
             self._update_acid_base_diagnostics(None, pH)
+        except Exception:
+            current_ph[:] = saved_ph
+            for name, values in saved_bindings.items():
+                bindings[name][:] = values
+            raise
+        self.profiles['pH'] = pH
 
     def background_charge_for_ph(self, pH, concentrations=None, *, i=0):
         """Calculate the background tracer concentration for a prescribed pH."""
@@ -831,9 +974,11 @@ class Lab:
             The compiled function object
         """
         constants = self._expression_constants()
-        scope = desolver.expression_namespace(constants)
+        scope = desolver.expression_namespace()
         if live_constants:
             scope['_pml_constants'] = lambda name: desolver._legacy_numpy_scalar(constants[name])
+        else:
+            scope['_pml_constants'] = desolver._runtime_constant_values(constants)
         local_vars = {}
         exec(func_str, scope, local_vars)
         return local_vars[func_name]
@@ -868,7 +1013,7 @@ class Lab:
         func_str = desolver.create_ode_function(
             self.species, self._expression_functions(), self._expression_constants(), self.rates, self.dcdt,
             non_negative_rates=self.non_negative_rates,
-            allow_negative=self._allow_negative_species())
+            allow_negative=self._allow_negative_species(), _runtime_scalars=True)
         self.dynamic_functions['dydt_str'] = func_str
         self.dynamic_functions['dydt'] = self._exec_ode_function(func_str, 'f')
         self.dynamic_functions['solver'] = desolver.create_solver(
@@ -881,7 +1026,7 @@ class Lab:
         vec_func_str = desolver.create_vectorized_ode_function(
             self.species, self._expression_functions(), self._expression_constants(), self.rates, self.dcdt,
             self.N, non_negative_rates=self.non_negative_rates,
-            allow_negative=self._allow_negative_species(), layout='point')
+            allow_negative=self._allow_negative_species(), layout='point', _runtime_scalars=True)
         self.dynamic_functions['dydt_vectorized_str'] = vec_func_str
         self.dynamic_functions['dydt_vectorized'] = self._exec_ode_function(
             vec_func_str, 'f_vectorized')
@@ -968,6 +1113,7 @@ class Lab:
         initiates acid-base system and creates dynamic functions (strings of ODE)
         for reaction solver
         """
+        self._constants_changed_in_run = False
         self._validate_acid_base_names()
         self.add_time_variable()
         if self._has_acid_base():
@@ -1051,7 +1197,11 @@ class Lab:
         result = np.empty((len(species_names), self.N))
         solver = self._compiled('solver', self._compile_sequential_functions)
         constants = self.dynamic_functions['dydt'].__globals__['_pml_constants']
+        expression_constants = self._expression_constants()
+        constants.update(desolver._runtime_constant_values(expression_constants))
         depth_constants = self.dynamic_functions['depth_constants']
+        depth_constants.clear()
+        depth_constants.update(desolver._depth_constants(expression_constants, self.N))
 
         # Keep the history column untouched until every depth has succeeded.
         try:
@@ -1084,6 +1234,8 @@ class Lab:
             i: step in time
         """
         dydt = self._compiled('dydt_vectorized', self._compile_vectorized_function)
+        dydt.__globals__['_pml_constants'].update(
+            desolver._runtime_constant_values(self._expression_constants()))
         species_names = list(self.species)
         initial_conc = np.empty((self.N, len(species_names)))
         for idx, name in enumerate(species_names):
@@ -1211,6 +1363,10 @@ class Lab:
 
     def reconstruct_rates(self):
         """Evaluate reaction rates and concentration changes after a run."""
+        if self._constants_changed_in_run:
+            warnings.warn("reconstruct_rates() uses the current constants at every stored time. "
+                          "Historical constants from set_constants() are unavailable.",
+                          UserWarning, stacklevel=2)
         if self.ode_method in ('scipy', 'scipy_sequential', 'batched_stiff'):
             self._reconstruct_rates_scipy()
         else:
@@ -1227,12 +1383,14 @@ class Lab:
         rates_vec_str = desolver.create_vectorized_rate_function(
             self.species, self._expression_functions(), self._expression_constants(), self.rates,
             self.N, non_negative_rates=self.non_negative_rates,
-            allow_negative=self._allow_negative_species())
+            allow_negative=self._allow_negative_species(), _runtime_scalars=True)
         self.dynamic_functions['rates_vectorized_str'] = rates_vec_str
         self.dynamic_functions['rates_vectorized'] = self._exec_ode_function(
             rates_vec_str, 'rates_vectorized')
 
-        conc = np.asarray([species['concentration'] for species in self.species.values()])
+        shape = (self.N, self.time.size)
+        conc = np.asarray([np.broadcast_to(species['concentration'], shape)
+                           for species in self.species.values()])
         rate_func = self.dynamic_functions['rates_vectorized']
         histories = self._acid_base_histories()
         bindings = self.__dict__.get('_acid_base_bindings', {})

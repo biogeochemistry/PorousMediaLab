@@ -16,6 +16,8 @@ batch = Batch(tend=40, dt=1)
 - `dt` (float): Timestep for integration
 - `ode_method` (str): Reaction solver. Options are `'scipy'` (default),
   `'scipy_sequential'`, `'batched_stiff'`, `'rk4'` and `'butcher5'`.
+- `N` (int): Number of independent reaction cells (default `1`). Pass it
+  by keyword at construction.
 - `rtol`, `atol` (float): Relative and absolute tolerances for the SciPy and batched stiff solvers.
   Defaults are `1e-3` and `1e-6`. Absolute tolerance is in concentration units.
 - `scipy_method` (str): Integrator for `'scipy'` and the `'batched_stiff'` fallback. Options are
@@ -25,6 +27,37 @@ batch = Batch(tend=40, dt=1)
   call, including rejected steps. The default is `4096`.
 - `non_negative_rates` (bool): `True` (default) sets negative rates to zero.
   Set it to `False` to keep both signs.
+
+## Many independent cells with `Batch(N=...)`
+
+Each cell has its own concentrations, reactions, Henry partitioning, and
+acid-base balance. There is no transport between cells. Set `N` at
+construction and keep it fixed for the life of the model.
+
+```python
+batch = Batch(1.0, 0.01, 'batched_stiff', N=3)
+batch.add_species('O2', [0.1, 0.2, 0.3])
+batch.add_species('CH4', 0.001)
+batch.constants['k'] = 0.5
+batch.rates['oxidation'] = 'k * O2 * CH4'
+batch.dcdt['O2'] = '-oxidation'
+batch.dcdt['CH4'] = '-oxidation'
+batch.solve(verbose=False)
+batch.plot('O2', idx=2)
+```
+
+For `N > 1`, each initial concentration is a real scalar (broadcast to all
+cells) or an array of shape `(N,)`. Concentrations, fractions, and estimated
+reaction rates have shape `(N, T)`, where `T = batch.time.size`. Current
+profiles have shape `(N,)`. After `reconstruct_rates()`, species rate-of-change
+histories have shape `(N, T - 1)`.
+
+Use `batched_stiff` on its ROS3 route or `scipy_sequential` when independent
+adaptive step control is important. The default `scipy` solver controls step
+size across all cells, so its trajectories can differ from separate runs
+within solver tolerances. `rk4` and `butcher5` apply the same fixed-step method
+elementwise. Plotting methods accept the zero-based `idx` (default `0`).
+For calibration, `add_measurement(..., depth=2)` selects cell 2.
 
 ## Adding Species
 
@@ -50,6 +83,36 @@ batch.constants['k1'] = 0.1          # Rate constant
 batch.constants['Km'] = 0.001        # Half-saturation constant
 batch.constants['T'] = 25            # Temperature
 ```
+
+## Changing constants between steps
+
+`set_constants()` updates existing numeric constants with finite real scalars
+or arrays of shape `(N,)`. It accepts a mapping and keyword arguments with
+distinct keys. The full update is validated before any change, and the model
+copies arrays into its own storage. The next reaction step uses the new
+values without rebuilding its solver.
+
+```python
+def run_with_forcing(Nz, tend, dt, Tz, day_frac):
+    wc = Batch(tend, dt, 'batched_stiff', N=Nz)
+    wc.add_species('DOC', 1.0)
+    wc.constants.update(T=20.0, DayFrac=1.0, k=0.1)
+    wc.rates['decay'] = 'k * 1.07**(T - 20) * DayFrac * DOC'
+    wc.dcdt['DOC'] = '-decay'
+    wc.reset()
+    for i in range(1, wc.time.size):
+        wc.set_constants(T=Tz[:, i - 1], DayFrac=day_frac[i - 1])
+        wc.integrate_one_timestep(i)
+    return wc
+```
+
+The same call can include acid-base updates such as
+`pKa={'DIC': pka_by_cell}, pKw=pkw_by_cell, conc_to_molar=1e-3`. These use
+the validation rules of `set_acid_base_constants()` and refresh the current
+pH profile and speciation bindings immediately when the run has started.
+
+After an update during or after a run, `reconstruct_rates()` warns that it
+evaluates the stored concentrations with the current constants at every time.
 
 ## Defining Rate Expressions
 
@@ -157,7 +220,7 @@ batched call and when a legacy solver is selected.
 Results are stored in species dictionaries:
 
 ```python
-# Get concentration time series (shape: [1, num_timesteps])
+# Get concentration time series (shape: [N, num_timesteps])
 conc = batch.O2.concentration
 
 # Get final concentration

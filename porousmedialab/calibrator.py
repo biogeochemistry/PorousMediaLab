@@ -110,9 +110,14 @@ class Calibrator:
 
     def _depth_index(self, depth):
         x = self.lab.__dict__.get('x')
-        if x is None:
+        if x is not None:
+            return int(np.abs(x - depth).argmin())
+        if self.lab.N == 1:
             return 0
-        return int(np.abs(x - depth).argmin())
+        if (not isinstance(depth, (int, np.integer))
+                or isinstance(depth, (bool, np.timedelta64)) or not 0 <= depth < self.lab.N):
+            raise ValueError(f"Batch depth must be a cell index in [0, {self.lab.N}), got {depth!r}")
+        return int(depth)
 
     def _apply_parameters(self, values):
         for index, name in enumerate(self.parameters):
