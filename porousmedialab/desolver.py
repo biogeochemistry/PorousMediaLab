@@ -979,17 +979,30 @@ def _legacy_numpy_scalar(value):
     return value
 
 
-def _constant_source(name, value, live_binding):
+def _runtime_constant_values(constants):
+    return {name: _legacy_numpy_scalar(value) for name, value in constants.items()}
+
+
+def _is_runtime_scalar(value):
+    return (isinstance(value, (int, float, complex, np.number, np.bool_))
+            and not isinstance(value, np.timedelta64))
+
+
+def _constant_source(name, value, live_binding, runtime_scalars=False,
+                     runtime_binding='_pml_constants'):
     if live_binding is not None:
         return f'{live_binding}({name!r})' if value is None else value
+    if runtime_scalars and _is_runtime_scalar(value):
+        return f'{runtime_binding}[{name!r}]'
     if isinstance(value, np.ndarray) or (
             isinstance(value, (float, complex, np.number)) and not np.isfinite(value)):
-        return f'_pml_constants[{name!r}]'
+        return f'{runtime_binding}[{name!r}]'
     return str(value)
 
 
 def _append_functions_constants_rates(body, functions, constants, rates, non_negative_rates,
-                                     *, live_binding=None):
+                                     *, live_binding=None, runtime_scalars=False,
+                                     runtime_binding='_pml_constants'):
     """Appends function, constant, and rate definitions to function body string.
 
     This is a shared helper for ODE function generators.
@@ -1005,7 +1018,7 @@ def _append_functions_constants_rates(body, functions, constants, rates, non_neg
         Updated function body string
     """
     for name, value in constants.items():
-        source = _constant_source(name, value, live_binding)
+        source = _constant_source(name, value, live_binding, runtime_scalars, runtime_binding)
         body += f'\n\t {name} = {source}'
     for name, expression in _ordered_functions(functions):
         body += f'\n\t {name} = {expression}'
@@ -1014,6 +1027,16 @@ def _append_functions_constants_rates(body, functions, constants, rates, non_neg
         if non_negative_rates:
             body += f'\n\t {k} = {k}*({k}>0)'
     return body
+
+
+def _runtime_signature(name, args, local_names, runtime_scalars):
+    binding = '_pml_constants'
+    if runtime_scalars and any(binding in names for names in local_names):
+        # Keep the namespace reachable when an existing model uses this name.
+        while any(binding in names for names in local_names):
+            binding += '_'
+        args += f', {binding}=_pml_constants'
+    return f'def {name}({args}):\n', binding
 
 
 def _append_clipped_species(body, species_list, index_expr, allow_negative):
@@ -1058,7 +1081,9 @@ def create_ode_function(species,
                         rates,
                         dcdt,
                         non_negative_rates=True,
-                        allow_negative=None):
+                        allow_negative=None,
+                        *,
+                        _runtime_scalars=False):
     """Creates the string of ODE function for single-point integration.
 
     Arguments:
@@ -1078,7 +1103,8 @@ def create_ode_function(species,
     allow_negative = allow_negative or set()
     species_list = list(species.keys())
 
-    body = "def f(t, y):\n"
+    body, binding = _runtime_signature(
+        'f', 't, y', (species, constants, functions, rates), _runtime_scalars)
     body += "\t dydt = np.zeros(len(y))"
 
     # Extract species with clipping
@@ -1086,7 +1112,9 @@ def create_ode_function(species,
         body, species_list, lambda i: f'y[{i}]', allow_negative)
 
     # Add functions, constants, and rates
-    body = _append_functions_constants_rates(body, functions, constants, rates, non_negative_rates)
+    body = _append_functions_constants_rates(
+        body, functions, constants, rates, non_negative_rates,
+        runtime_scalars=_runtime_scalars, runtime_binding=binding)
 
     # Add dcdt assignments
     for i, s in enumerate(species_list):
@@ -1112,7 +1140,8 @@ def create_vectorized_ode_function(species,
                                    non_negative_rates=True,
                                    allow_negative=None,
                                    *,
-                                   layout='species'):
+                                   layout='species',
+                                   _runtime_scalars=False):
     """Creates vectorized ODE function handling all N spatial points at once.
 
     State vector y has shape (N*S,) where S = number of species. The default
@@ -1140,12 +1169,12 @@ def create_vectorized_ode_function(species,
     """
     return _create_vectorized_ode_function(
         species, functions, constants, rates, dcdt, N, non_negative_rates,
-        allow_negative, layout=layout)
+        allow_negative, layout=layout, _runtime_scalars=_runtime_scalars)
 
 
 def _create_vectorized_ode_function(
         species, functions, constants, rates, dcdt, N, non_negative_rates,
-        allow_negative, *, layout, _live_constants=False):
+        allow_negative, *, layout, _live_constants=False, _runtime_scalars=False):
     if not isinstance(layout, str) or layout not in _VECTORIZED_LAYOUTS:
         raise ValueError(f"layout must be 'species' or 'point', got {layout!r}")
     num_species = len(species)
@@ -1155,7 +1184,8 @@ def _create_vectorized_ode_function(
     shape, index = _VECTORIZED_LAYOUTS[layout]
     shape = shape.format(S=num_species, N=N)
 
-    body = "def f_vectorized(t, y):\n"
+    body, binding = _runtime_signature(
+        'f_vectorized', 't, y', (species, constants, functions, rates), _runtime_scalars)
     live_binding = None
     if _live_constants:
         local_names = set(species) | constants.keys() | functions.keys() | rates.keys()
@@ -1173,7 +1203,7 @@ def _create_vectorized_ode_function(
     # Add functions, constants, and rates
     body = _append_functions_constants_rates(
         body, functions, constants, rates, non_negative_rates,
-        live_binding=live_binding)
+        live_binding=live_binding, runtime_scalars=_runtime_scalars, runtime_binding=binding)
 
     # Add dcdt assignments
     for i, s in enumerate(species_list):
@@ -1228,7 +1258,9 @@ def create_vectorized_rate_function(species,
                                     rates,
                                     N,
                                     non_negative_rates=False,
-                                    allow_negative=None):
+                                    allow_negative=None,
+                                    *,
+                                    _runtime_scalars=False):
     """Creates vectorized rate function for rate reconstruction across N points.
 
     Processes all N spatial points at once instead of point-by-point.
@@ -1255,7 +1287,8 @@ def create_vectorized_rate_function(species,
     species_list = list(species.keys())
     rate_list = list(rates.keys())
 
-    body = "def rates_vectorized(conc_2d):\n"
+    body, binding = _runtime_signature(
+        'rates_vectorized', 'conc_2d', (species, constants, functions, rates), _runtime_scalars)
     body += f"\t # conc_2d shape: ({num_species}, {N})\n"
     body += f"\t # Each species becomes array of shape ({N},)\n"
 
@@ -1264,7 +1297,9 @@ def create_vectorized_rate_function(species,
         body, species_list, lambda i: f'conc_2d[{i}, :]', allow_negative)
 
     # Add functions, constants, and rates
-    body = _append_functions_constants_rates(body, functions, constants, rates, non_negative_rates)
+    body = _append_functions_constants_rates(
+        body, functions, constants, rates, non_negative_rates,
+        runtime_scalars=_runtime_scalars, runtime_binding=binding)
 
     # Return stacked rate arrays. Each rate is broadcast to shape (N,) first so
     # that a constant-only (scalar) rate can be stacked alongside a

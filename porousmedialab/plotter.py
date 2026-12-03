@@ -25,9 +25,9 @@ def plot_batch_rates(batch, *args, **kwargs):
         plot_batch_rate(batch, rate, *args, **kwargs)
 
 
-def plot_batch_rate(batch, rate, time_factor=1):
+def plot_batch_rate(batch, rate, time_factor=1, idx=0):
     plt.plot(batch.time * time_factor,
-             batch.estimated_rates[rate][0] / time_factor, label=rate, lw=3)
+             batch.estimated_rates[rate][idx] / time_factor, label=rate, lw=3)
     plt.ylabel(r'Rate, $[\Delta C/\Delta T]$')
     plt.xlabel('Time, [T]')
     plt.legend(frameon=1)
@@ -57,9 +57,9 @@ def _species_deltas(lab, element, selection=slice(None)):
                      f"Expected {size - 1} or {size}.")
 
 
-def plot_batch_delta(batch, element, time_factor=1):
+def plot_batch_delta(batch, element, time_factor=1, idx=0):
     deltas = _species_deltas(batch, element)
-    plt.plot(batch.time[1:] * time_factor, deltas[0] / time_factor,
+    plt.plot(batch.time[1:] * time_factor, deltas[idx] / time_factor,
              label=element, lw=3)
     plt.ylabel(r'Rate of change, $[\Delta C/ \Delta T]$')
     plt.xlabel('Time, [T]')
@@ -90,14 +90,14 @@ def saturation_index_countour(lab, elem1, elem2, Ks, labels=False):
     return ax
 
 
-def plot_fractions(lab):
+def plot_fractions(lab, idx=0):
     for component in lab.acid_base_components:
         if isinstance(component['pH_object'], Acid):
             plt.figure()
             for name in component.get('diagnostics', ()):
-                plt.plot(lab.time, lab.diagnostics[name]['alpha'][0], label=name)
+                plt.plot(lab.time, lab.diagnostics[name]['alpha'][idx], label=name)
             for name in component['species']:
-                plt.plot(lab.time, lab.species[name]['alpha'][0], label=name)
+                plt.plot(lab.time, lab.species[name]['alpha'][idx], label=name)
             plt.ylabel('Fraction')
             plt.xlabel('Time')
             plt.legend(frameon=1)

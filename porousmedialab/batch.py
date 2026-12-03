@@ -4,26 +4,14 @@ pH equlibrium simulations
 import numpy as np
 import porousmedialab.desolver as desolver
 from porousmedialab.dotdict import DotDict
-from porousmedialab.lab import Lab
+from porousmedialab.lab import Lab, NumericalInstabilityError, _positive_int
 from porousmedialab.plotting_mixins import BatchPlottingMixin
 
 
 class Batch(BatchPlottingMixin, Lab):
-    """The batch experiments simulations
+    """Independent reaction cells with no spatial transport."""
 
-    Attributes:
-        acid_base_system (obj): object of acid-base system
-        N (int): spatial resolution (=1)
-        plot (TYPE):
-        plot_delta (TYPE): Description
-        plot_deltas (TYPE): Description
-        plot_fractions (TYPE): Description
-        plot_profiles (TYPE): Description
-        plot_rate (TYPE): Description
-        plot_rates (TYPE): Description
-    """
-
-    def __init__(self, tend, dt, ode_method='scipy', *, tstart=0,
+    def __init__(self, tend, dt, ode_method='scipy', *, N=1, tstart=0,
                  rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
                  scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096):
         """Initialize a closed reactor without spatial transport.
@@ -31,7 +19,10 @@ class Batch(BatchPlottingMixin, Lab):
         Args:
             tend (float): end time of the simulation
             dt (float): timestep
-            ode_method (str): ODE solver method
+            ode_method (str): ODE solver method. The default 'scipy' method
+                uses one adaptive step size for all cells.
+            N (int): number of independent cells (default: 1), fixed at
+                construction.
             tstart (float): start time of the simulation (default: 0)
             rtol (float): relative tolerance of the SciPy and
                 batched_stiff solvers (default: 1e-3)
@@ -49,7 +40,7 @@ class Batch(BatchPlottingMixin, Lab):
                          scipy_method=scipy_method,
                          non_negative_rates=non_negative_rates,
                          ode_max_substeps=ode_max_substeps)
-        self.N = 1
+        self.N = _positive_int(N, 'N')
         self.ode_method = ode_method
         if ode_method == 'scipy_sequential':
             self._check_sequential_method()
@@ -59,12 +50,21 @@ class Batch(BatchPlottingMixin, Lab):
 
         Args:
             name (string): name of the element. 'TIME' is reserved by the solver.
-            init_conc (float): initial concentration
+            init_conc (float or array): uniform scalar or one value per cell
             allow_negative (bool): if True, the species is exempt from the
                 non-negative concentration floor (it may stay below zero). The
                 name 'Temperature' is auto-enrolled for backward compatibility.
         """
         self._validate_species_name(name)
+        if self.N > 1:
+            expected = (f"{name!r} initial concentration must be a real scalar or "
+                        f"shape ({self.N},) for N={self.N}")
+            try:
+                init_conc = np.asarray(init_conc)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError(f"{expected}, got an input with no regular shape") from error
+            if init_conc.dtype.kind not in 'iuf' or init_conc.shape not in ((), (self.N,)):
+                raise ValueError(f"{expected}, got shape {init_conc.shape} and dtype {init_conc.dtype}")
         self._register_species(name, init_conc, allow_negative)
 
     def _register_species(self, name, init_conc, allow_negative):
@@ -80,6 +80,13 @@ class Batch(BatchPlottingMixin, Lab):
         self.species[name]['int_transport'] = False
         self.species[name]['allow_negative'] = allow_negative or (name == 'Temperature')
         self.dcdt[name] = '0'
+
+    def pre_run_methods(self):
+        if self.N > 1:
+            for name, profile in self.profiles.items():
+                if not np.isfinite(profile).all():
+                    raise NumericalInstabilityError(f"{name!r} has a non-finite initial concentration.")
+        super().pre_run_methods()
 
     def integrate_one_timestep(self, i):
         """Summary

@@ -136,6 +136,12 @@ column.dcdt['OM'] = '-R1'
 column.dcdt['O2'] = '-R1'
 ```
 
+Use `column.set_constants(k=k_by_node)` to update reaction constants between
+integration steps. Each value must be a finite real scalar or have shape
+`(column.N,)`. The validated update applies to the next reaction stage and
+leaves the transport matrices intact. The call can also include `pKa`,
+`pKw`, and `conc_to_molar` for the acid-base system.
+
 ## Equilibrium in a column
 
 Register an aqueous and a gas species, then call
