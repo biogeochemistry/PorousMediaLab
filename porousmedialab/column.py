@@ -62,10 +62,13 @@ class Column(ColumnPlottingMixin, Lab):
     _water_flow_locked = False
     _water_flow_acid_start = None
 
+    _defer_transport_history = False
+
     def __init__(self, length, dx, tend, dt, w=0, ode_method='scipy',
                  numexpr_threads=None, *, tstart=0, splitting='lie',
                  rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
-                 scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096):
+                 scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096,
+                 negative_policy='clip', negative_tol=None):
         """ initializing the domain of the column model
 
         Arguments:
@@ -98,6 +101,9 @@ class Column(ColumnPlottingMixin, Lab):
                 (default: 4096).
             non_negative_rates {bool} -- True (default) sets negative rate
                 values to zero. False keeps them, for reversible kinetics.
+            negative_policy {str} -- 'clip' (default), 'raise', or 'allow'.
+            negative_tol {float or None} -- absolute negative tolerance in
+                concentration units. None uses the solver tolerances and species scale.
         """
         self.splitting = splitting
         if numexpr_threads is not None:
@@ -109,7 +115,8 @@ class Column(ColumnPlottingMixin, Lab):
         super().__init__(tend, dt, tstart=tstart, rtol=rtol, atol=atol,
                          scipy_method=scipy_method,
                          non_negative_rates=non_negative_rates,
-                         ode_max_substeps=ode_max_substeps)
+                         ode_max_substeps=ode_max_substeps,
+                         negative_policy=negative_policy, negative_tol=negative_tol)
         self.x = build_regular_grid(0, length, dx, "space")
         self.N = self.x.size
         self.length = length
@@ -152,7 +159,9 @@ class Column(ColumnPlottingMixin, Lab):
                     bc_bot_type,
                     w=None,
                     int_transport=True,
-                    allow_negative=False):
+                    allow_negative=None,
+                    *,
+                    negative_policy=None):
         """add chemical compund to the column model with boundary
         conditions
 
@@ -185,10 +194,13 @@ class Column(ColumnPlottingMixin, Lab):
         Keyword Arguments:
             w {float} -- advective term for this element (default: column value)
             int_transport {bool} -- integrate transport? (default: {True})
-            allow_negative {bool} -- exempt this species from the non-negative
-                concentration floor (default: False; 'Temperature' auto-enrolled)
+            allow_negative {bool or None} -- True aliases negative_policy='allow'.
+                'Temperature' is signed by default.
+            negative_policy {str or None} -- 'clip', 'raise', or 'allow' overrides
+                the model policy. None uses the legacy alias or the model policy.
         """
         self._validate_species_name(name)
+        signed, policy = self._species_negative_fields(name, allow_negative, negative_policy)
         species = DotDict(
             bc_top_value=bc_top_value, bc_top_type=_lower_bc_type(bc_top_type),
             bc_bot_value=bc_bot_value, bc_bot_type=_lower_bc_type(bc_bot_type),
@@ -196,7 +208,7 @@ class Column(ColumnPlottingMixin, Lab):
             concentration=np.zeros((self.N, self.time.size)),
             rates=np.zeros((self.N, self.time.size)),
             w=self.w if w is None or w is False else w,
-            int_transport=int_transport, allow_negative=allow_negative or name == 'Temperature',
+            int_transport=int_transport, allow_negative=signed, negative_policy=policy,
         )
         self._init_boundary_budget(species)
         species['concentration'][:, 0] = init_conc
@@ -379,6 +391,7 @@ class Column(ColumnPlottingMixin, Lab):
         """
         species = self.species[element]
         top_type, bot_type = _lower_bc_type(bc_top_type), _lower_bc_type(bc_bot_type)
+        self._check_boundary_negative(element, i, top_type, bc_top_value, bot_type, bc_bot_value)
         if species.get('_water_flow'):
             self._change_water_flow_boundary(
                 element, i, bc_top_value, top_type, bc_bot_value, bot_type, verbose)
@@ -400,6 +413,32 @@ class Column(ColumnPlottingMixin, Lab):
         if transported:
             self._apply_transport_boundary_change(element, i, updated)
         species.update(updated)
+
+    def _check_boundary_negative(self, name, i, top_type, top, bottom_type, bottom):
+        if self._negative_policies()[name] == 'raise':
+            values = self._dirichlet_values(top_type, top, bottom_type, bottom)
+            self._check_negative('input', i, {name: values}, self.profiles)
+
+    def _dirichlet_values(self, top_type, top, bottom_type, bottom):
+        values = np.full(self.N, np.nan)
+        for node, kind, value in ((0, top_type, top), (-1, bottom_type, bottom)):
+            if desolver._BC_ALIASES.get(str(kind).lower()) is _DIRICHLET:
+                values[node] = value
+        return values
+
+    def _check_initial_negative(self):
+        rows = {}
+        for name, policy in self._negative_policies().items():
+            if policy == 'raise':
+                species = self.species[name]
+                values = self._dirichlet_values(
+                    species['bc_top_type'], species['bc_top_value'],
+                    species['bc_bot_type'], species['bc_bot_value'])
+                rows[name] = np.fmin(species['concentration'][:, 0], values)
+        self._check_negative('input', 0, rows)
+
+    def _negative_node_location(self, node):
+        return f" (x = {self.x[node]:.6g})"
 
     @staticmethod
     def _boundary_values_changed(species, top_type, top_value, bottom_type, bottom_value):
@@ -545,7 +584,7 @@ class Column(ColumnPlottingMixin, Lab):
         profile, species['B'] = self._boundary_update(
             element, species, not self._defer_transport_rhs, pin_step=i)
         self.profiles[element] = profile
-        species['concentration'][:, i] = profile
+        self._write_transport_history(species, i, profile)
 
     # Keep the public hook for subclasses that supply their own update.
     _default_boundary_update = update_matrices_due_to_bc
@@ -615,6 +654,7 @@ class Column(ColumnPlottingMixin, Lab):
             bc_bot_type='dirichlet',
             w=None,
             int_transport=False)
+        self.species['pH']['_signed_state'] = True
         self.acid_base_system = self._new_acid_base_system()
 
     def _has_reactions(self):
@@ -692,17 +732,35 @@ class Column(ColumnPlottingMixin, Lab):
         """Integrate transport and carry immobile species into this step.
 
         Boundary exchange accumulates until integrate_one_timestep records it.
-        After NumericalInstabilityError, call reset() before starting again.
+        Call reset() after NumericalInstabilityError or NegativeConcentrationError.
         """
         if self.water_flow is not None and not self._water_flow_locked and i >= 1:
             self._lock_water_flow()
+        refs = {name: self.profiles[name].copy()
+                for name, policy in self._negative_policies().items() if policy == 'raise'}
+        self._defer_transport_history = bool(refs)
+        try:
+            self._transport_species(i)
+            if refs:
+                rows = {name: self.profiles[name] for name in refs}
+                self._check_negative('transport', i, rows, refs)
+                for name, species in self.species.items():
+                    species['concentration'][:, i] = self.profiles[name]
+        finally:
+            self._defer_transport_history = False
+        self._flow_level = i
+
+    def _transport_species(self, i):
         integrate = self.transport_integrate_one_element
         for element, species in self.species.items():
             if species['int_transport']:
                 integrate(element, i)
             else:
-                species['concentration'][:, i] = self.profiles[element]
-        self._flow_level = i
+                self._write_transport_history(species, i, self.profiles[element])
+
+    def _write_transport_history(self, species, i, profile):
+        if not self._defer_transport_history:
+            species['concentration'][:, i] = profile
 
     def transport_integrate_one_element(self, element, i):
         # Reuse the cached LU factorization of AL (see template_AL_AR) instead of
@@ -733,10 +791,13 @@ class Column(ColumnPlottingMixin, Lab):
                 old_top, old_top_next, old_bottom_prev, old_bottom,
                 solved_top, end(1), end(-2), solved_bottom,
             )
+        self._finish_legacy_transport(element, i, species, solved, solved_top, solved_bottom)
+
+    def _finish_legacy_transport(self, element, i, species, solved, solved_top, solved_bottom):
         refresh = self.update_matrices_due_to_bc
         if refresh != self._default_boundary_update:
-            profiles[element] = solved
-            species['concentration'][:, i] = solved
+            self.profiles[element] = solved
+            self._write_transport_history(species, i, solved)
             refresh(element, i)
             return
         try:
@@ -746,11 +807,11 @@ class Column(ColumnPlottingMixin, Lab):
         except BaseException:
             # Keep the unpinned solve result if preparing the next RHS fails.
             solved[0], solved[-1] = solved_top, solved_bottom
-            profiles[element] = solved
-            species['concentration'][:, i] = solved
+            self.profiles[element] = solved
+            self._write_transport_history(species, i, solved)
             raise
-        profiles[element] = profile
-        species['concentration'][:, i] = profile
+        self.profiles[element] = profile
+        self._write_transport_history(species, i, profile)
 
     def _transport_water_flow(self, element, species, i):
         if i < 1:
@@ -773,7 +834,7 @@ class Column(ColumnPlottingMixin, Lab):
             raise NumericalInstabilityError(
                 f"Water-flow transport failed for {element!r} at step {i}") from error
         self.profiles[element] = solved
-        species['concentration'][:, i] = solved
+        self._write_transport_history(species, i, solved)
         pending = species['_boundary_pending']
         for slot, amount in enumerate(amounts):
             pending[slot] += amount

@@ -55,8 +55,7 @@ column.add_species(
     bc_bot_value=0,         # Bottom boundary value
     bc_bot_type='flux',     # Bottom boundary type
     w=None,                 # Species-specific advection (optional)
-    int_transport=True,     # Integrate transport
-    allow_negative=False    # Apply the non-negative concentration floor
+    int_transport=True      # Integrate transport
 )
 ```
 
@@ -69,9 +68,42 @@ column.add_species(
 - `bc_top_type`, `bc_bot_type`: See the boundary types below.
 - `w` (float): Species-specific advection velocity (uses column default if not set)
 - `int_transport` (bool): `True` for species with transport, `False` for immobile species
-- `allow_negative` (bool): Set to `True` to skip the concentration floor for
-  signed variables. The default is `False`. `Temperature` can go negative
-  automatically.
+- `negative_policy` (str or None) overrides the model policy for this species.
+- `allow_negative=True` is the legacy alias for `negative_policy='allow'`.
+
+## Negative concentrations
+
+```python
+from porousmedialab import Column, NegativeConcentrationError
+
+column = Column(length=2, dx=0.05, tend=1, dt=0.01, negative_policy='raise')
+column.add_species(0.8, 'Bg', 1, -0.5, -0.2, 'dirichlet', 0, 'flux',
+                   negative_policy='allow')
+```
+
+| Effective policy | Effect |
+| --- | --- |
+| `'clip'` (default) | Applies the legacy floor at the reaction commit only. Clamping requires kinetics. |
+| `'raise'` | Reports values below the negative tolerance in inputs, transport, equilibrium, and reactions. Values inside tolerance stay in the profile. |
+| `'allow'` | Permits signed concentrations, such as a net background charge. |
+
+| Priority | Policy source |
+| --- | --- |
+| 1 | Explicit species policy. Contradictory `allow_negative` flags raise `ValueError`. |
+| 2 | `allow_negative=True`, including the default for `Temperature`. `add_background_charge()` sets `'allow'` unless the species has an explicit policy. |
+| 3 | Solver-owned pH uses `'allow'` under model `'raise'`. |
+| 4 | Model policy. |
+
+The default tolerance is `atol + rtol * scale`. The scale is the largest
+finite absolute concentration of the species across the input and output
+of the stage. `negative_tol=0.0` checks for any finite negative value.
+Other finite non-negative values set an absolute threshold in concentration
+units. A `NegativeConcentrationError` gives the species, node and depth,
+stage, step and time in its message. Call `reset()` or `solve()` to restart.
+
+`column.clamp_count` gives a fresh snapshot of reaction endpoint corrections
+since the last reset. The Batch guide lists solver-specific bounds, error
+attributes, and counter fields. [Batch guide](batch-guide.md#negative-concentrations)
 
 ## Boundary Conditions
 
