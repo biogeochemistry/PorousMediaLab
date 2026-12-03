@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.10.0] - 2026-12-03
+
+### Added
+- `Column.add_species(..., mobile=False)` declares immobile species that
+  participate in reactions and equilibria without diffusion or advection. (#97)
+
+### Changed
+- Zero diffusivity errors for transported species point to `mobile=False`.
+
 ## [4.9.0] - 2026-12-03
 
 ### Added
