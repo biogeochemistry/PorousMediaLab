@@ -302,13 +302,19 @@ def build_stiff_chain_column(num_points, method, column_class=Column, steps=20):
 
 
 def time_stiff_case(label, build, repetitions):
-    """Print the median solve time of both SciPy methods and the vectorized RHS count."""
+    """Print median solve times and reaction work for the stiff case."""
     vectorized, vectorized_time = _time_solves(lambda: build('scipy', Column), repetitions)
     sequential, sequential_time = _time_solves(lambda: build('scipy_sequential', Column), repetitions)
+    batched, batched_time = _time_solves(lambda: build('batched_stiff', Column), repetitions)
     _assert_equivalent(_concentrations(sequential), _concentrations(vectorized),
                        rtol=vectorized.rtol, atol=vectorized.atol)
+    _assert_equivalent(_concentrations(batched), _concentrations(vectorized),
+                       rtol=batched.rtol, atol=batched.atol)
     print(f"  {label:<24} {'scipy':<17} {vectorized_time:9.4f}s")
     print(f"  {label:<24} {'scipy_sequential':<17} {sequential_time:9.4f}s")
+    print(f"  {label:<24} {'batched_stiff':<17} {batched_time:9.4f}s")
+    stats = batched.reaction_solver_stats
+    print(f"  {label:<24} ROS3 node attempts: {stats.node_attempts}, fallbacks: {stats.fallback_calls}")
     counting = build('scipy', _CountingColumn)
     counting.solve(verbose=False)
     print(f"  {label:<24} vectorized RHS evaluations: {counting.rhs_calls}")

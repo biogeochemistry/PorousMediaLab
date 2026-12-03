@@ -74,7 +74,7 @@ class Column(ColumnPlottingMixin, Lab):
     def __init__(self, length, dx, tend, dt, w=0, ode_method='scipy',
                  numexpr_threads=None, *, tstart=0, splitting='lie',
                  rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
-                 scipy_method='LSODA', non_negative_rates=True):
+                 scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096):
         """ initializing the domain of the column model
 
         Arguments:
@@ -96,13 +96,15 @@ class Column(ColumnPlottingMixin, Lab):
                 take effect one step earlier than with 'lie'. The 'rk4' and
                 'butcher5' solvers store the mean of the two half-step rates
                 in rates and estimated_rates.
-            rtol {float} -- relative tolerance of the 'scipy' and
-                'scipy_sequential' reaction solvers (default: {1e-3})
+            rtol {float} -- relative tolerance of the SciPy and
+                batched_stiff reaction solvers (default: {1e-3})
             atol {float} -- absolute tolerance of the same solvers, in
                 concentration units (default: {1e-6})
-            scipy_method {str} -- solve_ivp method of ode_method='scipy':
+            scipy_method {str} -- solve_ivp method for scipy and the batched_stiff fallback:
                 'LSODA' (default), 'BDF', 'Radau', 'RK45', 'RK23' or
                 'DOP853'. 'scipy_sequential' supports 'LSODA' only.
+            ode_max_substeps {int} -- attempts per node and batched reaction call
+                (default: 4096).
             non_negative_rates {bool} -- True (default) sets negative rate
                 values to zero. False keeps them, for reversible kinetics.
         """
@@ -115,7 +117,8 @@ class Column(ColumnPlottingMixin, Lab):
             ne.set_num_threads(numexpr_threads)
         super().__init__(tend, dt, tstart=tstart, rtol=rtol, atol=atol,
                          scipy_method=scipy_method,
-                         non_negative_rates=non_negative_rates)
+                         non_negative_rates=non_negative_rates,
+                         ode_max_substeps=ode_max_substeps)
         self.x = build_regular_grid(0, length, dx, "space")
         self.N = self.x.size
         self.length = length
@@ -793,6 +796,8 @@ class Column(ColumnPlottingMixin, Lab):
             self.reactions_integrate_vectorized(i)
         elif self.ode_method == 'scipy_sequential':
             self.reactions_integrate_scipy(i)
+        elif self.ode_method == 'batched_stiff':
+            self.reactions_integrate_batched(i)
         else:
             self.reactions_integrate(i)
 
@@ -823,7 +828,7 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _reaction_rate_columns(self, i):
         """Return views of the rate columns the explicit solvers write."""
-        if self.ode_method in ('scipy', 'scipy_sequential'):
+        if self.ode_method in ('scipy', 'scipy_sequential', 'batched_stiff'):
             return []
         return ([species['rates'][:, i] for species in self.species.values()]
                 + [rate[:, i - 1] for rate in self.estimated_rates.values()])
