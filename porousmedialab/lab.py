@@ -21,7 +21,7 @@ import porousmedialab.equilibriumsolver as equilibriumsolver
 import porousmedialab.phcalc as phcalc
 from porousmedialab.dotdict import DotDict
 import porousmedialab.saver as saver
-from porousmedialab import reaction_ir, rosenbrock
+from porousmedialab import phase, reaction_ir, rosenbrock
 
 
 _EXPRESSION_NAMESPACE = desolver.expression_namespace()
@@ -374,7 +374,7 @@ class Lab:
     _water_diagnostic_names = (None, None)
     _background_charge = None
     _acid_base_ready = False
-    _acid_base_binding_ids = ()
+    _expression_binding_ids = ()
     _constants_changed_in_run = False
     _streaming = False
     _stream_time_species = False
@@ -421,7 +421,7 @@ class Lab:
         self.dynamic_functions = DotDict({})
         self.profiles = DotDict({})
         self.dcdt = DotDict({})
-        self.rates = DotDict({})
+        self.rates = phase.RateExpressions()
         self.estimated_rates = DotDict({})
         self.constants = DotDict({})
         self.functions = DotDict({})
@@ -533,7 +533,7 @@ class Lab:
                 tuple((name, str(expr)) for name, expr in self.functions.items()),
                 tuple((eq['aq'], eq['gas']) for eq in self.henry_law_equations),
                 self._component_structure(), self._diagnostic_structure(),
-                self._water_diagnostic_names, self._background_charge)
+                self._water_diagnostic_names, self._background_charge) + self._rate_structure(names)
 
     def _diagnostic_structure(self):
         return tuple((name, diagnostic.get('total'), 'alpha' in diagnostic)
@@ -1063,7 +1063,7 @@ class Lab:
         # Generated Python functions and SciPy solver objects cannot be pickled.
         # Rebuild their namespaces from the restored state on the next step.
         state = self.__dict__.copy()
-        if self.__dict__.get('_acid_base_bindings'):
+        if state.get('_acid_base_bindings') or state.get('_phase_bindings'):
             excluded = (*_ODE_FUNCTION_KEYS, 'rates_vectorized', 'rates_vectorized_str')
             state['dynamic_functions'] = DotDict({
                 key: value for key, value in self.dynamic_functions.items() if key not in excluded
@@ -1775,9 +1775,93 @@ class Lab:
                      if 'alpha' in d}
         return {**generated, **self.functions}
 
+    def add_rate(self, name: str, expression: str, *, per: str | None = 'aqueous') -> None:
+        """Register a reaction rate per unit of the selected carrier.
+
+        Use per=None to store a plain rate with no automatic conversion.
+        """
+        self._assert_setup()
+        self._validate_rate_name(name)
+        if not isinstance(expression, str):
+            raise TypeError("rate expression must be a string")
+        self._validate_rate_basis(per)
+        if not isinstance(self.rates, phase.RateExpressions):
+            self.rates = phase.RateExpressions(self.rates)
+        self.rates.declare(name, expression, per)
+
+    def _validate_rate_name(self, name):
+        if (not isinstance(name, str) or not name.isidentifier()
+                or keyword.iskeyword(name) or name.startswith('_')):
+            raise ValueError(f"Invalid rate name: {name!r}")
+        namespaces = (self.species, self.diagnostics, self.constants, self.functions,
+                      _RESERVED_SPECIES_NAMES)
+        if any(name in namespace for namespace in namespaces):
+            raise ValueError(f"Rate {name!r} collides with an expression name")
+
+    def _validate_rate_basis(self, per):
+        if per is not None and not isinstance(per, str):
+            raise ValueError(f"per must be a string or None, got {per!r}")
+
+    def _rate_bases(self):
+        return self.rates._basis if isinstance(self.rates, phase.RateExpressions) else {}
+
+    @property
+    def rate_basis(self) -> Mapping[str, str]:
+        """A read-only view of the bases declared via add_rate()."""
+        return MappingProxyType(self._rate_bases())
+
+    def effective_dcdt(self) -> dict[str, str]:
+        """Return a fresh copy of the validated derivatives used by the solvers."""
+        dcdt = self._reaction_dcdt()
+        self._validate_phase_factor_names(self.__dict__.get('_phase_factors', ()))
+        self._refresh_phase_factors()
+        return dict(dcdt)
+
+    def _rate_structure(self, names):
+        basis = self._rate_bases()
+        return (tuple(basis.items()),) if basis else ()
+
+    def _phase_plan(self):
+        return self.dcdt, {}
+
+    def _refresh_phase_factors(self, factors=None, bindings=None):
+        pass
+
+    def _validate_phase_factor_names(self, factors):
+        for name in factors:
+            if name in self.constants or name in self.functions or name in self.rates:
+                raise ValueError(f"Generated phase factor {name!r} collides with an expression name")
+
+    def _reaction_dcdt(self):
+        cached = self.__dict__.get('_phase_cache')
+        basis = self._rate_bases()
+        if not basis and cached is None:
+            return self.dcdt
+        key = (tuple((name, str(expr)) for name, expr in self.dcdt.items()),
+               self._rate_structure(tuple(self.species)))
+        if cached is not None and cached[0] == key:
+            return self.dcdt if cached[1] is None else cached[1]
+        dcdt, factors = self._phase_plan()
+        self._bind_phase_factors(factors)
+        self._phase_cache = (key, None if dcdt is self.dcdt else dcdt) if basis else None
+        if cached is not None:
+            self._drop_compiled()
+        return dcdt
+
+    def _bind_phase_factors(self, factors):
+        self._validate_phase_factor_names(factors)
+        previous = self.__dict__.get('_phase_bindings', {})
+        bindings = {name: previous[name] if name in previous else np.empty(self.N)
+                    for name in factors}
+        self._refresh_phase_factors(factors, bindings)
+        self._phase_factors, self._phase_bindings = factors, bindings
+
     def _expression_constants(self):
-        bindings = self.__dict__.get('_acid_base_bindings')
-        return ChainMap(self.constants, bindings) if bindings else self.constants
+        acid = self.__dict__.get('_acid_base_bindings')
+        phases = self.__dict__.get('_phase_bindings')
+        if phases:
+            return ChainMap(self.constants, acid or {}, phases)
+        return ChainMap(self.constants, acid) if acid else self.constants
 
     def _acid_base_histories(self):
         return {
@@ -1911,8 +1995,9 @@ class Lab:
     def _compile_sequential_functions(self):
         """Compile the single-point ODE function and its LSODA solver."""
         self._check_sequential_method()
+        dcdt = self._reaction_dcdt()
         func_str = desolver.create_ode_function(
-            self.species, self._expression_functions(), self._expression_constants(), self.rates, self.dcdt,
+            self.species, self._expression_functions(), self._expression_constants(), self.rates, dcdt,
             non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species(), _runtime_scalars=True)
         self.dynamic_functions['dydt_str'] = func_str
@@ -1924,8 +2009,9 @@ class Lab:
 
     def _compile_vectorized_function(self):
         """Compile the point-major ODE function for all N points."""
+        dcdt = self._reaction_dcdt()
         vec_func_str = desolver.create_vectorized_ode_function(
-            self.species, self._expression_functions(), self._expression_constants(), self.rates, self.dcdt,
+            self.species, self._expression_functions(), self._expression_constants(), self.rates, dcdt,
             self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species(), layout='point', _runtime_scalars=True)
         self.dynamic_functions['dydt_vectorized_str'] = vec_func_str
@@ -1933,20 +2019,22 @@ class Lab:
             vec_func_str, 'f_vectorized')
 
     def _batched_program_key(self):
+        dcdt = self._reaction_dcdt()
         signed = self._allow_negative_species()
         return (
             tuple((name, name in signed) for name in self.species),
             tuple((name, str(expr)) for name, expr in self._expression_functions().items()),
             tuple((name, str(expr)) for name, expr in self.rates.items()),
-            tuple(sorted((name, str(expr)) for name, expr in self.dcdt.items())),
+            tuple(sorted((name, str(expr)) for name, expr in dcdt.items())),
             frozenset(self._expression_constants()), self.non_negative_rates, self.N,
         )
 
     def _compile_batched(self):
+        dcdt = self._reaction_dcdt()
         key = self._batched_program_key()
         try:
             program = reaction_ir.compile_reactions(
-                self.species, self._expression_functions(), self._expression_constants(), self.rates, self.dcdt,
+                self.species, self._expression_functions(), self._expression_constants(), self.rates, dcdt,
                 N=self.N, non_negative_rates=self.non_negative_rates,
                 allow_negative=self._allow_negative_species())
             classification = None
@@ -1962,6 +2050,7 @@ class Lab:
         return entry
 
     def _batched_fallback_code(self):
+        dcdt = self._reaction_dcdt()
         # Numeric bindings remain live. Other values use the same expression
         # source as SciPy and invalidate only the fallback when that source changes.
         sources = {
@@ -1974,7 +2063,7 @@ class Lab:
         if cached is not None and cached[0] == source_key:
             return cached[1]
         source = desolver._create_vectorized_ode_function(
-            self.species, self._expression_functions(), sources, self.rates, self.dcdt,
+            self.species, self._expression_functions(), sources, self.rates, dcdt,
             self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species(), layout='point',
             _live_constants=True)
@@ -1987,12 +2076,13 @@ class Lab:
 
         A mid-run method switch compiles only the entries missing from the cache.
         """
-        bindings = self.__dict__.get('_acid_base_bindings')
-        if bindings:
-            binding_ids = tuple(id(array) for array in bindings.values())
-            if binding_ids != self._acid_base_binding_ids:
+        acid = self.__dict__.get('_acid_base_bindings')
+        phases = self.__dict__.get('_phase_bindings')
+        if acid or phases or self._expression_binding_ids:
+            ids = tuple(map(id, (acid or {}).values())) + tuple(map(id, (phases or {}).values()))
+            if ids != self._expression_binding_ids:
                 self._drop_compiled()
-                self._acid_base_binding_ids = binding_ids
+                self._expression_binding_ids = ids
         if key not in self.dynamic_functions:
             compile_function()
         return self.dynamic_functions[key]
@@ -2027,6 +2117,9 @@ class Lab:
             if self._has_acid_base():
                 self.create_acid_base_system()
                 self.acid_base_equilibrium_solve(0)
+            self._reaction_dcdt()
+            self._validate_phase_factor_names(self.__dict__.get('_phase_factors', ()))
+            self._refresh_phase_factors()
             self.create_dynamic_functions()
             self.init_rates_arrays()
         self._acid_base_ready = self._has_acid_base()
@@ -2069,9 +2162,10 @@ class Lab:
 
     def reactions_integrate(self, i):
         self._require_step_stage('reactions_integrate')
+        dcdt = self._reaction_dcdt()
         C_new, rates_per_elem, rates_per_rate = desolver.ode_integrate(
             self.profiles,
-            self.dcdt,
+            dcdt,
             self.rates,
             self._expression_constants(),
             self.dt,

@@ -53,6 +53,10 @@ class Batch(BatchPlottingMixin, Lab):
         if ode_method == 'scipy_sequential':
             self._check_sequential_method()
 
+    def _validate_rate_basis(self, per):
+        if per is not None and (not isinstance(per, str) or per != 'aqueous'):
+            raise ValueError("Batch has a single phase; per must be 'aqueous' or None")
+
     def add_species(self, name, init_conc, allow_negative=None, *, negative_policy=None):
         """Register a chemical species in the batch model.
 

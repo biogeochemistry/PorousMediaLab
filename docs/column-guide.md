@@ -56,12 +56,19 @@ column.add_species(
     bc_bot_value=0,         # Bottom boundary value
     bc_bot_type='flux',     # Bottom boundary type
     w=None,                 # Species-specific advection (optional)
-    mobile=True             # Integrate transport
+    mobile=True,            # Integrate transport
+    phase='aqueous'         # Pore-water volume basis
 )
 ```
 
 **Parameters:**
 - `theta` (float or array): Porosity for dissolved species, (1-porosity) for solids
+- `phase` (str or None) declares `'aqueous'` or `'solid'`. Species of the same
+  declared phase must have identical `theta` arrays. The default `None` gives
+  the species its own carrier.
+- `density` (float, length-`N` array, or None) is mass per volume of solids
+  and requires `phase='solid'`. Registration copies positive finite values to
+  read-only float64 storage.
 - `name` (str): Species identifier
 - `D` (float or length-`N` array): Positive effective diffusivity at the grid nodes
 - `init_conc` (float or array): Initial concentration profile
@@ -119,13 +126,15 @@ attributes, and counter fields. [Batch guide](batch-guide.md#negative-concentrat
 
 Depth `x` and velocity `w` are positive downward. Flux values are measured per
 unit bulk area and are positive into the column at either end, downward at the
-top and upward at the bottom. In the table, `g` is the prescribed boundary value.
+top and upward at the bottom. In the table, `g` is the prescribed boundary
+value and `kappa` is the carrier capacity per bulk volume. It equals `theta`
+for volume-based concentrations and `theta*density` for mass-based solids.
 
 | Type strings (case-insensitive) | Top | Bottom | Typical use |
 | --- | --- | --- | --- |
 | `'dirichlet'`, `'constant'` | `C = g` | `C = g` | Known concentration |
-| `'neumann'`, `'flux'` | `-theta*D*dC/dx = g` | `+theta*D*dC/dx = g` | Zero-gradient outflow or burial |
-| `'danckwerts'`, `'total_flux'` | `-theta*D*dC/dx + theta*w*C = g` | `+theta*D*dC/dx - theta*w*C = g` | Deposition, an inlet feed, or a closed boundary |
+| `'neumann'`, `'flux'` | `-kappa*D*dC/dx = g` | `+kappa*D*dC/dx = g` | Zero-gradient outflow or burial |
+| `'danckwerts'`, `'total_flux'` | `-kappa*D*dC/dx + kappa*w*C = g` | `+kappa*D*dC/dx - kappa*w*C = g` | Deposition, an inlet feed, or a closed boundary |
 
 Advection carries the boundary concentration through a Neumann boundary. A
 value of zero gives a zero gradient. A Danckwerts boundary includes both
@@ -133,7 +142,7 @@ diffusion and advection in the prescribed flux and closes at a value of zero.
 Without advection, the two flux conditions give the same result.
 
 For a feed with concentration `C_in` and downward velocity `w`, prescribe
-`theta*w*C_in` at a Danckwerts top boundary. Use zero Neumann flux at the
+`kappa*w*C_in` at a Danckwerts top boundary. Use zero Neumann flux at the
 bottom for a free outlet. A deposition flux also uses `'danckwerts'`.
 
 Use `'danckwerts'` for inlets. With a `'flux'` or `'neumann'` inlet
@@ -141,7 +150,7 @@ Use `'danckwerts'` for inlets. With a `'flux'` or `'neumann'` inlet
 concentrations can grow spuriously at cell Péclet numbers
 `Pe = |w|*dx/D > 2`. For uniform porosity, the inlet diagonal
 contribution `s_b*(1 - Pe/2)` becomes negative and anti-diffusive,
-where `s_b = theta*D*dt/dx**2`.
+where `s_b = kappa*D*dt/dx**2`.
 
 ## Dissolved vs. Solid Species
 
@@ -153,6 +162,7 @@ phi = 0.9
 column.add_species(
     theta=1-phi,
     name='OM',
+    phase='solid',
     D=20,
     init_conc=10,
     bc_top_value=100,
@@ -169,14 +179,59 @@ Solids typically have:
 
 ## Defining Reactions
 
-Same as batch - use `constants`, `rates`, and `dcdt`:
+Declare a rate's carrier with `add_rate(name, expression, per=...)` and
+write each derivative as a stoichiometric sum. This example transfers a
+solute to an immobile solid using precipitation per pore-water volume and
+dissolution per mass of solid.
 
 ```python
-column.constants['k'] = 0.5
-column.rates['R1'] = 'k * OM * O2'
-column.dcdt['OM'] = '-R1'
-column.dcdt['O2'] = '-R1'
+from porousmedialab import Column
+
+column = Column(length=1, dx=0.1, tend=0.1, dt=0.01)
+phi = 0.7 + 0.2 * (1 - column.x)
+column.add_species(phi, 'A', 0.1, 1, 0, 'total_flux', 0, 'total_flux',
+                   phase='aqueous')
+column.add_species(1 - phi, 'S', init_conc=0.1, mobile=False,
+                   phase='solid', density=2.65)
+
+column.add_rate('precipitation', '0.5 * A', per='aqueous')
+column.add_rate('dissolution', '0.2 * S', per='S')
+column.dcdt['A'] = '-precipitation + dissolution'
+column.dcdt['S'] = 'precipitation - dissolution'
+column.solve(verbose=False)
+total_inventory = column.inventory('A') + column.inventory('S')
 ```
+
+The default `per='aqueous'` selects pore-water volume. Use `per='solid'`
+for solid volume or pass a registered species name to use its carrier, such
+as `per='S'` for mass of solids above. Phase names take precedence over species
+names. Phase bases require a species of that phase when a conversion is
+needed. `column.rate_basis` is a read-only view of the declared bases.
+A plain `column.rates[name] = expression` assignment or `add_rate(..., per=None)`
+stores an unscaled rate.
+
+Each occurrence of a declared rate `R` uses the following conversion, with
+`F = theta_solid / theta_aqueous` evaluated at every node.
+
+| Rate carrier | Target carrier | Term |
+| --- | --- | --- |
+| Same carrier as the target | Same carrier as the rate | `R` |
+| Pore-water volume | Solid volume | `R / F` |
+| Solid volume | Pore-water volume | `R * F` |
+| Any other differing pair | Species capacity `kappa_target` | `R * (kappa_rate / kappa_target)` |
+
+A converted rate can appear in sums, with unary signs, multiplied by a
+coefficient free of converted rates, or in a division numerator. Expressions
+such as `R**2`, `1/R`, and `exp(R)` raise an error when `R` needs conversion.
+`column.effective_dcdt()` returns the expressions used by the solvers without
+editing `column.dcdt`. After `reconstruct_rates()`, `estimated_rates` uses
+each rate's own basis and the species rate histories use each species' units.
+
+`inventory()` integrates `kappa*C` over depth using half cells at the
+boundaries. Flux boundaries take values per bulk area, and Dirichlet
+boundaries take values in the species' concentration units. A mass-basis
+species cannot bind to `ColumnWaterFlow`. A conversion cannot use a
+water-flow-bound species as its source or target.
 
 Use `column.set_constants(k=k_by_node)` to update reaction constants between
 integration steps. Each value must be a finite real scalar or have shape
@@ -189,7 +244,9 @@ leaves the transport matrices intact. The call can also include `pKa`,
 Register an aqueous and a gas species, then call
 `column.add_partition_equilibrium(aq, gas, Hcc)` with their names and the
 dimensionless ratio `Hcc = C_aq / C_gas`. Partitioning conserves
-`theta_aq * C_aq + theta_gas * C_gas` using each species' own `theta`.
+`kappa_aq * C_aq + kappa_gas * C_gas` using each species' carrier capacity.
+A mass-basis solid can serve as the partition partner for linear sorption.
+Use `Hcc = 1/Kd` for the partition law `C_solid = Kd * C_aq`.
 `henry_equilibrium` is an alias. For acid-base equilibrium, follow the
 [Batch Guide](batch-guide.md#advanced-acid-base-equilibrium).
 
@@ -306,13 +363,19 @@ Pass `None` or the next logical step index to `change_boundary_conditions`
 to change inputs for the next step. Use index `0` during setup to update initial
 Dirichlet pins and reset seeds. Each transported species retains up to eight
 LU factorizations by step width and canonical boundary kinds. Boundary values
-reuse factors. Changing `theta`, `w`, or `D` retires that species' factors.
+reuse factors. Changing `theta`, `density`, `w`, or `D` retires the affected
+transport factors. Reaction conversion factors refresh after a carrier
+capacity changes, including for immobile species. Update the `theta` of all
+species in the same declared phase before the next step. To change a solid's
+density, replace `species[name]['density']` with a positive finite scalar or
+length-`N` array. Calling `add_rate` with a new declaration or editing the
+phase or density basis changes the model structure and requires `reset()`.
 
 ## Depth-dependent diffusion
 
 Supply one effective diffusivity per node, such as a molecular diffusivity
 adjusted for local tortuosity plus a mixing diffusivity. The finite-volume
-operator takes the harmonic mean of the neighbouring products `theta * D`.
+operator takes the harmonic mean of the neighbouring products `kappa * D`.
 This preserves a single conservative flux through interfaces where both
 properties jump. Scalar and uniform-array diffusivities use the same
 arithmetic. The flux estimators use the local endpoint value of `D`.
@@ -378,10 +441,10 @@ on the stored profiles if you plan to reconstruct rates.
 ## Flux Estimation
 
 `estimate_flux_at_top` and `estimate_flux_at_bottom` return the diffusive plus
-advective flux `J = theta*(-D*dC/dx + w*C)` at the boundary node, signed
+advective flux `J = kappa*(-D*dC/dx + w*C)` at the boundary node, signed
 positive **out of the column**: `-J` at the top (upward) and `J` at the bottom
-(downward). Inflow is negative. `theta` and `w` are the values at the boundary
-node. The unit is concentration × length / time per unit bulk area.
+(downward). Inflow is negative. `kappa` and `w` are the values at the boundary
+node. The unit is substance amount per unit time and bulk area.
 
 ```python
 # Flux at top boundary over time

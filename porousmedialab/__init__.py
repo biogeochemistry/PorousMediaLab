@@ -7,7 +7,7 @@ try:
     __version__ = _version('porousmedialab')
 except _PackageNotFoundError:
     # Keep the source-tree fallback in sync with pyproject.toml.
-    __version__ = '4.10.0'
+    __version__ = '4.11.0'
 
 __all__ = ['Batch', 'Calibrator', 'Column', 'NegativeConcentrationError',
            'StepReport', 'StepState', '__version__']
