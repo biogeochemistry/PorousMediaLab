@@ -25,6 +25,7 @@ CONCENTRATION_CLIP_MAX = 1e+16
 _SCIPY_RTOL = 1e-3
 _SCIPY_ATOL = 1e-6
 _PECLET_TOL = 1e-12
+_PECLET_LIMIT = 2 * (1 + _PECLET_TOL)
 _CSR_INDEX_DTYPES = (np.dtype('int32'), np.dtype('int64'))
 _FLOAT64_DTYPE = np.dtype('float64')
 # solve_ivp methods selectable through Lab.scipy_method. LSODA is the default.
@@ -87,7 +88,7 @@ class TransportStabilityWarning(UserWarning):
 
 @dataclass(frozen=True)
 class TransportDiagnostics:
-    """Dimensionless checks for the assembled Crank-Nicolson matrices."""
+    """Checks for the assembled theta-method matrices and chosen face stencil."""
 
     peclet: float  # Largest directional face Peclet over active rows.
     courant: float  # Maximum absolute Courant number.
@@ -99,6 +100,10 @@ class TransportDiagnostics:
     _boundary_kinds: tuple = field(default=(None, None), repr=False)
     exchange_number: float = 0.0  # Maximum alpha*dt over active rows.
 
+    time_weight: float = 0.5
+    advection: str = 'central'
+    upwind_faces: int = 0
+
     def message(self, species=None):
         """Return warning text for implicit positivity loss or boundary growth."""
         if not (self.loses_positivity or self.anti_diffusive):
@@ -108,26 +113,38 @@ class TransportDiagnostics:
             parts = [f"{prefix} loses implicit positivity."]
         else:
             parts = [f"{prefix} has anti-diffusive boundary growth risk."]
-        large_peclet = self.peclet > 2 * (1 + _PECLET_TOL)
-        if large_peclet:
+        if self.advection == 'central' and self.peclet > _PECLET_LIMIT:
             parts.append(
                 f"The face Peclet number reaches {self.peclet:.6g} (> 2), so central "
                 "advection can oscillate and give negative concentrations. "
                 "Refine the grid until the face Peclet number is at most 2.")
         elif self.loses_positivity:
             parts.append("The implicit tridiagonal matrix fails the M-matrix check. Reduce dt.")
-        for boundary, peclet, kind in zip(
-                ('top', 'bottom'), self.boundary_peclet, self._boundary_kinds):
-            if boundary in self.anti_diffusive:
-                parts.append(_anti_diffusive_message(boundary, peclet, kind))
+        parts.extend(self._boundary_messages())
         for boundary in self.nonpositive_diagonal:
             parts.append(f"The {boundary} boundary row has a non-positive implicit diagonal. "
                          "Reduce dt.")
         parts.append(
             f"(Courant |w|*dt/dx = {self.courant:.6g}, "
             f"effective Fourier number = {self.fourier:.6g}. "
-            "Crank-Nicolson is stable at any dt for pure diffusion.)")
+            f"{_time_scheme_name(self.time_weight)} is stable at any dt for pure diffusion.)")
         return " ".join(parts)
+
+    def _boundary_messages(self):
+        for boundary, peclet, kind in zip(
+                ('top', 'bottom'), self.boundary_peclet, self._boundary_kinds):
+            if boundary in self.anti_diffusive:
+                yield _anti_diffusive_message(boundary, peclet, kind)
+            elif ((self.time_weight, self.advection) != (0.5, 'central')
+                  and self.loses_positivity and kind is BoundaryConditionType.NEUMANN
+                  and peclet > 0):
+                yield (f"The {boundary} 'neumann' inlet advects its own concentration into "
+                       "the column. Use 'danckwerts' at inlets.")
+
+
+def _time_scheme_name(lam):
+    return {0.5: "Crank-Nicolson", 1.0: "Backward Euler"}.get(
+        lam, f"The theta-method with time_weight={lam:.6g}")
 
 
 def _anti_diffusive_message(boundary, peclet, kind):
@@ -140,7 +157,7 @@ def _anti_diffusive_message(boundary, peclet, kind):
 
 
 def transport_diagnostics(AL, AR, phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx,
-                          *, exchange_number=0.0):
+                          *, exchange_number=0.0, time_weight=0.5, advection='central'):
     """Return advection and time-step diagnostics for matrices from the same grid.
 
     The face Peclet number accounts for the harmonic face porosity and only
@@ -149,8 +166,11 @@ def transport_diagnostics(AL, AR, phi, diff_coef, adv_coef, bc_top_type, bc_bot_
     are informational. The implicit positivity flag tests AL for a
     nonsingular M-matrix, allowing roundoff at cancelled off-diagonals.
     Anti-diffusive boundaries can amplify concentration perturbations even
-    when the implicit solve preserves positivity.
+    when the implicit solve preserves positivity. Pass the same time_weight and
+    advection that were used to build the matrices. Only central boundary
+    faces contribute to the anti-diffusive boundary check.
     """
+    lam, advection = _time_weight(time_weight), _advection(advection)
     N = AL.shape[0] if AL.shape else 0
     if AL.shape != (N, N) or AR.shape != (N, N):
         raise ValueError("AL and AR must have matching square shapes")
@@ -160,21 +180,23 @@ def transport_diagnostics(AL, AR, phi, diff_coef, adv_coef, bc_top_type, bc_bot_
     top, bottom = _validate_bc_combination(bc_top_type, bc_bot_type)
     pe_up, pe_lo, advective_peclet, face_scale, coupling_tol = (
         _transport_peclet(phi, w, diff_coef, dt, dx))
+    boundary_pe = _boundary_peclet(top, bottom, advective_peclet, face_scale)
+    beta = _face_upwind_mask(advection, pe_up, pe_lo, boundary_pe)
     # Dirichlet rows have no neighbour entry, including on a two-node grid.
     if top is BoundaryConditionType.DIRICHLET:
         pe_up = pe_up[1:]
     if bottom is BoundaryConditionType.DIRICHLET:
         pe_lo = pe_lo[:-1]
     peclet = max(float(np.max(pe_up, initial=0.0)), float(np.max(pe_lo, initial=0.0)))
-    boundary_peclet, anti_diffusive, nonpositive = _boundary_diagnostics(
-        AL, top, bottom, advective_peclet, face_scale)
+    anti_diffusive, nonpositive = _boundary_diagnostics(AL, top, bottom, boundary_pe, beta)
     return TransportDiagnostics(
         peclet=peclet, courant=float(np.max(np.abs(w)) * dt / dx),
         fourier=float(np.max(1.0 - AR.diagonal() / phi)),
-        boundary_peclet=boundary_peclet, anti_diffusive=anti_diffusive,
+        boundary_peclet=boundary_pe, anti_diffusive=anti_diffusive,
         nonpositive_diagonal=nonpositive, _boundary_kinds=(top, bottom),
         loses_positivity=not _is_transport_m_matrix(AL, coupling_tol),
-        exchange_number=exchange_number)
+        exchange_number=exchange_number, time_weight=lam, advection=advection,
+        upwind_faces=int(np.count_nonzero(beta)) if beta is not None else 0)
 
 
 def _transport_peclet(phi, w, D, dt, dx):
@@ -193,21 +215,39 @@ def _transport_peclet(phi, w, D, dt, dx):
     return upper, lower, advection, face, tolerance
 
 
-def _boundary_diagnostics(AL, top, bottom, advective_peclet, phi_face):
-    anti_diffusive, boundary_peclet, nonpositive = [], [], []
-    boundaries = (('top', top, 0, 1), ('bottom', bottom, -1, -1))
-    for name, kind, node, inward in boundaries:
+def _boundary_peclet(top, bottom, advective_peclet, phi_face):
+    result = []
+    for kind, node, inward in ((top, 0, 1), (bottom, -1, -1)):
         if kind is BoundaryConditionType.DIRICHLET:
-            boundary_peclet.append(0.0)
+            result.append(0.0)
             continue
         sigma = 1 if kind is BoundaryConditionType.DANCKWERTS else -1
         pe = float(-sigma * inward * advective_peclet[node] / phi_face[node])
-        boundary_peclet.append(max(pe, 0.0))
-        if pe > 2 * (1 + _PECLET_TOL):
+        result.append(max(pe, 0.0))
+    return tuple(result)
+
+
+def _face_upwind_mask(advection, pe_up, pe_lo, boundary_pe):
+    if advection == 'central':
+        return None
+    if advection == 'upwind':
+        return np.ones(pe_up.shape, dtype=bool)
+    beta = (pe_up > _PECLET_LIMIT) | (pe_lo > _PECLET_LIMIT)
+    beta[0] |= boundary_pe[0] > _PECLET_LIMIT
+    beta[-1] |= boundary_pe[-1] > _PECLET_LIMIT
+    return beta if np.any(beta) else None
+
+
+def _boundary_diagnostics(AL, top, bottom, boundary_pe, beta):
+    anti_diffusive, nonpositive = [], []
+    for name, kind, node, pe in zip(('top', 'bottom'), (top, bottom), (0, -1), boundary_pe):
+        if kind is BoundaryConditionType.DIRICHLET:
+            continue
+        if pe > _PECLET_LIMIT and (beta is None or not beta[node]):
             anti_diffusive.append(name)
         if AL[node, node] <= 0:
             nonpositive.append(name)
-    return tuple(boundary_peclet), tuple(anti_diffusive), tuple(nonpositive)
+    return tuple(anti_diffusive), tuple(nonpositive)
 
 
 def _is_transport_m_matrix(AL, coupling_tol):
@@ -228,14 +268,15 @@ def _is_transport_m_matrix(AL, coupling_tol):
     return bool(np.isfinite(pivot) and pivot > 0)
 
 
-def _warn_if_unstable(diagnostics, species=None, stacklevel=3, *, lam=0.5):
+def _warn_if_unstable(diagnostics, species=None, stacklevel=3):
     message = diagnostics.message(species)
-    explicit, number = 1 - lam, diagnostics.exchange_number
+    lam, number = diagnostics.time_weight, diagnostics.exchange_number
+    explicit = 1 - lam
     if explicit * number > 1:
+        scheme = "Crank-Nicolson exchange" if lam == 0.5 else f"Exchange with time_weight={lam:.6g}"
         exchange_message = (
             f"exchange number {number:.3g} exceeds {1 / explicit:.3g}: "
-            "Crank-Nicolson exchange changes the sign of C - C0; "
-            "reduce dt or use theta=1 (#111)")
+            f"{scheme} changes the sign of C - C0; reduce dt or use time_weight=1.0")
         message = f"{message} {exchange_message}" if message else exchange_message
     if message is not None:
         warnings.warn(message, TransportStabilityWarning, stacklevel=stacklevel)
@@ -610,6 +651,20 @@ def _validate_transport_inputs(phi, diff_coef, adv_coef, dt, dx, N):
     return phi, w, D
 
 
+def _time_weight(value):
+    numeric = isinstance(value, (int, float, np.integer, np.floating))
+    if (not numeric or isinstance(value, (bool, np.bool_, np.timedelta64))
+            or not 0.5 <= value <= 1.0):
+        raise ValueError(f"time_weight must be a finite real number in [0.5, 1.0], got {value!r}")
+    return float(value)
+
+
+def _advection(value):
+    if type(value) is not str or value not in ('central', 'upwind', 'auto'):
+        raise ValueError(f"advection must be 'central', 'upwind' or 'auto', got {value!r}")
+    return value
+
+
 def _boundary_row(kind, phi_b, s_b, q_b, q_n, inward):
     """Return the diagonal and neighbour entries of AL, then AR.
 
@@ -631,8 +686,8 @@ def _boundary_row(kind, phi_b, s_b, q_b, q_n, inward):
 
 
 def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
-                          dt, dx, N):
-    """Build the Crank-Nicolson matrices AL and AR for transport.
+                          dt, dx, N, *, time_weight=0.5, advection='central'):
+    """Build the theta-method matrices AL and AR for transport.
 
     The equation is d(phi*C)/dt = d/dx(phi*D*dC/dx - phi*w*C).
     Interior control volumes have width dx, and boundary control volumes
@@ -652,6 +707,10 @@ def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
         dt (float): Time step.
         dx (float): Spatial step.
         N (int): Number of mesh nodes.
+        time_weight (float): Implicit weight in [0.5, 1.0], from Crank-Nicolson
+            to backward Euler.
+        advection (str): 'central', donor-node 'upwind', or 'auto', which
+            upwinds faces above the directional or boundary Peclet threshold.
 
     Returns:
         Tuple of CSR matrices (AL, AR).
@@ -662,19 +721,51 @@ def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
             diff_coef is not a finite positive scalar or length-N array, or adv_coef or dt is nonfinite.
         InvalidBoundaryConditionError: If either boundary type is invalid.
     """
-    AL, AR = _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, N)
-    _warn_if_unstable(transport_diagnostics(
-        AL, AR, phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx))
+    lam, advection = _time_weight(time_weight), _advection(advection)
+    args = (phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx)
+    AL, AR = _assemble_AL_AR(*args, N, lam=lam, advection=advection)
+    _warn_if_unstable(transport_diagnostics(AL, AR, *args, time_weight=lam, advection=advection))
     return AL, AR
 
 
 def _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, N,
-                    *, exchange=None, lam=0.5):
+                    *, exchange=None, lam=0.5, advection='central'):
+    AL, AR, _ = _assemble_operator(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
+                                   dt, dx, N, exchange=exchange, lam=lam, advection=advection)
+    return AL, AR
+
+
+def _assemble_operator(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, N,
+                       *, exchange=None, lam=0.5, advection='central'):
     if not isinstance(N, (int, np.integer)) or N < 2:
         raise ValueError(f"N must be an integer >= 2, got {N}")
     phi, w, diff_coef = _validate_transport_inputs(phi, diff_coef, adv_coef, dt, dx, N)
     q = phi * w * dt / dx
     s_face = _face_conductance(phi, diff_coef) * dt / dx / dx
+    top, bottom = _validate_bc_combination(bc_top_type, bc_bot_type)
+    beta = _operator_mask(phi, w, diff_coef, dx, advection, top, bottom)
+    if lam == 0.5 and beta is None:
+        AL, AR = _assemble_cn_central(phi, q, s_face, top, bottom, N)
+    else:
+        AL, AR = _assemble_weighted(phi, q, s_face, top, bottom, N, lam, beta)
+    if exchange is not None:
+        loss = dt * exchange
+        AL.setdiag(AL.diagonal() + lam * loss)
+        AR.setdiag(AR.diagonal() - (1 - lam) * loss)
+    return AL, AR, beta
+
+
+def _operator_mask(phi, w, D, dx, advection, top, bottom):
+    if advection == 'central':
+        return None
+    if advection == 'upwind':
+        return np.ones(phi.size - 1, dtype=bool)
+    pe_up, pe_lo, advective_peclet, face_scale, _ = _transport_peclet(phi, w, D, 1, dx)
+    boundary_pe = _boundary_peclet(top, bottom, advective_peclet, face_scale)
+    return _face_upwind_mask(advection, pe_up, pe_lo, boundary_pe)
+
+
+def _assemble_cn_central(phi, q, s_face, top, bottom, N):
     # spdiags indexes by column. Column j couples to row j+1 through face
     # j+1/2 and to row j-1 through face j-1/2.
     s_lo = np.append(s_face, 0.0)
@@ -689,17 +780,41 @@ def _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, 
         [s_lo / 2 + q / 4, phi - s_diagonal, s_up / 2 - q / 4], [-1, 0, 1], N, N,
         format='csr')
 
-    top_type, bot_type = _validate_bc_combination(bc_top_type, bc_bot_type)
-
     AL[0, 0], AL[0, 1], AR[0, 0], AR[0, 1] = _boundary_row(
-        top_type, phi[0], s_face[0], q[0], q[1], 1)
+        top, phi[0], s_face[0], q[0], q[1], 1)
     AL[-1, -1], AL[-1, -2], AR[-1, -1], AR[-1, -2] = _boundary_row(
-        bot_type, phi[-1], s_face[-1], q[-1], q[-2], -1)
-    if exchange is not None:
-        loss = dt * exchange
-        AL.setdiag(AL.diagonal() + lam * loss)
-        AR.setdiag(AR.diagonal() - (1 - lam) * loss)
+        bottom, phi[-1], s_face[-1], q[-1], q[-2], -1)
     return AL, AR
+
+
+def _assemble_weighted(phi, q, s_face, top, bottom, N, lam, beta):
+    """Assemble from one conservative rate per face, indexed by column."""
+    a, b = q[:-1] / 2, q[1:] / 2
+    if beta is not None:
+        a[beta] = np.maximum(q[:-1][beta], 0)
+        b[beta] = np.minimum(q[1:][beta], 0)
+    lower = np.append(s_face + a, 0.0)
+    upper = np.insert(s_face - b, 0, 0.0)
+    diagonal = np.empty(N)
+    diagonal[1:-1] = s_face[:-1] + s_face[1:]
+    if beta is not None:
+        diagonal[1:-1] += a[1:] - b[:-1]
+    diagonal[0] = _boundary_loss(top, s_face[0], q[0], beta is not None and beta[0])
+    diagonal[-1] = _boundary_loss(bottom, s_face[-1], -q[-1], beta is not None and beta[-1])
+    upper[1] = 0 if top is BoundaryConditionType.DIRICHLET else 2 * upper[1]
+    lower[-2] = 0 if bottom is BoundaryConditionType.DIRICHLET else 2 * lower[-2]
+    mu = 1 - lam
+    AL = spdiags([-lam * lower, phi + lam * diagonal, -lam * upper], [-1, 0, 1], N, N, format='csr')
+    AR = spdiags([mu * lower, phi - mu * diagonal, mu * upper], [-1, 0, 1], N, N, format='csr')
+    return AL, AR
+
+
+def _boundary_loss(kind, diffusion, inward_q, upwind):
+    if kind is BoundaryConditionType.DIRICHLET:
+        return 0.0
+    q = -inward_q if kind is BoundaryConditionType.NEUMANN else inward_q
+    own = max(q, 0.0) if upwind else q / 2
+    return 2 * (diffusion + own)
 
 
 def _diffusion_diagonal(lower, upper):
@@ -735,7 +850,7 @@ def _control_volume_weights(N, dx):
     return weights
 
 
-def _boundary_budget_coefficients(phi, diff_coef, adv_coef, dx, *, exchange=None):
+def _boundary_budget_coefficients(phi, diff_coef, adv_coef, dx, *, exchange=None, beta=None):
     """Return the two inner face coefficients, outer advection and storage."""
     phi = np.asarray(phi, dtype=float)
     w = np.broadcast_to(np.asarray(adv_coef, dtype=float), phi.shape)
@@ -751,15 +866,21 @@ def _boundary_budget_coefficients(phi, diff_coef, adv_coef, dx, *, exchange=None
     else:
         K = _face_conductance(phi, D)
         top_diffusion, bottom_diffusion = float(K[0]) / dx, float(K[-1]) / dx
+    q_next = top_next * float(w[1])
+    q_prev = bottom_prev * float(w[-2])
+    top_face = _budget_face(top_diffusion, q_top, q_next, beta is not None and beta[0])
+    bottom_face = _budget_face(bottom_diffusion, q_prev, q_bottom, beta is not None and beta[-1])
     half_dx = dx / 2
-    coefs = (
-        top_diffusion + q_top / 2, -top_diffusion + top_next * float(w[1]) / 2,
-        bottom_diffusion + bottom_prev * float(w[-2]) / 2, -bottom_diffusion + q_bottom / 2,
-        q_top, q_bottom, half_dx * top, half_dx * bottom,
-    )
+    coefs = (*top_face, *bottom_face, q_top, q_bottom, half_dx * top, half_dx * bottom)
     if exchange is not None:
         coefs += (_control_volume_weights(phi.size, dx) * exchange,)
     return coefs
+
+
+def _budget_face(diffusion, left, right, upwind):
+    if upwind:
+        return diffusion + max(left, 0.0), -diffusion + min(right, 0.0)
+    return diffusion + left / 2, -diffusion + right / 2
 
 
 def _transport_window_budget(coefs, start, solved, top_dirichlet, bottom_dirichlet,
@@ -922,6 +1043,8 @@ def _apply_boundary_values(AR, profile, top_type, bc_top, bot_type, bc_bot,
 def _flux_time_mean(start, end, fixed, lam):
     if fixed or end is None or start == end:
         return start
+    if lam == 1:
+        return end
     return end + (1 - lam) * (start - end)
 
 

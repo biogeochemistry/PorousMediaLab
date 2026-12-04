@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.14.0]
+
+### Added
+- Theta-method transport: `time_weight` (0.5 Crank-Nicolson to 1.0 backward
+  Euler) and `advection` (`'central'`, `'upwind'`, `'auto'`) on `Column` and
+  `add_species`. The same weight applies to boundary rows, flux budgets,
+  time-dependent boundaries and nonlocal exchange. Defaults reproduce
+  4.13.0. (#111)
+
+### Changed
+- `TransportStabilityWarning` names the time scheme for non-default schemes.
+  The nonlocal exchange hint suggests `time_weight=1.0`.
+
 ## [4.13.0] - 2026-12-04
 
 ### Added

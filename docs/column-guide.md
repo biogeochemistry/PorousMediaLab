@@ -18,13 +18,16 @@ column = Column(length=25, dx=0.2, tend=1, dt=0.001, w=0.2)
 - `dt` (float): Timestep, or nominal width in streaming mode
 - `streaming` (bool): Keep a two-slot window for caller-controlled time steps (default `False`).
 - `w` (float): Default advection velocity (burial rate)
+- `time_weight` (float): Implicit transport weight from 0.5 (Crank-Nicolson)
+  to 1.0 (backward Euler). The default is 0.5.
+- `advection` (str): `'central'` (default), `'upwind'`, or `'auto'`.
 - `ode_method` (str): Reaction solver. Options are `'scipy'` (default),
   `'scipy_sequential'`, `'batched_stiff'`, `'rk4'` and `'butcher5'`.
 - `numexpr_threads` (int): Optional process-wide numexpr thread count. Applies
   to `'rk4'`, `'butcher5'` and their rate reconstruction.
 - `splitting` (str): `'lie'` (default) or `'strang'`. Strang splitting gives
-  second-order coupling of transport and kinetics. Equilibrium updates still
-  use first-order splitting.
+  second-order coupling with Crank-Nicolson transport and smooth kinetics.
+  Equilibrium updates still use first-order splitting.
 - `rtol`, `atol` (float): Relative and absolute tolerances for the SciPy and batched stiff solvers.
   Defaults are `1e-3` and `1e-6`. Absolute tolerance is in concentration units.
 - `scipy_method` (str): Integrator for `'scipy'` and the `'batched_stiff'` fallback. Options are
@@ -75,6 +78,8 @@ column.add_species(
 - `bc_top_value`, `bc_bot_value`: Boundary values
 - `bc_top_type`, `bc_bot_type`: See the boundary types below.
 - `w` (float): Species-specific advection velocity (uses column default if not set)
+- `time_weight`, `advection`: Optional overrides for transported species.
+  Each `None` value inherits the corresponding column default at registration.
 - `mobile` (bool or None): Use `False` for immobile species such as solids without bioturbation or reaction accumulators. The default (`None`) follows `int_transport`.
 - `int_transport` (bool): Compatibility alias for `mobile`. Defaults to `True`.
 - `negative_policy` (str or None) overrides the model policy for this species.
@@ -145,7 +150,7 @@ For a feed with concentration `C_in` and downward velocity `w`, prescribe
 `kappa*w*C_in` at a Danckwerts top boundary. Use zero Neumann flux at the
 bottom for a free outlet. A deposition flux also uses `'danckwerts'`.
 
-Use `'danckwerts'` for inlets. With a `'flux'` or `'neumann'` inlet
+Use `'danckwerts'` for inlets. With central advection and a `'flux'` or `'neumann'` inlet
 (top `w > 0` or bottom `w < 0`) and a Dirichlet or closed outlet,
 concentrations can grow spuriously at cell Péclet numbers
 `Pe = |w|*dx/D > 2`. For uniform porosity, the inlet diagonal
@@ -218,10 +223,10 @@ nodes contribute through their boundary budget. The accessor returns step
 amounts by default and step-mean rates with `rate=True`. The discrete
 transport inventory change is `-top_flux - bottom_flux - nonlocal_`.
 
-Exchange uses the same Crank-Nicolson time weighting as transport. For
-pure exchange, the solution preserves the sign of `C - C0` when
-`max(alpha) * dt <= 2` over the active nodes. The solver warns above this
-limit. Reducing the step width keeps the relaxation monotone.
+Exchange uses the species' transport time weight. For pure exchange with a
+constant bath, the solution preserves the sign of `C - C0` when
+`(1 - time_weight) * max(alpha) * dt <= 1` over the active nodes. The solver
+warns above this limit. Backward Euler preserves the sign at any step width.
 
 ## Defining Reactions
 
@@ -744,7 +749,9 @@ use `c` at a Dirichlet boundary, zero Neumann flux, `Q_in * c` at a Danckwerts
 boundary, or `c` for inflow. Evaporation at an `inflow_concentration` top
 concentrates the remaining solute.
 
-Central advection is the default. Choose `advection='upwind'` for
+Species bound to `ColumnWaterFlow` require the default species scheme,
+`time_weight=0.5` and `advection='central'`. The `set_water_flow` keyword
+`advection` controls the water-flow stencil. Choose `'upwind'` for
 advection-dominated flow, and reduce the time step if the Courant number
 is high. Check realised amounts with `boundary_flux`. Set `rate=True`
 to divide by the actual width of each interval. The `estimate_flux_*`
@@ -757,13 +764,40 @@ takes a read-only copy of the input. To detach, first change any
 
 ## Tips
 
-1. **Transport stability.** Crank-Nicolson is stable at any `dt` for pure
-   diffusion. `TransportStabilityWarning` reports loss of implicit positivity
-   or an anti-diffusive boundary row. With uniform porosity, a face Péclet
-   number `|w|*dx/D > 2` can cause oscillations and negative concentrations.
-   The warning identifies non-positive implicit boundary diagonals.
-   `desolver.transport_diagnostics(...)` reports face and boundary Péclet
-   numbers, the Courant number and the effective Fourier number.
+1. **Transport schemes.** Set column defaults at construction. Each transported
+   species can override either keyword in `add_species`. The settings apply
+   to transport, time-dependent boundary data and nonlocal pore-water exchange.
+
+   | Setting | Effect |
+   | --- | --- |
+   | `time_weight=0.5` (default) | Crank-Nicolson, second order in time for smooth transport data |
+   | `0.5 < time_weight < 1.0` | Theta-method, first order in time |
+   | `time_weight=1.0` | Backward Euler, first order in time |
+   | `advection='central'` (default) | Centered advection. A directional face Péclet number above 2 can cause oscillations. |
+   | `advection='upwind'` | First-order donor-node advection on every face, with added numerical diffusion |
+   | `advection='auto'` | Upwind a face when either directional face Péclet number or an applicable boundary Péclet number exceeds 2, up to roundoff tolerance. Center the other faces. |
+
+   With `time_weight=1.0` and `advection='upwind'` or `'auto'`, transport
+   preserves non-negative concentrations at any `dt` for every boundary pair
+   and any non-negative nonlocal exchange rate, provided initial, Dirichlet,
+   inward flux and bath values are non-negative and every `'flux'` side is
+   an outflow, stagnant, or an inlet with `2*abs(w)*dt/dx < 1`. Use
+   `'danckwerts'` at inlets. For a fixed backward Euler scheme with automatic
+   upwinding in a streaming model, for example:
+
+   ```python
+   column = Column(length=10, dx=0.1, tend=1, dt=0.01,
+                   streaming=True, time_weight=1.0, advection='auto')
+   ```
+
+   Crank-Nicolson is stable at any `dt` for pure diffusion. For positivity,
+   `D*dt/dx**2 <= 1` is sufficient in uniform pure diffusion with non-negative
+   inputs. `desolver.transport_diagnostics(...)` reports physical face and
+   boundary Péclet numbers, Courant and effective Fourier numbers, the scheme
+   and the number of upwinded faces. A Fourier number above 1 indicates a
+   negative explicit diagonal. `TransportStabilityWarning` reports loss of
+   implicit positivity, anti-diffusive central boundary rows, or an explicit
+   exchange weight that reverses the sign of the bath concentration difference.
 2. **Grid resolution.** `Column` uses a uniform grid. Choose `dx` small
    enough to put several nodes across the steepest front, such as the
    oxygen penetration depth.

@@ -74,6 +74,9 @@ def _flow_array(flow, field, shape):
     return array
 
 
+_DEFAULT_TRANSPORT_SCHEME = (0.5, 'central')
+
+
 class Column(ColumnPlottingMixin, Lab):
     """Column module solves Advection-Diffusion-Reaction Equation
     in porous media"""
@@ -86,13 +89,13 @@ class Column(ColumnPlottingMixin, Lab):
 
     _defer_transport_history = False
     _TRANSPORT_CACHE_SIZE = 8
-    _TRANSPORT_LAM = 0.5
 
     def __init__(self, length, dx, tend, dt, w=0, ode_method='scipy',
                  numexpr_threads=None, *, tstart=0, splitting='lie',
                  rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
                  scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096,
-                 negative_policy='clip', negative_tol=None, streaming=False):
+                 negative_policy='clip', negative_tol=None, streaming=False,
+                 time_weight=0.5, advection='central'):
         """ initializing the domain of the column model
 
         Arguments:
@@ -109,8 +112,8 @@ class Column(ColumnPlottingMixin, Lab):
             splitting {str} -- 'lie' (default) applies equilibrium after
                 transport and after the reaction step. 'strang' uses half
                 reaction steps around transport and is second order in time
-                for transport with kinetics alone. With 'strang', directly
-                assigned boundary values (such as species['A'].bc_top_value)
+                for Crank-Nicolson transport with kinetics alone. With 'strang',
+                directly assigned boundary values (such as species['A'].bc_top_value)
                 take effect one step earlier than with 'lie'. The 'rk4' and
                 'butcher5' solvers store the mean of the two half-step rates
                 in rates and estimated_rates.
@@ -128,7 +131,12 @@ class Column(ColumnPlottingMixin, Lab):
             negative_policy {str} -- 'clip' (default), 'raise', or 'allow'.
             negative_tol {float or None} -- absolute negative tolerance in
                 concentration units. None uses the solver tolerances and species scale.
+            time_weight {float} -- implicit weight in [0.5, 1.0], from
+                Crank-Nicolson to backward Euler.
+            advection {str} -- 'central', donor-node 'upwind', or 'auto'
+                upwinding above the directional or boundary Peclet threshold.
         """
+        self._transport_defaults = (desolver._time_weight(time_weight), desolver._advection(advection))
         self.splitting = splitting
         if numexpr_threads is not None:
             if numexpr_threads <= 0:
@@ -203,7 +211,9 @@ class Column(ColumnPlottingMixin, Lab):
                     negative_policy=None,
                     mobile=None,
                     phase=None,
-                    density=None):
+                    density=None,
+                    time_weight=None,
+                    advection=None):
         """Add a chemical species to the column model.
 
         Face Peclet numbers above 2 allow central advection to oscillate.
@@ -247,6 +257,10 @@ class Column(ColumnPlottingMixin, Lab):
                 'Temperature' is signed by default.
             negative_policy {str or None} -- 'clip', 'raise', or 'allow' overrides
                 the model policy. None uses the legacy alias or the model policy.
+            time_weight {float or None} -- implicit transport weight in [0.5, 1.0].
+                None inherits the column default. Applies only to transported species.
+            advection {str or None} -- 'central', 'upwind', or 'auto'.
+                None inherits the column default. Applies only to transported species.
         """
         self._validate_species_name(name)
         boundaries = (bc_top_value, bc_top_type, bc_bot_value, bc_bot_type)
@@ -257,6 +271,7 @@ class Column(ColumnPlottingMixin, Lab):
         immobile = mobile is not None and not mobile
         if not immobile:
             D = self._transport_diffusion(name, D, boundaries, int_transport)
+        scheme = self._species_transport_scheme(name, int_transport, time_weight, advection)
         signed, policy = self._species_negative_fields(name, allow_negative, negative_policy)
         top, top_type, bottom, bot_type = boundaries
         species = DotDict(
@@ -269,12 +284,24 @@ class Column(ColumnPlottingMixin, Lab):
             int_transport=int_transport, allow_negative=signed, negative_policy=policy,
         )
         species.update(self._declared_carrier_fields(name, species['theta'], phase, density))
+        if scheme is not None:
+            species['_transport_scheme'] = scheme
         if immobile:
             species['_immobile_declared'] = True
         self._init_boundary_budget(species)
         species['concentration'][:, 0] = init_conc
         self._seed_boundary_inputs(name, species)
         self._register_column_species(name, species)
+
+    def _species_transport_scheme(self, name, transported, time_weight, advection):
+        if not transported:
+            if time_weight is not None or advection is not None:
+                raise ValueError(f"add_species({name!r}): time_weight and advection apply only "
+                                 "to transported species")
+            return None
+        lam_default, advection_default = self.__dict__.get('_transport_defaults', _DEFAULT_TRANSPORT_SCHEME)
+        return (lam_default if time_weight is None else desolver._time_weight(time_weight),
+                advection_default if advection is None else desolver._advection(advection))
 
     def _declared_carrier_fields(self, name, theta, phase, density):
         if phase is not None and (not isinstance(phase, str) or phase not in phase_rates.PHASES):
@@ -522,6 +549,9 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _validate_water_flow_species(self, name):
         species = self.species[name]
+        if species.get('_transport_scheme', _DEFAULT_TRANSPORT_SCHEME) != _DEFAULT_TRANSPORT_SCHEME:
+            raise ValueError(f"ColumnWaterFlow species {name!r} requires time_weight=0.5 "
+                             "and advection='central'")
         if species.get('density') is not None:
             raise ValueError(f"Species {name!r} has density and cannot be bound to ColumnWaterFlow")
         if not species['int_transport']:
@@ -932,27 +962,25 @@ class Column(ColumnPlottingMixin, Lab):
         self._refresh_phase_factors()
         species.update(self._build_operator(element, species, species['D'], self.dt), B=None)
 
-    def _build_operator(self, name, species, D, width, coefs=None):
+    def _build_operator(self, name, species, D, width):
         capacity, w = self._capacity(species), species['w']
         top, bottom = kinds = self._bc_kinds(species)
         arguments = (capacity, D, w, species['bc_top_type'], species['bc_bot_type'], width, self.dx)
         exchange, number = self._operator_exchange(species, capacity, kinds, width)
-        lam = self._TRANSPORT_LAM
-        if exchange is None:
-            AL, AR = desolver._assemble_AL_AR(*arguments, self.N)
-        else:
-            AL, AR = desolver._assemble_AL_AR(*arguments, self.N, exchange=exchange, lam=lam)
-            coefs = None  # The exchange weights depend on this operator's boundary kinds.
-        diagnostics = desolver.transport_diagnostics(AL, AR, *arguments, exchange_number=number)
+        lam, advection = species.get('_transport_scheme', _DEFAULT_TRANSPORT_SCHEME)
+        AL, AR, beta = desolver._assemble_operator(
+            *arguments, self.N, exchange=exchange, lam=lam, advection=advection)
+        diagnostics = desolver.transport_diagnostics(
+            AL, AR, *arguments, exchange_number=number, time_weight=lam, advection=advection)
         desolver._warn_if_unstable(
-            diagnostics, species=name, stacklevel=_reaction_warning_stacklevel() + 1, lam=lam)
+            diagnostics, species=name, stacklevel=_reaction_warning_stacklevel() + 1)
         lu = desolver.factorize_transport_matrix(AL)
-        if coefs is None:
-            coefs = desolver._boundary_budget_coefficients(capacity, D, w, self.dx, exchange=exchange)
+        coefs = desolver._boundary_budget_coefficients(capacity, D, w, self.dx, exchange=exchange, beta=beta)
         window = desolver._prepare_boundary_budget(
             coefs, top is _DIRICHLET, bottom is _DIRICHLET, float(width), self.N == 2, lam)
         return dict(AL=AL, AR=AR, AL_lu=lu, _matrix_bc_kinds=kinds, _exchange=exchange,
-                    _budget_coefs=coefs, _budget_window=window)
+                    _budget_coefs=coefs, _budget_window=window,
+                    _scheme=(lam, advection), _upwind_mask=beta)
 
     @staticmethod
     def _operator_exchange(species, capacity, kinds, width):
@@ -1037,11 +1065,11 @@ class Column(ColumnPlottingMixin, Lab):
         start, end, _ = boundary.levels(source, f"{name!r} c0", t0, t1, None)
         return start, end
 
-    def _exchange_mean(self, species, end):
+    def _exchange_mean(self, species, end, lam):
         levels = species.get('_exchange_levels')
         if levels is None:
             levels = species['bc_top_value'], None if end is None else end[0]
-        return float(desolver._flux_time_mean(*levels, False, self._TRANSPORT_LAM))
+        return float(desolver._flux_time_mean(*levels, False, lam))
 
     def update_diffusion(self, species, D) -> None:
         """Replace effective diffusivity without changing concentrations or budgets."""
@@ -1074,7 +1102,7 @@ class Column(ColumnPlottingMixin, Lab):
         species['B'] = None
 
     def _transport_key_extra(self, species):
-        return ()
+        return species.get('_transport_scheme', _DEFAULT_TRANSPORT_SCHEME)
 
     def _select_operator(self, name, species, width):
         signature = (self._material_bytes(self._capacity(species)), self._material_bytes(species['w']),
@@ -1083,11 +1111,10 @@ class Column(ColumnPlottingMixin, Lab):
             signature += (self._material_bytes(species['_exchange_alpha']),)
         cache = species['_lu_cache']
         same_material = signature == species.get('_material_signature')
-        key = (width, *self._bc_kinds(species)) + self._transport_key_extra(species)
+        key = (float(width), *self._bc_kinds(species)) + self._transport_key_extra(species)
         entry = cache.get(key) if same_material else None
         if entry is None:
-            coefs = species['_budget_coefs'] if same_material else None
-            entry = self._build_operator(name, species, species['D'], width, coefs)
+            entry = self._build_operator(name, species, species['D'], width)
             if not same_material:
                 cache.clear()
                 species['_material_signature'] = signature
@@ -1162,11 +1189,12 @@ class Column(ColumnPlottingMixin, Lab):
             out = species['_rhs_buffer'] = np.empty(self.N)
         end = species.get('_bc_end')
         exchange = species.get('_exchange')
-        c0bar = self._exchange_mean(species, end) if exchange is not None else 0.0
+        lam, _ = species.get('_scheme', _DEFAULT_TRANSPORT_SCHEME)
+        c0bar = self._exchange_mean(species, end, lam) if exchange is not None else 0.0
         profile, B = desolver._apply_boundary_values(
             species.get('AR'), profile, top, species['bc_top_value'],
             bottom, species['bc_bot_value'], self._capacity(species), species['D'],
-            self.dt, self.dx, rhs=rhs, out=out, end=end, lam=self._TRANSPORT_LAM,
+            self.dt, self.dx, rhs=rhs, out=out, end=end, lam=lam,
             exchange=exchange, c0bar=c0bar)
         if pin_step >= 1 and species['int_transport']:
             if top is _DIRICHLET and (delta := profile.item(0) - old_top):
@@ -1531,7 +1559,8 @@ class Column(ColumnPlottingMixin, Lab):
                 self._water_flow_locked = True
             exchange_input = None
             if species.get('_exchange') is not None:
-                exchange_input = profiles[element], solved, self._exchange_mean(species, end_values)
+                lam, _ = species.get('_scheme', _DEFAULT_TRANSPORT_SCHEME)
+                exchange_input = profiles[element], solved, self._exchange_mean(species, end_values, lam)
             desolver._transport_window_budget_values(
                 species['_budget_window'], species['_boundary_pending'],
                 old_top, old_top_next, old_bottom_prev, old_bottom,
