@@ -239,7 +239,10 @@ def test_t7_stream_rematerializes_all_widths_and_uses_legacy_keys(factorization_
     flux = desolver.BoundaryConditionType.NEUMANN
     total_flux = desolver.BoundaryConditionType.DANCKWERTS
     assert set(model.species['S']['_lu_cache']) == {
-        (0.01, flux, flux), (0.02, flux, flux), (0.01, total_flux, flux)}
+        (0.01, flux, flux, 0.5, 'central'),
+        (0.02, flux, flux, 0.5, 'central'),
+        (0.01, total_flux, flux, 0.5, 'central'),
+    }
 
 
 @pytest.mark.parametrize('number', [1.9, 2.0, 2.1, 4.0])
@@ -253,7 +256,7 @@ def test_t8_cn_sign_and_stability_warning(number, recwarn):
     if number > 2:
         assert matching == [
             f"exchange number {number:.3g} exceeds 2: Crank-Nicolson exchange changes the sign "
-            "of C - C0; reduce dt or use theta=1 (#111)"]
+            "of C - C0; reduce dt or use time_weight=1.0"]
     else:
         assert matching == []
 
@@ -268,9 +271,8 @@ def test_t8_dirichlet_rates_do_not_count_toward_warning_or_budget(recwarn):
     assert not [item for item in recwarn if item.category is desolver.TransportStabilityWarning]
 
 
-def test_t8_theta_seam_uses_backward_euler_for_exchange(monkeypatch, recwarn):
-    monkeypatch.setattr(Column, '_TRANSPORT_LAM', 1.0)
-    model = _closed(streaming=True)
+def test_t8_theta_seam_uses_backward_euler_for_exchange(recwarn):
+    model = _closed(streaming=True, time_weight=1.0)
     model.add_nonlocal_exchange('S', 40, c0=([0, 0.1], [0.2, 0.5]))
     report = model.step(0.1)
     expected = (1 + 4 * 0.5) / (1 + 4)
