@@ -520,6 +520,72 @@ column.change_boundary_conditions(
 )
 ```
 
+### Time-dependent values and schedules
+
+Both `add_species()` and `change_boundary_conditions()` accept numbers,
+callables `f(t)` and `(times, values)` tables for boundary values. A callable
+receives a Python float in model time units and returns a finite real scalar.
+Tables use linear interpolation over finite, strictly increasing times and
+must cover the evaluation times. History models check table coverage at
+registration. Transport samples tables at step ends, so use a sufficiently
+small step to resolve changes between knots.
+
+Call `set_boundary()` to update either side independently. Pass a number,
+callable or table to keep the current kind. Pass `(kind, value)` to change it,
+or a list of `(start, kind, value)` entries in increasing time order. Omit a
+side to keep its inputs. This Freeze-Thaw example alternates open and closed
+oxygen exchange:
+
+```python
+import numpy as np
+
+def surface_temperature(t):
+    days = 365 * t
+    mean = 5 if days % 14 < 7 else -10
+    return mean + 5 * np.sin(2 * np.pi * days)
+
+column.set_boundary("Temperature", top=surface_temperature)
+column.set_boundary("O2", top=[
+    (0, "dirichlet", 0.231),
+    (7 / 365, "flux", 0),
+    (14 / 365, "dirichlet", 0.231),
+    (21 / 365, "flux", 0),
+])
+column.solve()
+```
+
+A schedule starts at or before the current time. For a step from `t0` to
+`t1`, the entry is selected at `t1 - 1e-6 * (t1 - t0)` and applies to
+the entire step. A switch exactly at a step end takes effect on the next
+step. Value changes reuse the existing transport factors. A change of kind
+uses the operator for that kind.
+
+| Splitting | Operator order | Dirichlet re-pins |
+| --- | --- | --- |
+| Lie | Transport, equilibrium, reaction, equilibrium | End value after transport |
+| Strang | Half reaction, equilibrium, transport, equilibrium, half reaction, equilibrium | Start value before transport, end value after transport |
+
+Transport couples the start and end Dirichlet values and uses the trapezoidal
+mean of prescribed flux values. The Dirichlet boundary budget uses both
+levels for the interior face. These rules also apply to streaming steps,
+where `t0` is `current_time` and `t1 = t0 + dt`. The two-level forcing is
+second order in time for transport. Lie splitting with reactions remains
+first order.
+
+In history mode, `set_boundary()` sets up the run and pins an initial
+Dirichlet value at `time[0]` without adding to the flux ledger. Use
+`change_boundary_conditions(..., i, ...)` in a manual loop. A source
+attached for step `i >= 1` starts at `time[i-1]`. In streaming mode,
+`set_boundary()` pins the seed while cold and applies subsequent updates on
+the next step. Boundary inputs stay with the model across checkpoint replay.
+
+A numeric update detaches a source on that side. For a sourced side, the
+solver overwrites direct edits to `bc_top_value` or `bc_bot_value` at the
+start of the next step. These attributes hold the evaluated end values
+after the step. Use tables or module-level functions for models you need to
+pickle. Use `copy.deepcopy()` to copy a model with a lambda source.
+`ColumnWaterFlow` species accept numeric boundary values.
+
 ## Complete Example
 
 ```python

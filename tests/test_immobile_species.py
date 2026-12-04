@@ -206,8 +206,8 @@ def run_freeze_thaw(column_type):
     namespace = dict(np=np, Column=column_type)
     for source in code_cells:
         exec(compile(source, str(path), 'exec'), namespace)
-        if source.startswith('for i in range('):
-            assert namespace['i'] == 740
+        if 'ftc.solve(' in source:
+            assert namespace['ftc'].time.size - 1 == 740
             return namespace['ftc']
     pytest.fail('Freeze-Thaw simulation cell was not found')
 

@@ -2,6 +2,7 @@ from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
 from difflib import get_close_matches
+from itertools import product
 from math import isfinite
 import warnings
 
@@ -10,7 +11,7 @@ import numexpr as ne
 from pathlib import Path
 
 import porousmedialab.desolver as desolver
-from porousmedialab import phase as phase_rates
+from porousmedialab import boundary, phase as phase_rates
 from porousmedialab.dotdict import DotDict
 from porousmedialab.lab import (Lab, NumericalInstabilityError, _is_zero_dcdt,
                                  _reaction_warning_stacklevel, build_regular_grid)
@@ -23,6 +24,10 @@ _ZERO_BOUNDARY_BUDGET = (0.0,) * 4
 _ZERO_DCDT = '0'
 _MISSING = object()
 _BOUNDARY_FIELDS = ('bc_top_value', 'bc_top_type', 'bc_bot_value', 'bc_bot_type')
+_BOUNDARY_ARGS = ('bc_top_type', 'bc_top_value', 'bc_bot_type', 'bc_bot_value')
+_BOUNDARY_SIDES = ('top', 'bottom')
+_EMPTY_BOUNDARY = (None, None)
+_BOUNDARY_UNDO = (*_BOUNDARY_ARGS, '_bc_inputs', '_bc_cache', '_bc_end')
 
 
 # One-sided first-derivative stencils at a boundary node, keyed by accuracy
@@ -206,14 +211,14 @@ class Column(ColumnPlottingMixin, Lab):
             name {str} -- name of the element. 'TIME' is reserved by the solver.
             D {float or array-like} -- effective diffusion at the grid nodes
             init_conc {float or numpy.array} -- initial concentration
-            bc_top_value {float} -- concentration for 'dirichlet'/'constant',
+            bc_top_value {number, callable or table} -- concentration for 'dirichlet'/'constant',
                 inward diffusive flux (-kappa*D*dC/dx) for 'neumann'/'flux',
                 or inward total flux (-kappa*D*dC/dx + kappa*w*C) for
                 'danckwerts'/'total_flux'. Depth x increases downward and
                 kappa is theta for volume or theta*density for mass.
             bc_top_type {str or None} -- top boundary type. None is valid
                 for species without transport.
-            bc_bot_value {float} -- concentration or inward flux as above.
+            bc_bot_value {number, callable or table} -- concentration or inward flux as above.
                 Inward flux at the bottom is positive upward. Zero Neumann
                 flux allows advective exchange. Zero Danckwerts flux closes
                 the boundary.
@@ -260,6 +265,7 @@ class Column(ColumnPlottingMixin, Lab):
             species['_immobile_declared'] = True
         self._init_boundary_budget(species)
         species['concentration'][:, 0] = init_conc
+        self._seed_boundary_inputs(name, species)
         self._register_column_species(name, species)
 
     def _declared_carrier_fields(self, name, theta, phase, density):
@@ -336,7 +342,10 @@ class Column(ColumnPlottingMixin, Lab):
 
     def __getstate__(self):
         state = super().__getstate__()
-        if state.get('_phase_bindings'):
+        has_sources = any('_bc_inputs' in species for species in self.species.values())
+        if self.streaming or has_sources:
+            state['dynamic_functions'] = self._pickle_dynamic_functions()
+        if self.streaming or has_sources or state.get('_phase_bindings'):
             # SuperLU cannot be serialized. Preserve the active matrices and
             # let the rolling window repopulate its width-specific cache.
             state['species'] = DotDict({name: self._transport_pickle_state(species)
@@ -496,12 +505,18 @@ class Column(ColumnPlottingMixin, Lab):
         if not names or len(set(names)) != len(names):
             raise ValueError("Select at least one species and list each species only once")
         for name in names:
-            if self.species[name].get('density') is not None:
-                raise ValueError(f"Species {name!r} has density and cannot be bound to ColumnWaterFlow")
-            if not self.species[name]['int_transport']:
-                raise ValueError(f"Species {name!r} has int_transport=False (immobile, mobile=False)")
+            self._validate_water_flow_species(name)
         self._validate_water_flow_equilibria(names)
         return names
+
+    def _validate_water_flow_species(self, name):
+        species = self.species[name]
+        if species.get('density') is not None:
+            raise ValueError(f"Species {name!r} has density and cannot be bound to ColumnWaterFlow")
+        if not species['int_transport']:
+            raise ValueError(f"Species {name!r} has int_transport=False (immobile, mobile=False)")
+        if any(map(boundary.keep_input, species.get('_bc_inputs', ()))):
+            self._reject_water_flow_source(name)
 
     def _validate_water_flow_equilibria(self, selected):
         selected = set(selected)
@@ -589,6 +604,121 @@ class Column(ColumnPlottingMixin, Lab):
                               desolver.TransportStabilityWarning, stacklevel=stacklevel)
         return key
 
+    def _boundary_span(self, start):
+        return None if self.streaming else (start, float(self.time[-1]))
+
+    def _fixed_boundary_inputs(self, name, args, start):
+        span = self._boundary_span(start)
+        values = args[1::2]
+        try:
+            return tuple(boundary.fixed(kind, boundary.parse_value(value, f"{name!r} {side}", span))
+                         for side, kind, value in zip(_BOUNDARY_SIDES, args[::2], values))
+        except (TypeError, ValueError):
+            if self.streaming and not any(map(boundary.source_form, values)):
+                # Preserve validation for legacy streaming calls with scalar inputs.
+                self._validate_stream_boundary_values(*values)
+            raise
+
+    def _seed_boundary_inputs(self, name, species):
+        if not species['int_transport']:
+            return
+        start = float(self.time[0])
+        inputs = self._fixed_boundary_inputs(name, tuple(species[key] for key in _BOUNDARY_ARGS), start)
+        if not any(map(boundary.keep_input, inputs)):
+            return
+        desolver._validate_bc_combination(species['bc_top_type'], species['bc_bot_type'])
+        args, _, cache = self._boundary_levels(name, species, inputs, start, start)
+        policy = species['negative_policy'] or self._negative_policy
+        if policy == 'raise' and not species['allow_negative']:
+            values = self._dirichlet_values(*args)
+            self._check_negative('input', 0, {name: values}, {name: species['concentration'][:, 0]})
+        species.update(zip(_BOUNDARY_ARGS, args))
+        self._store_boundary_inputs(species, inputs, cache)
+
+    @staticmethod
+    def _reject_water_flow_source(name):
+        raise ValueError(f"Time-dependent boundary values are not supported for ColumnWaterFlow species ({name!r})")
+
+    @staticmethod
+    def _store_boundary_inputs(species, inputs, cache, *, pending=False):
+        if not pending:
+            inputs = tuple(map(boundary.keep_input, inputs))
+        if any(inputs):
+            species.update(_bc_inputs=inputs, _bc_cache=cache)
+        else:
+            species.pop('_bc_inputs', None)
+            species.pop('_bc_cache', None)
+
+    @staticmethod
+    def _boundary_levels(name, species, inputs, t0, t1, cache=_EMPTY_BOUNDARY):
+        args, ends, evaluated = [], [], []
+        for index, (side, entries, cached) in enumerate(zip(_BOUNDARY_SIDES, inputs, cache)):
+            if entries is None:
+                kind, value = (species[key] for key in _BOUNDARY_ARGS[2 * index:2 * index + 2])
+                end = record = None
+            else:
+                entry = boundary.in_force(entries, t0, t1)
+                kind = _lower_bc_type(entry.kind)
+                value, end, record = boundary.levels(entry, f"{name!r} {side}", t0, t1, cached)
+            args.extend((kind, value))
+            ends.append(end)
+            evaluated.append(record)
+        return tuple(args), tuple(ends), tuple(evaluated)
+
+    @staticmethod
+    def _boundary_input_kinds(species, inputs):
+        for key, entries in zip(_BOUNDARY_ARGS[::2], inputs):
+            yield dict.fromkeys(str(entry.kind).lower() for entry in entries) if entries else (species[key],)
+
+    def _validate_boundary_inputs(self, name, species, inputs):
+        if species.get('_water_flow') and any(map(boundary.keep_input, inputs)):
+            self._reject_water_flow_source(name)
+        parser = desolver._water_flow_bc_kinds if species.get('_water_flow') else desolver._validate_bc_combination
+        for top, bottom in product(*self._boundary_input_kinds(species, inputs)):
+            parser(top, bottom)
+
+    def set_boundary(self, species, *, top=None, bottom=None) -> None:
+        """Set a side's value, (kind, value), or list of (start, kind, value).
+
+        Values may be numbers, callables of model time, or (times, values)
+        interpolation tables. None preserves the side. A schedule uses the
+        entry at the step end, with a switch at that end applied from the
+        next step. Dirichlet re-pins use the start value before transport
+        and the end value after transport. Fluxes use the trapezoidal mean.
+
+        In history mode this is a setup call at time[0]. In streaming mode
+        subsequent updates apply with the next step. Changes to values
+        reuse the transport factorization.
+        """
+        state = self.species[species]
+        if state.get('_immobile_declared'):
+            raise ValueError(f"Species {species!r} is immobile (mobile=False) and takes no boundary conditions")
+        if not state['int_transport']:
+            raise ValueError(f"Species {species!r} is not transported (int_transport=False)")
+        if top is None and bottom is None:
+            return
+        start = self.current_time if self.streaming else float(self.time[0])
+        inputs, cache = self._replace_boundary_inputs(species, state, (top, bottom), start)
+        self._validate_boundary_inputs(species, state, inputs)
+        if self.streaming and self._stream_started:
+            self._store_boundary_inputs(state, inputs, cache, pending=True)
+            return
+        args, _, cache = self._boundary_levels(species, state, inputs, start, start, cache)
+        self._change_boundary_at_index(species, 0, args, False)
+        self._store_boundary_inputs(state, inputs, cache)
+
+    def _replace_boundary_inputs(self, name, species, specs, start):
+        inputs = list(species.get('_bc_inputs', _EMPTY_BOUNDARY))
+        cache = list(species.get('_bc_cache', _EMPTY_BOUNDARY))
+        span = self._boundary_span(start)
+        for index, (side, spec, key) in enumerate(zip(_BOUNDARY_SIDES, specs, _BOUNDARY_ARGS[::2])):
+            if spec is not None:
+                old = inputs[index]
+                kind = old[0].kind if boundary.is_fixed(old) else species[key]
+                inputs[index] = boundary.parse_side(spec, kind, f"{name!r} {side}", start, span)
+                cache[index] = None
+        return tuple(inputs), tuple(cache)
+
     def change_boundary_conditions(self, element, i, bc_top_value, bc_top_type,
                                    bc_bot_value, bc_bot_type, *, verbose=False):
         """Set boundary values and rebuild matrices if a boundary kind changes.
@@ -599,15 +729,32 @@ class Column(ColumnPlottingMixin, Lab):
         element, i) after editing theta, density, D or w for a transported species.
         Call before integrate_one_timestep(i) to record a Dirichlet re-pin
         in the boundary flux for step i. Set verbose=True to print changes.
+        A callable or (times, values) table is attached at the start time
+        of step i, or at time[0] for i=0. A number detaches that side's source.
         Species declared with mobile=False have no boundary conditions.
         """
-        if self.species.get(element, {}).get('_immobile_declared'):
+        species = self.species[element]
+        if species.get('_immobile_declared'):
             raise ValueError(f"Species {element!r} is immobile (mobile=False) and takes no boundary conditions")
-        top_type, bot_type = _lower_bc_type(bc_top_type), _lower_bc_type(bc_bot_type)
+        args = (_lower_bc_type(bc_top_type), bc_top_value, _lower_bc_type(bc_bot_type), bc_bot_value)
+        water_flow = species.get('_water_flow')
+        if water_flow and any(map(boundary.source_form, args[1::2])):
+            self._reject_water_flow_source(element)
+        if water_flow or not species['int_transport']:
+            self._change_boundary_at_index(element, i, args, verbose)
+            return
+        start = self.current_time if self.streaming else float(self.time[max(0, i - 1)])
+        inputs = self._fixed_boundary_inputs(element, args, start)
+        self._validate_boundary_inputs(element, species, inputs)
+        args, _, cache = self._boundary_levels(element, species, inputs, start, start)
+        self._change_boundary_at_index(element, i, args, verbose)
+        self._store_boundary_inputs(species, inputs, cache)
+
+    def _change_boundary_at_index(self, element, i, args, verbose):
         if self.streaming:
-            return self._change_streaming_boundary(
-                element, i, top_type, bc_top_value, bot_type, bc_bot_value)
-        self._change_history_boundary(element, i, top_type, bc_top_value, bot_type, bc_bot_value, verbose)
+            self._change_streaming_boundary(element, i, *args)
+        else:
+            self._change_history_boundary(element, i, *args, verbose)
 
     def _change_history_boundary(self, element, i, top_type, bc_top_value, bot_type, bc_bot_value, verbose):
         species = self.species[element]
@@ -909,7 +1056,7 @@ class Column(ColumnPlottingMixin, Lab):
         profile, B = desolver._apply_boundary_values(
             species.get('AR'), profile, top, species['bc_top_value'],
             bottom, species['bc_bot_value'], self._capacity(species), species['D'],
-            self.dt, self.dx, rhs=rhs, out=out)
+            self.dt, self.dx, rhs=rhs, out=out, end=species.get('_bc_end'))
         if pin_step >= 1:
             if (top is _DIRICHLET and (delta := profile.item(0) - old_top)
                     and species['int_transport']):
@@ -1038,11 +1185,65 @@ class Column(ColumnPlottingMixin, Lab):
     def integrate_one_timestep(self, i):
         """Advance one step and record its boundary exchange and equilibrium."""
         self._require_history("integrate_one_timestep")
+        if i >= 1:
+            self._prepare_history_inputs(i)
         if self.water_flow is not None and not self._water_flow_locked and i >= 1:
             self._lock_water_flow()
         self._integrate_one_timestep(i)
         if i >= 1:
             self._record_boundary_window(i)
+
+    def _plan_boundary_inputs(self, i, t0, t1):
+        plans = []
+        for name, species in self.species.items():
+            inputs = species.get('_bc_inputs')
+            if inputs is None:
+                continue
+            args, end, cache = self._boundary_levels(name, species, inputs, t0, t1, species['_bc_cache'])
+            self._check_boundary_negative(name, i, *args)
+            if end != _EMPTY_BOUNDARY:
+                top, start_top, bottom, start_bottom = args
+                self._check_boundary_negative(name, i, top, start_top if end[0] is None else end[0],
+                                              bottom, start_bottom if end[1] is None else end[1])
+            plans.append((name, species, args, end, inputs, cache))
+        return plans
+
+    def _prepare_history_inputs(self, i):
+        t0, t1 = float(self.time[i - 1]), float(self.time[i])
+        try:
+            plans = self._plan_boundary_inputs(i, t0, t1)
+        except FloatingPointError as error:
+            # Keep callback failures distinct from failures in the solver.
+            errors = self.__dict__.get('_history_input_errors')
+            if errors is not None:
+                errors.append(error)
+            raise
+        for name, species, args, end, inputs, cache in plans:
+            self._change_history_boundary(name, i, *args, False)
+            self._store_boundary_inputs(species, inputs, cache)
+            if end != _EMPTY_BOUNDARY:
+                species.update(_bc_end=end, B=None)
+
+    def _prepare_stream_inputs(self, t0, t1):
+        for _, species, args, end, inputs, cache in self._plan_boundary_inputs(1, t0, t1):
+            species.update(zip(_BOUNDARY_ARGS, args))
+            self._store_boundary_inputs(species, inputs, cache)
+            if end != _EMPTY_BOUNDARY:
+                species['_bc_end'] = end
+
+    @contextmanager
+    def _stream_transaction(self):
+        saved = [(species, {key: species[key] for key in _BOUNDARY_UNDO if key in species})
+                 for species in self.species.values() if '_bc_inputs' in species]
+        with super()._stream_transaction() as snapshot:
+            try:
+                yield snapshot
+            except BaseException:
+                for species, fields in saved:
+                    for key in _BOUNDARY_UNDO:
+                        species.pop(key, None)
+                    species.update(fields)
+                raise
 
     def _record_boundary_window(self, i):
         for species in self.species.values():
@@ -1187,6 +1388,7 @@ class Column(ColumnPlottingMixin, Lab):
         solved = species['AL_lu'].solve(rhs)
         end = solved.item
         solved_top, solved_bottom = end(0), end(-1)
+        end_values = species.pop('_bc_end', None)
         if i >= 1:
             if not (self.streaming or self._water_flow_locked):
                 if self.water_flow is not None:
@@ -1196,8 +1398,23 @@ class Column(ColumnPlottingMixin, Lab):
                 species['_budget_window'], species['_boundary_pending'],
                 old_top, old_top_next, old_bottom_prev, old_bottom,
                 solved_top, end(1), end(-2), solved_bottom,
+                dirichlet_start=self._dirichlet_start_levels(species, end_values),
             )
+        if end_values is not None:
+            self._finish_boundary_levels(species, end_values)
         self._finish_legacy_transport(element, i, species, solved, solved_top, solved_bottom)
+
+    def _dirichlet_start_levels(self, species, end):
+        if end is None:
+            return None
+        return tuple(species[key] if value is not None and kind is _DIRICHLET else None
+                     for key, kind, value in zip(_BOUNDARY_ARGS[1::2], self._bc_kinds(species), end))
+
+    @staticmethod
+    def _finish_boundary_levels(species, end):
+        for key, value in zip(_BOUNDARY_ARGS[1::2], end):
+            if value is not None:
+                species[key] = value
 
     def _finish_legacy_transport(self, element, i, species, solved, solved_top, solved_bottom):
         refresh = self.update_matrices_due_to_bc
