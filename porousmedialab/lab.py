@@ -165,9 +165,9 @@ def _matches_boundary_window(window):
     if not isinstance(window, tuple) or len(window) != 2:
         return False
     history, pending = window
-    return (isinstance(history, tuple) and len(history) == 4
+    return (isinstance(history, tuple) and len(history) in (4, 5)
             and all(_matches_boundary_values(row, 2) for row in history)
-            and _matches_boundary_values(pending, 4))
+            and _matches_boundary_values(pending, len(history)))
 
 
 def _matches_boundary_values(values, size):
@@ -293,14 +293,14 @@ class _StepLedger:
         fluxes = [MappingProxyType(dict(zip(names, map(float, values))))
                   for values in zip(*model._stream_fluxes(names))]
         if not fluxes:
-            fluxes = [MappingProxyType({})] * 4
+            fluxes = [MappingProxyType({})] * 5
         counts = model.clamp_count
         counts = replace(counts, by_species=MappingProxyType(counts.by_species))
         return StepReport(
             t0, float(model.time[1]), width, model.step_index + 1,
             _reported_amounts(names, self.initial),
             _reported_amounts(names, self.inventory(model.profiles, model.N)),
-            *fluxes, MappingProxyType(dict.fromkeys(names, 0.0)),
+            *fluxes,
             _reported_amounts(names, self.reaction_amounts),
             _reported_amounts(names, self.clamp_amounts),
             _reported_amounts(names, self.henry_amounts),
@@ -707,9 +707,10 @@ class Lab:
     def _restore_boundary_windows(self, boundary):
         for name, (history, pending) in boundary.items():
             species = self.species[name]
-            for side, values in zip(species['_boundary_history'], history):
-                side[:] = values
-            species['_boundary_pending'][:] = pending
+            for index, side in enumerate(species['_boundary_history']):
+                side[:] = history[index] if index < len(history) else (0.0,) * len(side)
+            slots = species['_boundary_pending']
+            slots[:] = pending + (0.0,) * (len(slots) - len(pending))
             if species['int_transport']:
                 species['B'] = None
 
@@ -871,7 +872,7 @@ class Lab:
         return None
 
     def _stream_fluxes(self, names):
-        return [(0.0, 0.0, 0.0, 0.0)] * len(names)
+        return [(0.0,) * 5] * len(names)
 
     def _reset_streaming(self):
         for name in self._generated_stream_names():

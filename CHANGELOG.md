@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.13.0] - 2026-12-04
+
+### Added
+- Column can model implicit nonlocal pore-water exchange (bioirrigation)
+  with a depth-dependent exchange rate and a time-dependent reference
+  concentration. The outward-positive amounts are available in
+  `StepReport.nonlocal_` and `Column.nonlocal_exchange()`. (#107)
+
+### Changed
+- Species named `add_nonlocal_exchange` or `nonlocal_exchange` emit the
+  existing attribute-shadow warning. Access them through `model.species`.
+
 ## [4.12.0] - 2026-12-04
 
 ### Added

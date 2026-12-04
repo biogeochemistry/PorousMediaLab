@@ -177,6 +177,52 @@ Solids typically have:
 - Danckwerts boundary at the top (prescribed deposition)
 - Zero diffusive flux at the bottom (solids leave by burial)
 
+## Nonlocal pore-water exchange (bioirrigation)
+
+Use `add_nonlocal_exchange` to relax a transported pore-water solute toward
+a reference concentration throughout the sediment. The transport balance
+includes the term `-theta * alpha * (C - C0)`, where `theta` is porosity and
+`alpha` is a nonnegative rate in inverse model time. For depth in cm and
+time in years, `alpha` has units yr⁻¹. A scalar applies at all depths.
+A length-`N` array specifies a rate at each node.
+
+```python
+# A column with depth in cm, time in years, and a top Dirichlet value for O2.
+column.add_nonlocal_exchange('O2', 7.2 * np.exp(-0.25 * column.x))
+
+# History amount for the step ending at index i.
+oxygen_to_water = column.boundary_flux('O2', i).top_flux
+oxygen_to_water += column.nonlocal_exchange('O2', i)
+
+# With streaming=True, use the same sum for an individual step.
+report = streaming_column.step(1 / 365)
+oxygen_to_water = report.top_flux['O2'] + report.nonlocal_['O2']
+```
+
+By default, `c0='top'` uses the top Dirichlet value at both ends of each
+step. Set `c0` to a number, `f(t)`, or a linear interpolation table
+`(times, values)` to specify a separate reference. Use an explicit `c0`
+when a schedule makes the top boundary a flux boundary. Calling
+`add_nonlocal_exchange` again replaces the rate and reference. Set
+`alpha=0` to disable exchange. In streaming mode, first-time registration
+after stepping requires calling `reset()` before the next step.
+
+Only transported pore-water solutes can exchange. In a model with declared
+phases, the solute must have `phase='aqueous'`. Solids, gas or sorbed
+partition partners, and water-flow-bound species are excluded.
+
+The exchange amount is positive when solute leaves the pore water. It uses
+the same concentration-times-length units as boundary amounts, for example
+µmol cm⁻² when concentrations are in µmol cm⁻³ of pore water. Dirichlet
+nodes contribute through their boundary budget. The accessor returns step
+amounts by default and step-mean rates with `rate=True`. The discrete
+transport inventory change is `-top_flux - bottom_flux - nonlocal_`.
+
+Exchange uses the same Crank-Nicolson time weighting as transport. For
+pure exchange, the solution preserves the sign of `C - C0` when
+`max(alpha) * dt <= 2` over the active nodes. The solver warns above this
+limit. Reducing the step width keeps the relaxation monotone.
+
 ## Defining Reactions
 
 Declare a rate's carrier with `add_rate(name, expression, per=...)` and
@@ -335,11 +381,13 @@ inventory_end - inventory_start = -top_flux - bottom_flux - nonlocal_
                                  + henry_amounts + acid_base_amounts
 ```
 
-`nonlocal_` is zero in this release. `reaction_amounts` use the solver
-endpoint before clipping or re-pinning. `clamp_amounts` include all endpoint
-projections. `clamp_count`, `clamp_counts` and `reaction_solver_stats` report
-work within the step. The two latter fields include the step-local maxima.
-The report and its mappings are read-only.
+`nonlocal_` is the outward-positive pore-water exchange amount configured
+with `add_nonlocal_exchange()`. It is zero for species without exchange.
+`reaction_amounts` use the solver endpoint before clipping or re-pinning.
+`clamp_amounts` include all endpoint projections. `clamp_count`,
+`clamp_counts` and `reaction_solver_stats` report work within the step.
+The two latter fields include the step-local maxima. The report and its
+mappings are read-only.
 
 `get_state()` captures a `StepState` for replay in the same version on a
 compatible streaming model. Capture it after applying the inputs for the next
@@ -353,11 +401,12 @@ pass a mapping with the same species keys and one length-`N` array per species
 to `set_state(mapping)`. This import refreshes chemistry diagnostics on warm
 models, and the next step takes its starting inventory from the imported
 profiles. `reset()` restores the setup seeds and allows changes to the model
-structure. Use `inventory(..., -1)`, `boundary_flux(..., -1)` and the flux
-estimators at index `-1` for current results. The last boundary rate uses the
-actual width of the committed step. Save reports externally for a longer
-history. Indexed integration, `solve()`, rate reconstruction, HDF5 export
-and `ColumnWaterFlow` require history mode.
+structure. Use `inventory(..., -1)`, `boundary_flux(..., -1)`,
+`nonlocal_exchange(..., -1)` and the flux estimators at index `-1` for
+current results. The last boundary rate uses the actual width of the
+committed step. Save reports externally for a longer history. Indexed
+integration, `solve()`, rate reconstruction, HDF5 export and
+`ColumnWaterFlow` require history mode.
 
 Pass `None` or the next logical step index to `change_boundary_conditions`
 to change inputs for the next step. Use index `0` during setup to update initial
