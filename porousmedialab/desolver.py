@@ -764,12 +764,19 @@ def _prepare_boundary_budget(coefs, top_dirichlet, bottom_dirichlet, dt, two_nod
 
 def _transport_window_budget_values(window, pending,
                                      old_top, old_top_next, old_bottom_prev, old_bottom,
-                                     new_top, new_top_next, new_bottom_prev, new_bottom):
+                                     new_top, new_top_next, new_bottom_prev, new_bottom,
+                                     *, dirichlet_start=None):
     """Evaluate the same balance for a standalone window or a pending step."""
     (a_top, b_top, a_bottom, b_bottom, top_advection, bottom_advection, m_top, m_bottom,
      top_dirichlet, bottom_dirichlet, dt, two_nodes, explicit, lam) = window
     top_mean = new_top if top_dirichlet else explicit * old_top + lam * new_top
     bottom_mean = new_bottom if bottom_dirichlet else explicit * old_bottom + lam * new_bottom
+    if dirichlet_start is not None:
+        top_start, bottom_start = dirichlet_start
+        if top_start is not None:
+            top_mean = explicit * top_start + lam * new_top
+        if bottom_start is not None:
+            bottom_mean = explicit * bottom_start + lam * new_bottom
     if two_nodes:
         # On a two-node grid both inner faces see both boundary pins.
         top_next_mean, bottom_prev_mean = bottom_mean, top_mean
@@ -850,7 +857,7 @@ def _transport_matvec(AR, profile, out):
 
 
 def _apply_boundary_values(AR, profile, top_type, bc_top, bot_type, bc_bot,
-                           phi, diff_coef, dt, dx, *, rhs=True, out=None):
+                           phi, diff_coef, dt, dx, *, rhs=True, out=None, end=None, lam=0.5):
     top_fixed = top_type is BoundaryConditionType.DIRICHLET
     bottom_fixed = bot_type is BoundaryConditionType.DIRICHLET
     if top_fixed:
@@ -859,6 +866,9 @@ def _apply_boundary_values(AR, profile, top_type, bc_top, bot_type, bc_bot,
         profile[-1] = bc_bot
     if not rhs:
         return profile, None
+    if end is not None:
+        bc_top = _flux_time_mean(bc_top, end[0], top_fixed, lam)
+        bc_bot = _flux_time_mean(bc_bot, end[1], bottom_fixed, lam)
     D = _uniform_diffusion(diff_coef)
     top_forcing = 0.0 if top_fixed else _boundary_forcing(bc_top, phi[0], D, dt, dx)
     bottom_forcing = 0.0 if bottom_fixed else _boundary_forcing(bc_bot, phi[-1], D, dt, dx)
@@ -868,7 +878,21 @@ def _apply_boundary_values(AR, profile, top_type, bc_top, bot_type, bc_bot,
         B[0] = B[0] + top_forcing
     if not bottom_fixed:
         B[-1] = B[-1] + bottom_forcing
+    if end is not None:
+        _set_dirichlet_rhs(B, phi, end, top_fixed, bottom_fixed)
     return profile, B
+
+
+def _flux_time_mean(start, end, fixed, lam):
+    if fixed or end is None or start == end:
+        return start
+    return end + (1 - lam) * (start - end)
+
+
+def _set_dirichlet_rhs(B, phi, end, top_fixed, bottom_fixed):
+    for node, value, fixed in ((0, end[0], top_fixed), (-1, end[1], bottom_fixed)):
+        if fixed and value is not None:
+            B[node] = phi[node] * value
 
 
 def _boundary_forcing(value, theta, D, dt, dx):

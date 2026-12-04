@@ -813,17 +813,22 @@ class Lab:
                 self.time[:] = t0, t1
                 self.dt = width
                 self._reaction_solver_stats = self._clamp_tally = None
-                with np.errstate(invalid='raise'):
-                    report = self._advance_stream_step(t0, width)
-                self._commit_stream_step(saved, report)
-                return report
-            except FloatingPointError as error:
-                raise NumericalInstabilityError(
-                    "Numerical instability. Adjust dt and dx manually.") from error
+                self._prepare_stream_inputs(t0, t1)
+                try:
+                    with np.errstate(invalid='raise'):
+                        report = self._advance_stream_step(t0, width)
+                    self._commit_stream_step(saved, report)
+                    return report
+                except FloatingPointError as error:
+                    raise NumericalInstabilityError(
+                        "Numerical instability. Adjust dt and dx manually.") from error
             finally:
                 self.dt = nominal
                 self._step_active = False
                 self._step_ledger = None
+
+    def _prepare_stream_inputs(self, t0, t1):
+        pass
 
     def _advance_stream_step(self, t0, width):
         first = not self._stream_started
@@ -1064,11 +1069,13 @@ class Lab:
         # Rebuild their namespaces from the restored state on the next step.
         state = self.__dict__.copy()
         if state.get('_acid_base_bindings') or state.get('_phase_bindings'):
-            excluded = (*_ODE_FUNCTION_KEYS, 'rates_vectorized', 'rates_vectorized_str')
-            state['dynamic_functions'] = DotDict({
-                key: value for key, value in self.dynamic_functions.items() if key not in excluded
-            })
+            state['dynamic_functions'] = self._pickle_dynamic_functions()
         return state
+
+    def _pickle_dynamic_functions(self):
+        excluded = (*_ODE_FUNCTION_KEYS, 'rates_vectorized', 'rates_vectorized_str')
+        return DotDict({key: value for key, value in self.dynamic_functions.items()
+                        if key not in excluded})
 
     def _validate_species_name(self, name):
         self._assert_setup()
@@ -1192,6 +1199,7 @@ class Lab:
 
         self._require_history("solve")
         self.reset()
+        self._history_input_errors = []
         try:
             with np.errstate(invalid='raise'):
                 for i in range(1, len(self.time)):
@@ -1199,10 +1207,13 @@ class Lab:
                     if verbose:
                         self.estimate_time_of_computation(i)
         except FloatingPointError as inst:
+            if any(inst is error for error in self._history_input_errors):
+                raise
             raise NumericalInstabilityError(
                 "Numerical instability. Adjust dt and dx manually."
             ) from inst
         finally:
+            del self._history_input_errors
             # TIME is internal to the solve. Batch.reconstruct_rates rebuilds it.
             self.species.pop('TIME', None)
             self.dcdt.pop('TIME', None)

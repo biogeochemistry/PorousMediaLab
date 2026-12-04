@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.12.0] - 2026-12-04
+
+### Added
+- Column boundary values accept callables and linear interpolation tables.
+  Transport evaluates both ends of each step and records the resulting
+  exchange in the boundary budget. (#98)
+- `Column.set_boundary()` accepts value-only updates and scheduled changes
+  of boundary kind in history and streaming models. Value changes reuse LU
+  factors. (#98)
+
+### Changed
+- Freeze-Thaw uses two-level thermal forcing and scheduled gas exchange.
+  The former manual loop lagged the thermal boundary forcing by one step.
+- A species named `set_boundary` emits the existing attribute-shadow
+  warning. Access it through `model.species`.
+
 ## [4.11.0] - 2026-12-03
 
 ### Added
