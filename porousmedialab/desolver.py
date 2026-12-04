@@ -97,6 +97,7 @@ class TransportDiagnostics:
     nonpositive_diagonal: tuple  # Boundary names with AL diagonal <= 0.
     loses_positivity: bool  # AL fails the nonsingular M-matrix check.
     _boundary_kinds: tuple = field(default=(None, None), repr=False)
+    exchange_number: float = 0.0  # Maximum alpha*dt over active rows.
 
     def message(self, species=None):
         """Return warning text for implicit positivity loss or boundary growth."""
@@ -138,7 +139,8 @@ def _anti_diffusive_message(boundary, peclet, kind):
     return f"The {boundary} boundary row {explanation}"
 
 
-def transport_diagnostics(AL, AR, phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx):
+def transport_diagnostics(AL, AR, phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx,
+                          *, exchange_number=0.0):
     """Return advection and time-step diagnostics for matrices from the same grid.
 
     The face Peclet number accounts for the harmonic face porosity and only
@@ -171,7 +173,8 @@ def transport_diagnostics(AL, AR, phi, diff_coef, adv_coef, bc_top_type, bc_bot_
         fourier=float(np.max(1.0 - AR.diagonal() / phi)),
         boundary_peclet=boundary_peclet, anti_diffusive=anti_diffusive,
         nonpositive_diagonal=nonpositive, _boundary_kinds=(top, bottom),
-        loses_positivity=not _is_transport_m_matrix(AL, coupling_tol))
+        loses_positivity=not _is_transport_m_matrix(AL, coupling_tol),
+        exchange_number=exchange_number)
 
 
 def _transport_peclet(phi, w, D, dt, dx):
@@ -225,8 +228,15 @@ def _is_transport_m_matrix(AL, coupling_tol):
     return bool(np.isfinite(pivot) and pivot > 0)
 
 
-def _warn_if_unstable(diagnostics, species=None, stacklevel=3):
+def _warn_if_unstable(diagnostics, species=None, stacklevel=3, *, lam=0.5):
     message = diagnostics.message(species)
+    explicit, number = 1 - lam, diagnostics.exchange_number
+    if explicit * number > 1:
+        exchange_message = (
+            f"exchange number {number:.3g} exceeds {1 / explicit:.3g}: "
+            "Crank-Nicolson exchange changes the sign of C - C0; "
+            "reduce dt or use theta=1 (#111)")
+        message = f"{message} {exchange_message}" if message else exchange_message
     if message is not None:
         warnings.warn(message, TransportStabilityWarning, stacklevel=stacklevel)
 
@@ -658,7 +668,8 @@ def create_template_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type,
     return AL, AR
 
 
-def _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, N):
+def _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, N,
+                    *, exchange=None, lam=0.5):
     if not isinstance(N, (int, np.integer)) or N < 2:
         raise ValueError(f"N must be an integer >= 2, got {N}")
     phi, w, diff_coef = _validate_transport_inputs(phi, diff_coef, adv_coef, dt, dx, N)
@@ -684,6 +695,10 @@ def _assemble_AL_AR(phi, diff_coef, adv_coef, bc_top_type, bc_bot_type, dt, dx, 
         top_type, phi[0], s_face[0], q[0], q[1], 1)
     AL[-1, -1], AL[-1, -2], AR[-1, -1], AR[-1, -2] = _boundary_row(
         bot_type, phi[-1], s_face[-1], q[-1], q[-2], -1)
+    if exchange is not None:
+        loss = dt * exchange
+        AL.setdiag(AL.diagonal() + lam * loss)
+        AR.setdiag(AR.diagonal() - (1 - lam) * loss)
     return AL, AR
 
 
@@ -720,7 +735,7 @@ def _control_volume_weights(N, dx):
     return weights
 
 
-def _boundary_budget_coefficients(phi, diff_coef, adv_coef, dx):
+def _boundary_budget_coefficients(phi, diff_coef, adv_coef, dx, *, exchange=None):
     """Return the two inner face coefficients, outer advection and storage."""
     phi = np.asarray(phi, dtype=float)
     w = np.broadcast_to(np.asarray(adv_coef, dtype=float), phi.shape)
@@ -737,11 +752,14 @@ def _boundary_budget_coefficients(phi, diff_coef, adv_coef, dx):
         K = _face_conductance(phi, D)
         top_diffusion, bottom_diffusion = float(K[0]) / dx, float(K[-1]) / dx
     half_dx = dx / 2
-    return (
+    coefs = (
         top_diffusion + q_top / 2, -top_diffusion + top_next * float(w[1]) / 2,
         bottom_diffusion + bottom_prev * float(w[-2]) / 2, -bottom_diffusion + q_bottom / 2,
         q_top, q_bottom, half_dx * top, half_dx * bottom,
     )
+    if exchange is not None:
+        coefs += (_control_volume_weights(phi.size, dx) * exchange,)
+    return coefs
 
 
 def _transport_window_budget(coefs, start, solved, top_dirichlet, bottom_dirichlet,
@@ -757,18 +775,19 @@ def _transport_window_budget(coefs, start, solved, top_dirichlet, bottom_dirichl
 
 def _prepare_boundary_budget(coefs, top_dirichlet, bottom_dirichlet, dt, two_nodes, lam=0.5):
     """Cache time weights and the leading factor in each advective amount."""
-    a_top, b_top, a_bottom, b_bottom, q_top, q_bottom, m_top, m_bottom = coefs
+    a_top, b_top, a_bottom, b_bottom, q_top, q_bottom, m_top, m_bottom, *weights = coefs
     return (a_top, b_top, a_bottom, b_bottom, -dt * q_top, dt * q_bottom, m_top, m_bottom,
-            top_dirichlet, bottom_dirichlet, dt, two_nodes, 1 - lam, lam)
+            top_dirichlet, bottom_dirichlet, dt, two_nodes, 1 - lam, lam, *weights)
 
 
 def _transport_window_budget_values(window, pending,
                                      old_top, old_top_next, old_bottom_prev, old_bottom,
                                      new_top, new_top_next, new_bottom_prev, new_bottom,
-                                     *, dirichlet_start=None):
+                                     *, dirichlet_start=None, exchange_input=None):
     """Evaluate the same balance for a standalone window or a pending step."""
+    boundary_window = window if exchange_input is None else window[:-1]
     (a_top, b_top, a_bottom, b_bottom, top_advection, bottom_advection, m_top, m_bottom,
-     top_dirichlet, bottom_dirichlet, dt, two_nodes, explicit, lam) = window
+     top_dirichlet, bottom_dirichlet, dt, two_nodes, explicit, lam) = boundary_window
     top_mean = new_top if top_dirichlet else explicit * old_top + lam * new_top
     bottom_mean = new_bottom if bottom_dirichlet else explicit * old_bottom + lam * new_bottom
     if dirichlet_start is not None:
@@ -791,10 +810,25 @@ def _transport_window_budget_values(window, pending,
     bottom_adv = bottom_advection * bottom_mean
     if pending is None:
         return top_flux, top_adv, bottom_flux, bottom_adv
+    if exchange_input is not None:
+        top_exchange, bottom_exchange, nonlocal_amount = _window_exchange(
+            window[-1], exchange_input, dt, explicit, lam, top_dirichlet, bottom_dirichlet)
+        top_flux -= top_exchange
+        bottom_flux -= bottom_exchange
+        pending[4] += nonlocal_amount
     pending[0] += top_flux
     pending[1] += top_adv
     pending[2] += bottom_flux
     pending[3] += bottom_adv
+
+
+def _window_exchange(weights, exchange_input, dt, explicit, lam, top_fixed, bottom_fixed):
+    start, solved, c0bar = exchange_input
+    active = slice(int(top_fixed), weights.size - int(bottom_fixed))
+    difference = explicit * start[active] + lam * solved[active] - c0bar
+    top = 0.0 if top_fixed else dt * weights[0] * difference[0]
+    bottom = 0.0 if bottom_fixed else dt * weights[-1] * difference[-1]
+    return top, bottom, dt * (weights[active] @ difference)
 
 
 def _flux_forcing(value, s_b, phi_b, diff_coef, dx):
@@ -857,7 +891,8 @@ def _transport_matvec(AR, profile, out):
 
 
 def _apply_boundary_values(AR, profile, top_type, bc_top, bot_type, bc_bot,
-                           phi, diff_coef, dt, dx, *, rhs=True, out=None, end=None, lam=0.5):
+                           phi, diff_coef, dt, dx, *, rhs=True, out=None, end=None, lam=0.5,
+                           exchange=None, c0bar=0.0):
     top_fixed = top_type is BoundaryConditionType.DIRICHLET
     bottom_fixed = bot_type is BoundaryConditionType.DIRICHLET
     if top_fixed:
@@ -878,8 +913,9 @@ def _apply_boundary_values(AR, profile, top_type, bc_top, bot_type, bc_bot,
         B[0] = B[0] + top_forcing
     if not bottom_fixed:
         B[-1] = B[-1] + bottom_forcing
-    if end is not None:
-        _set_dirichlet_rhs(B, phi, end, top_fixed, bottom_fixed)
+    if exchange is not None:
+        B += (dt * exchange) * c0bar
+    _set_dirichlet_rhs(B, phi, end, top_fixed, bottom_fixed)
     return profile, B
 
 
@@ -890,6 +926,8 @@ def _flux_time_mean(start, end, fixed, lam):
 
 
 def _set_dirichlet_rhs(B, phi, end, top_fixed, bottom_fixed):
+    if end is None:
+        return
     for node, value, fixed in ((0, end[0], top_fixed), (-1, end[1], bottom_fixed)):
         if fixed and value is not None:
             B[node] = phi[node] * value

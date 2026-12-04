@@ -20,14 +20,14 @@ from porousmedialab.richardsmodel import ColumnWaterFlow, _column_faces
 
 
 _DIRICHLET = desolver.BoundaryConditionType.DIRICHLET
-_ZERO_BOUNDARY_BUDGET = (0.0,) * 4
+_ZERO_BOUNDARY_BUDGET = (0.0,) * 5
 _ZERO_DCDT = '0'
 _MISSING = object()
 _BOUNDARY_FIELDS = ('bc_top_value', 'bc_top_type', 'bc_bot_value', 'bc_bot_type')
 _BOUNDARY_ARGS = ('bc_top_type', 'bc_top_value', 'bc_bot_type', 'bc_bot_value')
 _BOUNDARY_SIDES = ('top', 'bottom')
 _EMPTY_BOUNDARY = (None, None)
-_BOUNDARY_UNDO = (*_BOUNDARY_ARGS, '_bc_inputs', '_bc_cache', '_bc_end')
+_BOUNDARY_UNDO = (*_BOUNDARY_ARGS, '_bc_inputs', '_bc_cache', '_bc_end', '_exchange_levels')
 
 
 # One-sided first-derivative stencils at a boundary node, keyed by accuracy
@@ -86,6 +86,7 @@ class Column(ColumnPlottingMixin, Lab):
 
     _defer_transport_history = False
     _TRANSPORT_CACHE_SIZE = 8
+    _TRANSPORT_LAM = 0.5
 
     def __init__(self, length, dx, tend, dt, w=0, ode_method='scipy',
                  numexpr_threads=None, *, tstart=0, splitting='lie',
@@ -159,14 +160,21 @@ class Column(ColumnPlottingMixin, Lab):
         # Revalidate cached factors when loading a saved column.
         self.__dict__.pop('_last_phase_material', None)
         for species in self.__dict__.get('species', {}).values():
-            # Older reaction-only columns can be restored without flux history.
-            if '_boundary_history' not in species:
-                self._init_boundary_budget(species)
-            density = species.get('density')
-            if isinstance(density, np.ndarray):
-                density.flags.writeable = False
-            if 'AL' in species and 'AL_lu' not in species:
-                species['AL_lu'] = desolver.factorize_transport_matrix(species['AL'])
+            self._restore_transport_species(species)
+
+    def _restore_transport_species(self, species):
+        history = species.get('_boundary_history')
+        if history is None:
+            self._init_boundary_budget(species)
+        elif len(history) == 4:
+            species['_boundary_history'] = (*history, [0.0] * self.time.size)
+            species['_boundary_pending'] = [*species['_boundary_pending'], 0.0]
+        for field in ('density', '_exchange_alpha'):
+            array = species.get(field)
+            if isinstance(array, np.ndarray):
+                array.flags.writeable = False
+        if 'AL' in species and 'AL_lu' not in species:
+            species['AL_lu'] = desolver.factorize_transport_matrix(species['AL'])
 
     @property
     def splitting(self):
@@ -308,7 +316,9 @@ class Column(ColumnPlottingMixin, Lab):
             for name in names if self.species[name].get('phase') is not None
             or self.species[name].get('density') is not None
             or self.species[name].get('_water_flow'))
-        return super()._rate_structure(names) + declarations
+        exchanges = tuple((name, 'nonlocal_exchange') for name in names
+                          if '_exchange_alpha' in self.species[name])
+        return super()._rate_structure(names) + declarations + exchanges
 
     def _phase_plan(self):
         basis = self._rate_bases()
@@ -342,7 +352,8 @@ class Column(ColumnPlottingMixin, Lab):
 
     def __getstate__(self):
         state = super().__getstate__()
-        has_sources = any('_bc_inputs' in species for species in self.species.values())
+        has_sources = any('_bc_inputs' in species or '_exchange_alpha' in species
+                          for species in self.species.values())
         if self.streaming or has_sources:
             state['dynamic_functions'] = self._pickle_dynamic_functions()
         if self.streaming or has_sources or state.get('_phase_bindings'):
@@ -431,7 +442,7 @@ class Column(ColumnPlottingMixin, Lab):
         self._remember_seed(name)
 
     def _init_boundary_budget(self, species):
-        species['_boundary_history'] = tuple([0.0] * self.time.size for _ in range(4))
+        species['_boundary_history'] = tuple([0.0] * self.time.size for _ in _ZERO_BOUNDARY_BUDGET)
         species['_boundary_pending'] = list(_ZERO_BOUNDARY_BUDGET)
 
     def save_final_profiles(self, directory='.'):
@@ -923,20 +934,114 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _build_operator(self, name, species, D, width, coefs=None):
         capacity, w = self._capacity(species), species['w']
-        kinds = self._bc_kinds(species)
+        top, bottom = kinds = self._bc_kinds(species)
         arguments = (capacity, D, w, species['bc_top_type'], species['bc_bot_type'], width, self.dx)
-        AL, AR = desolver._assemble_AL_AR(*arguments, self.N)
+        exchange, number = self._operator_exchange(species, capacity, kinds, width)
+        lam = self._TRANSPORT_LAM
+        if exchange is None:
+            AL, AR = desolver._assemble_AL_AR(*arguments, self.N)
+        else:
+            AL, AR = desolver._assemble_AL_AR(*arguments, self.N, exchange=exchange, lam=lam)
+            coefs = None  # The exchange weights depend on this operator's boundary kinds.
+        diagnostics = desolver.transport_diagnostics(AL, AR, *arguments, exchange_number=number)
         desolver._warn_if_unstable(
-            desolver.transport_diagnostics(AL, AR, *arguments), species=name,
-            stacklevel=_reaction_warning_stacklevel() + 1)
+            diagnostics, species=name, stacklevel=_reaction_warning_stacklevel() + 1, lam=lam)
         lu = desolver.factorize_transport_matrix(AL)
         if coefs is None:
-            coefs = desolver._boundary_budget_coefficients(capacity, D, w, self.dx)
-        top, bottom = kinds
+            coefs = desolver._boundary_budget_coefficients(capacity, D, w, self.dx, exchange=exchange)
         window = desolver._prepare_boundary_budget(
-            coefs, top is _DIRICHLET, bottom is _DIRICHLET, float(width), self.N == 2)
-        return dict(AL=AL, AR=AR, AL_lu=lu, _matrix_bc_kinds=kinds,
+            coefs, top is _DIRICHLET, bottom is _DIRICHLET, float(width), self.N == 2, lam)
+        return dict(AL=AL, AR=AR, AL_lu=lu, _matrix_bc_kinds=kinds, _exchange=exchange,
                     _budget_coefs=coefs, _budget_window=window)
+
+    @staticmethod
+    def _operator_exchange(species, capacity, kinds, width):
+        alpha = species.get('_exchange_alpha')
+        if alpha is None or not np.any(alpha):
+            return None, 0.0
+        top, bottom = kinds
+        active = slice(int(top is _DIRICHLET), alpha.size - int(bottom is _DIRICHLET))
+        exchange = np.zeros_like(alpha)
+        exchange[active] = capacity[active] * alpha[active]
+        return exchange, float(np.max(alpha[active], initial=0.0) * width)
+
+    def add_nonlocal_exchange(self, species, alpha, *, c0='top') -> None:
+        """Register or replace implicit pore-water exchange for a transported solute.
+
+        Alpha is a finite nonnegative rate (inverse model time), scalar or
+        one value per node. Zero disables exchange. The reference c0 may be
+        the top Dirichlet value, a number, a callable, or a time-value table.
+        """
+        entry = self.species[species]
+        self._validate_exchange_species(species, entry)
+        alpha = self._exchange_alpha(alpha)
+        start = self.current_time if self.streaming else float(self.time[0])
+        source = None
+        if not (isinstance(c0, str) and c0 == 'top'):
+            value = boundary.parse_value(c0, f"{species!r} c0", self._boundary_span(start))
+            source = boundary.Entry(-np.inf, None, value)
+        if self.streaming:
+            entry.update(_exchange_alpha=alpha, _exchange_c0=source)
+            return
+        active = np.any(alpha)
+        levels = self._exchange_levels(species, source, start, start) if active else None
+        candidate = dict(entry, _exchange_alpha=alpha, _exchange_c0=source,
+                         _exchange_levels=levels, _rhs_buffer=np.empty(self.N))
+        old_alpha = entry.get('_exchange_alpha')
+        changed = active if old_alpha is None else not np.array_equal(old_alpha, alpha)
+        if changed:
+            candidate.update(self._build_operator(species, candidate, candidate['D'], self.dt))
+        _, candidate['B'] = self._boundary_update(species, candidate, True)
+        entry.update(candidate)
+
+    def _exchange_alpha(self, alpha):
+        message = f"alpha must be a finite non-negative scalar or a length-N array (N={self.N})"
+        try:
+            values = np.asarray(alpha)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(message) from None
+        real = values.dtype.kind in 'iuf' or (values.ndim == 0 and boundary._real(values))
+        if not real or values.shape not in ((), (self.N,)) or np.any(values < 0):
+            raise ValueError(message)
+        try:
+            with np.errstate(over='ignore', under='ignore'):
+                array = np.broadcast_to(values, (self.N,)).astype(np.float64, copy=True)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(message) from None
+        if not np.isfinite(array).all():
+            raise ValueError(message)
+        array.flags.writeable = False
+        return array
+
+    def _validate_exchange_species(self, name, species):
+        if not species['int_transport']:
+            raise ValueError(f"Nonlocal exchange needs a transported pore-water species; "
+                             f"{name!r} is immobile (mobile=False)")
+        phase = species.get('phase')
+        if phase == 'solid':
+            raise ValueError(f"Nonlocal exchange applies to pore-water solutes; {name!r} has phase='solid'")
+        if any(eq['gas'] == name for eq in self.henry_law_equations):
+            raise ValueError(f"Nonlocal exchange applies to pore-water solutes; "
+                             f"{name!r} is the gas or sorbed side of a partition equilibrium")
+        if phase is None and any(sp.get('phase') is not None for sp in self.species.values()):
+            raise ValueError(f"Species {name!r} has no phase; in a model with declared phases only "
+                             "phase='aqueous' species exchange pore water. "
+                             "Declare add_species(..., phase='aqueous')")
+        if species.get('_water_flow'):
+            raise ValueError(f"Nonlocal exchange is not supported for ColumnWaterFlow species ({name!r})")
+
+    @staticmethod
+    def _exchange_levels(name, source, t0, t1):
+        if source is None:
+            return None
+        start, end, _ = boundary.levels(source, f"{name!r} c0", t0, t1, None)
+        return start, end
+
+    def _exchange_mean(self, species, end):
+        levels = species.get('_exchange_levels')
+        if levels is None:
+            levels = species['bc_top_value'], None if end is None else end[0]
+        return float(desolver._flux_time_mean(*levels, False, self._TRANSPORT_LAM))
 
     def update_diffusion(self, species, D) -> None:
         """Replace effective diffusivity without changing concentrations or budgets."""
@@ -974,6 +1079,8 @@ class Column(ColumnPlottingMixin, Lab):
     def _select_operator(self, name, species, width):
         signature = (self._material_bytes(self._capacity(species)), self._material_bytes(species['w']),
                      self._material_bytes(species['D']), self.dx)
+        if '_exchange_alpha' in species:
+            signature += (self._material_bytes(species['_exchange_alpha']),)
         cache = species['_lu_cache']
         same_material = signature == species.get('_material_signature')
         key = (width, *self._bc_kinds(species)) + self._transport_key_extra(species)
@@ -1053,16 +1160,18 @@ class Column(ColumnPlottingMixin, Lab):
         out = species.get('_rhs_buffer')
         if rhs and out is None:
             out = species['_rhs_buffer'] = np.empty(self.N)
+        end = species.get('_bc_end')
+        exchange = species.get('_exchange')
+        c0bar = self._exchange_mean(species, end) if exchange is not None else 0.0
         profile, B = desolver._apply_boundary_values(
             species.get('AR'), profile, top, species['bc_top_value'],
             bottom, species['bc_bot_value'], self._capacity(species), species['D'],
-            self.dt, self.dx, rhs=rhs, out=out, end=species.get('_bc_end'))
-        if pin_step >= 1:
-            if (top is _DIRICHLET and (delta := profile.item(0) - old_top)
-                    and species['int_transport']):
+            self.dt, self.dx, rhs=rhs, out=out, end=end, lam=self._TRANSPORT_LAM,
+            exchange=exchange, c0bar=c0bar)
+        if pin_step >= 1 and species['int_transport']:
+            if top is _DIRICHLET and (delta := profile.item(0) - old_top):
                 species['_boundary_pending'][0] -= species['_budget_coefs'][6] * delta
-            if (bottom is _DIRICHLET and (delta := profile.item(-1) - old_bottom)
-                    and species['int_transport']):
+            if bottom is _DIRICHLET and (delta := profile.item(-1) - old_bottom):
                 species['_boundary_pending'][2] -= species['_budget_coefs'][7] * delta
         return profile, B
 
@@ -1194,24 +1303,46 @@ class Column(ColumnPlottingMixin, Lab):
             self._record_boundary_window(i)
 
     def _plan_boundary_inputs(self, i, t0, t1):
-        plans = []
+        plans, exchanges = [], []
         for name, species in self.species.items():
             inputs = species.get('_bc_inputs')
-            if inputs is None:
-                continue
-            args, end, cache = self._boundary_levels(name, species, inputs, t0, t1, species['_bc_cache'])
-            self._check_boundary_negative(name, i, *args)
-            if end != _EMPTY_BOUNDARY:
-                top, start_top, bottom, start_bottom = args
-                self._check_boundary_negative(name, i, top, start_top if end[0] is None else end[0],
-                                              bottom, start_bottom if end[1] is None else end[1])
-            plans.append((name, species, args, end, inputs, cache))
-        return plans
+            if inputs is not None:
+                args, end, cache = self._boundary_levels(name, species, inputs, t0, t1, species['_bc_cache'])
+                self._check_boundary_levels(name, 1 if self.streaming else i, args, end)
+                plans.append((name, species, args, end, inputs, cache))
+            if '_exchange_alpha' in species:
+                top = species['bc_top_type'] if inputs is None else args[0]
+                self._plan_exchange(exchanges, name, species, top, i, t0, t1)
+        return plans, exchanges
+
+    def _check_boundary_levels(self, name, i, args, end):
+        self._check_boundary_negative(name, i, *args)
+        if end != _EMPTY_BOUNDARY:
+            top, start_top, bottom, start_bottom = args
+            self._check_boundary_negative(name, i, top, start_top if end[0] is None else end[0],
+                                          bottom, start_bottom if end[1] is None else end[1])
+
+    def _plan_exchange(self, exchanges, name, species, top, i, t0, t1):
+        if i == 1:
+            self._validate_exchange_species(name, species)
+        if not np.any(species['_exchange_alpha']):
+            return
+        source = species['_exchange_c0']
+        kind = desolver._parse_bc_type(top, 'top')
+        if source is None and kind is not _DIRICHLET:
+            raise ValueError(f"Nonlocal exchange of {name!r} uses c0='top' but the top boundary "
+                             f"is {top!r} in the step ending at t={t1!r}; pass c0= explicitly")
+        exchanges.append((species, self._exchange_levels(name, source, t0, t1)))
+
+    @staticmethod
+    def _apply_exchange_inputs(exchanges):
+        for species, levels in exchanges:
+            species.update(_exchange_levels=levels, B=None)
 
     def _prepare_history_inputs(self, i):
         t0, t1 = float(self.time[i - 1]), float(self.time[i])
         try:
-            plans = self._plan_boundary_inputs(i, t0, t1)
+            plans, exchanges = self._plan_boundary_inputs(i, t0, t1)
         except FloatingPointError as error:
             # Keep callback failures distinct from failures in the solver.
             errors = self.__dict__.get('_history_input_errors')
@@ -1223,18 +1354,22 @@ class Column(ColumnPlottingMixin, Lab):
             self._store_boundary_inputs(species, inputs, cache)
             if end != _EMPTY_BOUNDARY:
                 species.update(_bc_end=end, B=None)
+        self._apply_exchange_inputs(exchanges)
 
     def _prepare_stream_inputs(self, t0, t1):
-        for _, species, args, end, inputs, cache in self._plan_boundary_inputs(1, t0, t1):
+        plans, exchanges = self._plan_boundary_inputs(self.step_index + 1, t0, t1)
+        for _, species, args, end, inputs, cache in plans:
             species.update(zip(_BOUNDARY_ARGS, args))
             self._store_boundary_inputs(species, inputs, cache)
             if end != _EMPTY_BOUNDARY:
                 species['_bc_end'] = end
+        self._apply_exchange_inputs(exchanges)
 
     @contextmanager
     def _stream_transaction(self):
         saved = [(species, {key: species[key] for key in _BOUNDARY_UNDO if key in species})
-                 for species in self.species.values() if '_bc_inputs' in species]
+                 for species in self.species.values()
+                 if '_bc_inputs' in species or '_exchange_alpha' in species]
         with super()._stream_transaction() as snapshot:
             try:
                 yield snapshot
@@ -1248,9 +1383,9 @@ class Column(ColumnPlottingMixin, Lab):
     def _record_boundary_window(self, i):
         for species in self.species.values():
             pending = species['_boundary_pending']
-            top, top_adv, bottom, bottom_adv = species['_boundary_history']
-            top[i], top_adv[i], bottom[i], bottom_adv[i] = pending
-            pending[0] = pending[1] = pending[2] = pending[3] = 0.0
+            top, top_adv, bottom, bottom_adv, nonlocal_history = species['_boundary_history']
+            top[i], top_adv[i], bottom[i], bottom_adv[i], nonlocal_history[i] = pending
+            pending[:] = _ZERO_BOUNDARY_BUDGET
 
     def _stream_fluxes(self, names):
         windows = [self.species[name]['_boundary_pending'] for name in names]
@@ -1394,11 +1529,14 @@ class Column(ColumnPlottingMixin, Lab):
                 if self.water_flow is not None:
                     self._lock_water_flow()
                 self._water_flow_locked = True
+            exchange_input = None
+            if species.get('_exchange') is not None:
+                exchange_input = profiles[element], solved, self._exchange_mean(species, end_values)
             desolver._transport_window_budget_values(
                 species['_budget_window'], species['_boundary_pending'],
                 old_top, old_top_next, old_bottom_prev, old_bottom,
                 solved_top, end(1), end(-2), solved_bottom,
-                dirichlet_start=self._dirichlet_start_levels(species, end_values),
+                dirichlet_start=self._dirichlet_start_levels(species, end_values), exchange_input=exchange_input,
             )
         if end_values is not None:
             self._finish_boundary_levels(species, end_values)
@@ -1560,7 +1698,7 @@ class Column(ColumnPlottingMixin, Lab):
         tight for diffusion numbers above roughly 250.
         """
         species = self.species[elem]
-        history = species['_boundary_history']
+        history = species['_boundary_history'][:4]
         if isinstance(idx, (slice, np.integer)) or type(idx) is int:
             values = np.asarray([side[idx] for side in history])
         else:
@@ -1570,6 +1708,25 @@ class Column(ColumnPlottingMixin, Lab):
         if values.ndim == 1:
             return desolver.BoundaryFlux(*map(float, values))
         return desolver.BoundaryFlux(*values)
+
+    def nonlocal_exchange(self, elem, idx=slice(None), *, rate=False):
+        """Return outward-positive pore-water exchange per step or its mean rate.
+
+        Entry zero is zero. Entry i covers (t[i-1], t[i]]. Integer indices
+        return floats and slices return copied arrays.
+        """
+        species = self.species[elem]
+        history = species['_boundary_history'][4]
+        if type(idx) is bool:
+            raise TypeError("nonlocal_exchange does not accept a boolean index")
+        if isinstance(idx, (slice, np.integer)) or type(idx) is int:
+            values = np.asarray(history[idx])
+        else:
+            values = np.asarray(history)[idx]
+        if rate:
+            width = self._boundary_flux_widths(species, idx) if self.streaming else self.dt
+            values = values / width
+        return float(values) if np.ndim(values) == 0 else values
 
     def _boundary_flux_widths(self, species, idx):
         if self.streaming:
