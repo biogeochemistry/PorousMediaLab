@@ -50,8 +50,13 @@ def _number(value):
     return '-' if value is None else f'{value:.4g}'
 
 
-def _limits(dx_max, dt_max):
-    return [f'{name} <= {value:.4g}' for name, value in (('dx', dx_max), ('dt', dt_max))
+def _suffix(unit, template=' {}'):
+    return '' if unit is None else template.format(unit)
+
+
+def _limits(dx_max, dt_max, length_unit=None, time_unit=None):
+    return [f'{name} <= {value:.4g}{_suffix(unit)}'
+            for name, value, unit in (('dx', dx_max, length_unit), ('dt', dt_max, time_unit))
             if value is not None and isfinite(value)]
 
 
@@ -113,6 +118,8 @@ class NumericalCheck:
     dt_max: float
     unused_rates: tuple[str, ...] = ()
     unused_constants: tuple[str, ...] = ()
+    length_unit: str | None = None
+    time_unit: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -128,31 +135,33 @@ class NumericalCheck:
             return 'All numerical limits satisfied.'
         count = len(failures)
         label = 'limit' if count == 1 else 'limits'
-        return f'{count} stability {label} violated: ' + '; '.join(map(_failure, failures))
+        return f'{count} stability {label} violated: ' + '; '.join(
+            _failure(item, self.length_unit, self.time_unit) for item in failures)
 
     def __str__(self) -> str:
-        grid = f', dx = {self.dx:.4g}' if self.dx is not None else ''
-        header = ('species', 'quantity', 'value', 'limit', 'status', 'dx_max', 'dt_max')
+        grid = f', dx = {self.dx:.4g}{_suffix(self.length_unit)}' if self.dx is not None else ''
+        header = ('species', 'quantity', 'value', 'limit', 'status',
+                  'dx_max' + _suffix(self.length_unit, ' [{}]'), 'dt_max' + _suffix(self.time_unit, ' [{}]'))
         rows = [header, *(item._row() for item in self.items)]
         notes = [f'{item.species or "-"} {_quantity_label(item.quantity)}: {item.note}'
                  for item in self.items if item.note]
-        limits = ', '.join(_limits(self.dx_max, self.dt_max) + [
+        limits = ', '.join(_limits(self.dx_max, self.dt_max, self.length_unit, self.time_unit) + [
             f'{name}: no limit' for name, value in (('dx', self.dx_max), ('dt', self.dt_max))
             if not isfinite(value)])
         unused = UnusedNames(self.unused_rates, self.unused_constants)
-        return '\n'.join([f'Numerical check (dt = {self.dt:.4g}{grid})',
+        return '\n'.join([f'Numerical check (dt = {self.dt:.4g}{_suffix(self.time_unit)}{grid})',
                           _table(rows), *notes, f'Stability limits: {limits}.',
                           *([unused.message()] if unused else [])])
 
     __repr__ = __str__
 
 
-def _failure(item):
+def _failure(item, length_unit=None, time_unit=None):
     species = f'{item.species} ' if item.species is not None else ''
     label = f'{species}{_quantity_label(item.quantity)}'
     if item.note:
         return f'{label} ({item.note})'
-    limits = _limits(item.dx_max, item.dt_max)
+    limits = _limits(item.dx_max, item.dt_max, length_unit, time_unit)
     advice = f' ({", ".join(limits)})' if limits else ''
     if item.quantity == 'reaction_step':
         return f'{label} is unstable{advice}'
@@ -196,6 +205,8 @@ class MassBalance:
     steps: int
     units: str
     species: Mapping[str, SpeciesBalance]
+    unit: str | None = None
+    time_unit: str | None = None
 
     def __getitem__(self, name) -> SpeciesBalance:
         return self.species[name]
@@ -208,8 +219,8 @@ class MassBalance:
         for name, balance in self.species.items():
             rows.append((name, _amount(balance.start), _amount(balance.end),
                          _number(np.max(balance.relative_residual))))
-        return (f'Mass balance (t = {self.t_start:.4g} to {self.t_end:.4g}, {self.steps} steps)\n'
-                f'{self.units}\n{_table(rows)}')
+        return (f'Mass balance (t = {self.t_start:.4g} to {self.t_end:.4g}{_suffix(self.time_unit)}, '
+                f'{self.steps} steps)\n{self.units}{_suffix(self.unit, ", {}")}\n{_table(rows)}')
 
     __repr__ = __str__
 

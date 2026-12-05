@@ -26,6 +26,7 @@ from porousmedialab.diagnostics import (
 from porousmedialab.dotdict import DotDict
 import porousmedialab.saver as saver
 from porousmedialab import expressions, phase, reaction_backend, reaction_ir, rosenbrock
+from porousmedialab import units as _units_module
 
 
 _EXPRESSION_NAMESPACE = desolver.expression_namespace()
@@ -404,12 +405,14 @@ class Lab:
     _run_ledger = None
     _step_index = 0
     _last_step_width = 0.0
+    _units = None
+    _UNIT_KEYS = ('time', 'concentration')
 
     def __init__(self, tend, dt, tstart=0, *, rtol=desolver._SCIPY_RTOL,
                  atol=desolver._SCIPY_ATOL, scipy_method='LSODA',
                  non_negative_rates=True, ode_max_substeps=4096,
                  negative_policy='clip', negative_tol=None, streaming=False,
-                 reaction_backend='numpy', reaction_threads=1):
+                 reaction_backend='numpy', reaction_threads=1, units=None):
         """ init function
 
         initialize the lab class
@@ -435,8 +438,11 @@ class Lab:
                 for species with no explicit policy or signed alias.
             negative_tol {float or None} -- absolute tolerance in concentration
                 units. None uses the solver tolerances and the species scale.
+            units {mapping or None} -- declared units, for example
+                dict(time='yr', concentration='mmol/L'). Used in plot labels,
+                numerical reports and saved files.
         """
-
+        declared = _units_module.declare(units, self._UNIT_KEYS, type(self).__name__)
         self._init_time(tstart, tend, dt, streaming)
         self.species = DotDict({})
         self.dynamic_functions = DotDict({})
@@ -463,6 +469,26 @@ class Lab:
         self.negative_tol = negative_tol
         # Default spatial resolution; subclasses (Column, Batch) override this.
         self.N = 1
+        if declared:
+            self._units = declared
+
+    @property
+    def units(self):
+        """Declared units as a read-only mapping, empty when none are declared."""
+        return MappingProxyType(self._units or {})
+
+    def convert(self, value, from_unit, to_unit=None):
+        """Convert a scalar or array between explicit or declared model units.
+
+        With to_unit=None the target is the same quantity in the declared
+        units, such as 'cm2/yr' for 'm2/s' with length='cm', time='yr'.
+        A year is the Julian year (365.25 days).
+        Raises ValueError for an unknown unit, a dimension mismatch, or a
+        model unit the conversion needs but the model does not declare.
+        """
+        if to_unit is not None:
+            return _units_module.convert(value, from_unit, to_unit)
+        return _units_module.to_model(value, from_unit, self.units)
 
     def _init_time(self, tstart, tend, dt, streaming):
         if not isinstance(streaming, (bool, np.bool_)):
@@ -1274,9 +1300,7 @@ class Lab:
         )
 
     def save_results_in_hdf5(self, filename='results.h5'):
-        """concentrations and rate profiles in the
-        hdf5 files
-        """
+        """Save concentrations, rates and declared unit attributes to HDF5."""
         self._require_history("save_results_in_hdf5")
         self.reconstruct_rates()
         concentrations = {k: v['concentration'] for k, v in self.species.items()}
@@ -1287,8 +1311,8 @@ class Lab:
         results['estimated_rates'] = self.estimated_rates
         results['rates'] = self.rates
         results['parameters'] = {k: str(v) for k, v in self.constants.items()}
-
-        saver.save_dict_to_hdf5(results, filename)
+        attributes = {f'units_{key}': str(value) for key, value in self.units.items()}
+        saver.save_dict_to_hdf5(results, filename, attrs=attributes)
 
     @contextmanager
     def _record_history_step(self, i):
@@ -1331,9 +1355,13 @@ class Lab:
                 t_start, t_end, steps, balances = self._stream_balances(names)
             else:
                 t_start, t_end, steps, balances = self._history_balances(names)
-        return MassBalance(t_start, t_end, steps, self._balance_units, MappingProxyType(balances))
+        declared = self.units
+        unit = _units_module.join(*(declared.get(key) for key in self._BALANCE_UNIT_KEYS))
+        return MassBalance(t_start, t_end, steps, self._balance_units, MappingProxyType(balances),
+                           unit, declared.get('time'))
 
     _balance_units = 'concentration'
+    _BALANCE_UNIT_KEYS = ('concentration',)
 
     def _balance_names(self, species):
         physical = self._physical_species()
@@ -1402,10 +1430,12 @@ class Lab:
             reaction = self._reaction_check_item(dt)
         if reaction is not None:
             items += (reaction,)
+        declared = self.units
         return NumericalCheck(dt, getattr(self, 'dx', None), items,
                               self._check_limit(items, 'dx_max'),
                               self._check_limit(items, 'dt_max'),
-                              unused.rates, unused.constants)
+                              unused.rates, unused.constants,
+                              declared.get('length'), declared.get('time'))
 
     @staticmethod
     def _check_limit(items, attribute):
@@ -1530,7 +1560,8 @@ class Lab:
             message = (f"Numerical instability at time index {index} (t = {time:.4g}): "
                        f"species {location['species']!r} {result} at {where}.")
         dx_max, dt_max = (report.dx_max, report.dt_max) if report is not None else (None, None)
-        advice = _limits(dx_max, dt_max)
+        advice = _limits(dx_max, dt_max, getattr(report, 'length_unit', None),
+                         getattr(report, 'time_unit', None))
         message += " Adjust dt and dx manually"
         if advice:
             message += f"; check() suggests {', '.join(advice)}."

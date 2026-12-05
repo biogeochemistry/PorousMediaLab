@@ -2,9 +2,31 @@ import math
 import numpy as np
 import matplotlib.pyplot as plt
 from porousmedialab.phcalc import Acid
-
 import seaborn as sns
 from matplotlib.colors import ListedColormap
+
+from porousmedialab.units import per
+
+
+def _label(base, unit, legacy):
+    """Return 'base, unit' for a declared unit, else the label used before units existed."""
+    return legacy if unit is None else f'{base}, {unit}'
+
+
+def _unit(lab, key, factor=1):
+    """Declared unit of an axis, or None when undeclared or rescaled by factor."""
+    return (getattr(lab, 'units', None) or {}).get(key) if factor == 1 else None
+
+
+def _concentration_unit(lab, element=None):
+    elements = element if isinstance(element, (list, tuple)) else (element,)
+    if any(name in ('Temperature', 'pH') for name in elements):
+        return None
+    return _unit(lab, 'concentration')
+
+
+def _rate_unit(lab, element=None, factor=1):
+    return per(_concentration_unit(lab, element), _unit(lab, 'time', factor))
 
 
 def custom_plot(lab, x, y, ttl='', y_lbl='', x_lbl=''):
@@ -28,8 +50,8 @@ def plot_batch_rates(batch, *args, **kwargs):
 def plot_batch_rate(batch, rate, time_factor=1, idx=0):
     plt.plot(batch.time * time_factor,
              batch.estimated_rates[rate][idx] / time_factor, label=rate, lw=3)
-    plt.ylabel(r'Rate, $[\Delta C/\Delta T]$')
-    plt.xlabel('Time, [T]')
+    plt.ylabel(_label('Rate', _rate_unit(batch, factor=time_factor), r'Rate, $[\Delta C/\Delta T]$'))
+    plt.xlabel(_label('Time', _unit(batch, 'time', time_factor), 'Time, [T]'))
     plt.legend(frameon=1)
     plt.grid(linestyle='-', linewidth=0.2)
 
@@ -61,8 +83,9 @@ def plot_batch_delta(batch, element, time_factor=1, idx=0):
     deltas = _species_deltas(batch, element)
     plt.plot(batch.time[1:] * time_factor, deltas[idx] / time_factor,
              label=element, lw=3)
-    plt.ylabel(r'Rate of change, $[\Delta C/ \Delta T]$')
-    plt.xlabel('Time, [T]')
+    plt.ylabel(_label('Rate of change', _rate_unit(batch, element, time_factor),
+                      r'Rate of change, $[\Delta C/ \Delta T]$'))
+    plt.xlabel(_label('Time', _unit(batch, 'time', time_factor), 'Time, [T]'))
     plt.legend(frameon=1)
     plt.grid(linestyle='-', linewidth=0.2)
 
@@ -72,7 +95,7 @@ def saturation_index_countour(lab, elem1, elem2, Ks, labels=False):
     plt.title('Saturation index %s%s' % (elem1, elem2))
     resolution = 100
     n = math.ceil(lab.time.size / resolution)
-    plt.xlabel('Time')
+    plt.xlabel(_label('Time', _unit(lab, 'time'), 'Time'))
     z = np.log10((lab.species[elem1]['concentration'][:, ::n] + 1e-8) * (
         lab.species[elem2]['concentration'][:, ::n] + 1e-8) / lab.constants[Ks])
     lim = np.max(abs(z))
@@ -83,7 +106,7 @@ def saturation_index_countour(lab, elem1, elem2, Ks, labels=False):
     if labels:
         plt.clabel(CS, inline=1, fontsize=10, colors='w')
     cbar = plt.colorbar(CS)
-    plt.ylabel('Depth')
+    plt.ylabel(_label('Depth', _unit(lab, 'length'), 'Depth'))
     ax = plt.gca()
     ax.ticklabel_format(useOffset=False)
     cbar.ax.set_ylabel('Saturation index %s%s' % (elem1, elem2))
@@ -99,7 +122,7 @@ def plot_fractions(lab, idx=0):
             for name in component['species']:
                 plt.plot(lab.time, lab.species[name]['alpha'][idx], label=name)
             plt.ylabel('Fraction')
-            plt.xlabel('Time')
+            plt.xlabel(_label('Time', _unit(lab, 'time'), 'Time'))
             plt.legend(frameon=1)
             plt.grid(linestyle='-', linewidth=0.2)
 
@@ -120,13 +143,13 @@ def plot_depth_index(lab, element, idx=0, time_to_plot=False, time_factor=1, ax=
         ax.set_title('pH')
         ax.set_ylabel('pH')
     else:
-        ax.set_ylabel('Concentration')
+        ax.set_ylabel(_label('Concentration', _concentration_unit(lab, element), 'Concentration'))
     if time_to_plot:
         num_of_elem = int(time_to_plot / lab.dt)
     else:
         num_of_elem = len(lab.time)
     t = lab.time[-num_of_elem:] * time_factor
-    ax.set_xlabel('Time')
+    ax.set_xlabel(_label('Time', _unit(lab, 'time', time_factor), 'Time'))
     if isinstance(element, str):
         ax.plot(t, lab.species[element]['concentration']
                 [idx][-num_of_elem:], lw=3, label=element)
@@ -158,13 +181,13 @@ def plot_depths(lab, element, depths=(0, 1, 2, 3, 4), time_to_plot=False):
         plt.ylabel('Temperature, C')
     else:
         plt.title(element + ' concentration at specific depths')
-        plt.ylabel('Concentration')
+        plt.ylabel(_label('Concentration', _concentration_unit(lab, element), 'Concentration'))
     if time_to_plot:
         num_of_elem = int(time_to_plot / lab.dt)
     else:
         num_of_elem = len(lab.time)
     t = lab.time[-num_of_elem:]
-    plt.xlabel('Time')
+    plt.xlabel(_label('Time', _unit(lab, 'time'), 'Time'))
     for depth in depths:
         idx = _nearest_grid_index(lab.x, depth, 'Depth')
         plt.plot(t, lab.species[element]['concentration'][idx, -num_of_elem:],
@@ -182,8 +205,8 @@ def plot_times(lab, element, time_slices=(0, 1, 2, 3, 4)):
         plt.xlabel('Temperature, C')
     else:
         plt.title(element + ' concentration')
-        plt.xlabel('Concentration')
-    plt.ylabel('Depth, cm')
+        plt.xlabel(_label('Concentration', _concentration_unit(lab, element), 'Concentration'))
+    plt.ylabel(_label('Depth', _unit(lab, 'length'), 'Depth, cm'))
     for tms in time_slices:
         lbl = 'at time: %.2f ' % (tms)
         idx = _nearest_grid_index(lab.time, tms, 'Time')
@@ -211,8 +234,8 @@ def plot_profile(lab, element):
         plt.xlabel('pH')
     else:
         plt.title('%s concentration' % (element, ))
-        plt.xlabel('Concentration')
-    plt.ylabel('Depth')
+        plt.xlabel(_label('Concentration', _concentration_unit(lab, element), 'Concentration'))
+    plt.ylabel(_label('Depth', _unit(lab, 'length'), 'Depth'))
     ax = plt.gca()
     ax.ticklabel_format(useOffset=False)
     ax.grid(linestyle='-', linewidth=0.2)
@@ -248,16 +271,16 @@ def contour_plot(lab, element, labels=False, days=False, last_year=False):
     z = lab.species[element]['concentration'][:, selection]
     plt.figure()
     plt.title(element + ' concentration')
-    plt.xlabel('Time')
+    plt.xlabel(_label('Time', _unit(lab, 'time', 365 if days else 1), 'Time'))
     CS = plt.contourf(X, Y, z, 51, cmap=ListedColormap(
         sns.color_palette("Blues", 51)), origin='lower')
     if labels:
         plt.clabel(CS, inline=1, fontsize=10, colors='w')
     cbar = plt.colorbar(CS)
-    plt.ylabel('Depth')
+    plt.ylabel(_label('Depth', _unit(lab, 'length'), 'Depth'))
     ax = plt.gca()
     ax.ticklabel_format(useOffset=False)
-    cbar.ax.set_ylabel('%s [M/V]' % element)
+    cbar.ax.set_ylabel(_label(element, _concentration_unit(lab, element), '%s [M/V]' % element))
     if element == 'Temperature':
         plt.title('Temperature contour plot')
         cbar.ax.set_ylabel('Temperature, C')
@@ -279,16 +302,16 @@ def contour_plot_of_rates(lab, r, labels=False, last_year=False):
     X, Y = np.meshgrid(lab.time[selection], -lab.x)
     plt.figure()
     plt.title('{}'.format(r))
-    plt.xlabel('Time')
+    plt.xlabel(_label('Time', _unit(lab, 'time'), 'Time'))
     CS = plt.contourf(X, Y, z, 20, cmap=ListedColormap(
         sns.color_palette("Blues", 51)))
     if labels:
         plt.clabel(CS, inline=1, fontsize=10, colors='w')
     cbar = plt.colorbar(CS)
-    plt.ylabel('Depth')
+    plt.ylabel(_label('Depth', _unit(lab, 'length'), 'Depth'))
     ax = plt.gca()
     ax.ticklabel_format(useOffset=False)
-    cbar.ax.set_ylabel('Rate %s [M/V/T]' % r)
+    cbar.ax.set_ylabel(_label('Rate %s' % r, _rate_unit(lab), 'Rate %s [M/V/T]' % r))
     return ax
 
 
@@ -309,14 +332,15 @@ def contour_plot_of_delta(lab, element, labels=False, last_year=False):
     X, Y = np.meshgrid(time[selection], -lab.x)
     plt.figure()
     plt.title('Rate of %s consumption/production' % element)
-    plt.xlabel('Time')
+    plt.xlabel(_label('Time', _unit(lab, 'time'), 'Time'))
     CS = plt.contourf(X, Y, z, 20, cmap=ListedColormap(sns.color_palette(
         "RdBu_r", 101)), origin='lower', levels=lim, extend='both')
     if labels:
         plt.clabel(CS, inline=1, fontsize=10, colors='w')
     cbar = plt.colorbar(CS)
-    plt.ylabel('Depth')
+    plt.ylabel(_label('Depth', _unit(lab, 'length'), 'Depth'))
     ax = plt.gca()
     ax.ticklabel_format(useOffset=False)
-    cbar.ax.set_ylabel(r'Rate of %s change $[\Delta/T]$' % element)
+    cbar.ax.set_ylabel(_label('Rate of %s change' % element, _rate_unit(lab, element),
+                              r'Rate of %s change $[\Delta/T]$' % element))
     return ax

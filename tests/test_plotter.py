@@ -380,3 +380,111 @@ for module in ('porousmedialab', 'porousmedialab.batch', 'porousmedialab.column'
         cwd=Path(__file__).resolve().parents[1],
         env={**os.environ, 'MPLBACKEND': 'Agg'},
     )
+
+
+# Each changed axis has a literal expected label for the four declarations below.
+# Unchanged axes use their literal labels directly in the case table.
+_PLOT_UNITS = (None, {'length': 'cm', 'time': 'yr', 'concentration': 'mmol/L'},
+               {'time': 'd'}, {'length': 'm', 'concentration': 'umol/g'})
+_PLOT_LABELS = {
+    'time': ('Time', 'Time, yr', 'Time, d', 'Time'),
+    'rate_time': ('Time, [T]', 'Time, yr', 'Time, d', 'Time, [T]'),
+    'concentration': ('Concentration', 'Concentration, mmol/L',
+                      'Concentration', 'Concentration, umol/g'),
+    'depth': ('Depth', 'Depth, cm', 'Depth', 'Depth, m'),
+    'time_slice_depth': ('Depth, cm', 'Depth, cm', 'Depth, cm', 'Depth, m'),
+    'rate': (r'Rate, $[\Delta C/\Delta T]$', 'Rate, mmol/L/yr',
+             r'Rate, $[\Delta C/\Delta T]$', r'Rate, $[\Delta C/\Delta T]$'),
+    'delta': (r'Rate of change, $[\Delta C/ \Delta T]$', 'Rate of change, mmol/L/yr',
+              r'Rate of change, $[\Delta C/ \Delta T]$', r'Rate of change, $[\Delta C/ \Delta T]$'),
+    'rate_colorbar': ('Rate R [M/V/T]', 'Rate R, mmol/L/yr', 'Rate R [M/V/T]', 'Rate R [M/V/T]'),
+}
+_PLOT_SPECIES = ('A', 'Ac', 'B', 'HAc', 'Na')
+for _species in _PLOT_SPECIES:
+    _PLOT_LABELS[f'contour_{_species}'] = (f'{_species} [M/V]', f'{_species}, mmol/L',
+                                         f'{_species} [M/V]', f'{_species}, umol/g')
+    _legacy_delta = rf'Rate of {_species} change $[\Delta/T]$'
+    _PLOT_LABELS[f'delta_{_species}'] = (_legacy_delta, f'Rate of {_species} change, mmol/L/yr',
+                                        _legacy_delta, _legacy_delta)
+
+
+@pytest.fixture(scope='module', params=range(len(_PLOT_UNITS)), ids=['unset', 'full', 'time', 'length-conc'])
+def unit_label_models(request):
+    declared = _PLOT_UNITS[request.param]
+    batch_units = {key: value for key, value in (declared or {}).items() if key != 'length'}
+    batch = Batch(.3, .01, units=batch_units or None)
+    column = Column(1, .1, .3, .01, units=declared)
+    for name in ('A', 'B', 'HAc', 'Ac', 'Na', 'Temperature'):
+        initial = {'A': 1., 'HAc': .01, 'Temperature': 5.}.get(name, 0.)
+        top = {'A': 2., 'Temperature': 10.}.get(name, initial)
+        batch.add_species(name, init_conc=initial)
+        column.add_species(.9, name, 1., initial, top, 'dirichlet', 0., 'flux')
+    for model in (batch, column):
+        model.add_acid(['HAc', 'Ac'], pKa=[4.76], charge=0)
+        model.add_ion('Na', charge=1)
+        model.rates['R'] = 'A'
+        model.dcdt.update(A='-R', B='R')
+        model.solve(verbose=False)
+        model.reconstruct_rates()
+    column.constants['Ks'] = .1
+    return request.param, {'batch': batch, 'column': column}
+
+
+@pytest.mark.parametrize('kind, method, args, kwargs, expected_axes', [
+    ('batch', 'plot', ('A',), {}, [('time', 'concentration')]),
+    ('batch', 'plot', (['A', 'B'],), {}, [('time', 'concentration')]),
+    ('batch', 'plot', (['A', 'Temperature', 'pH'],), {}, [('time', 'Concentration')]),
+    ('batch', 'plot', ('Temperature',), {}, [('time', 'Temperature, C')]),
+    ('batch', 'plot', ('pH',), {}, [('time', 'pH')]),
+    ('batch', 'plot', ('A',), {'time_factor': 2}, [('Time', 'concentration')]),
+    ('batch', 'plot_profiles', (), {},
+     [('time', 'concentration')] * 5 + [('time', 'Temperature, C'), ('time', 'pH')]),
+    ('batch', 'plot_fractions', (), {}, [('time', 'Fraction')]),
+    ('batch', 'plot_rates', (), {}, [('rate_time', 'rate')]),
+    ('batch', 'plot_rate', ('R',), {}, [('rate_time', 'rate')]),
+    ('batch', 'plot_rate', ('R',), {'time_factor': 2}, [('Time, [T]', r'Rate, $[\Delta C/\Delta T]$')]),
+    ('batch', 'plot_deltas', (), {}, [('rate_time', 'delta')] * 5
+     + [('rate_time', r'Rate of change, $[\Delta C/ \Delta T]$')] * 2),
+    ('batch', 'plot_delta', ('A',), {}, [('rate_time', 'delta')]),
+    ('batch', 'plot_delta', ('A',), {'time_factor': 2},
+     [('Time, [T]', r'Rate of change, $[\Delta C/ \Delta T]$')]),
+    ('column', 'plot_profile', ('A',), {}, [('concentration', 'depth')]),
+    ('column', 'plot_profile', ('Temperature',), {}, [('Temperature, C', 'depth')]),
+    ('column', 'plot_profile', ('pH',), {}, [('pH', 'depth')]),
+    ('column', 'plot_profiles', (), {},
+     [('concentration', 'depth')] * 5 + [('Temperature, C', 'depth'), ('pH', 'depth')]),
+    ('column', 'plot_depths', ('A', (0., .5)), {}, [('time', 'concentration')]),
+    ('column', 'plot_depths', ('Temperature', (0., .5)), {}, [('time', 'Temperature, C')]),
+    ('column', 'plot_depths', ('pH', (0., .5)), {}, [('time', 'Concentration')]),
+    ('column', 'plot_times', ('A', (0., .1)), {}, [('concentration', 'time_slice_depth')]),
+    ('column', 'plot_times', ('Temperature', (0., .1)), {}, [('Temperature, C', 'time_slice_depth')]),
+    ('column', 'plot_times', ('pH', (0., .1)), {}, [('Concentration', 'time_slice_depth')]),
+    ('column', 'contour_plot', ('A',), {}, [('time', 'depth'), ('', 'contour_A')]),
+    ('column', 'contour_plot', ('A',), {'days': True}, [('Time', 'depth'), ('', 'contour_A')]),
+    ('column', 'contour_plot', ('Temperature',), {}, [('time', 'depth'), ('', 'Temperature, C')]),
+    ('column', 'contour_plot', ('pH',), {}, [('time', 'depth'), ('', 'pH')]),
+    ('column', 'plot_contourplots', (), {},
+     [axis for name in _PLOT_SPECIES for axis in (('time', 'depth'), ('', f'contour_{name}'))]
+     + [('time', 'depth'), ('', 'Temperature, C'), ('time', 'depth'), ('', 'pH')]),
+    ('column', 'contour_plot_of_rates', ('R',), {}, [('time', 'depth'), ('', 'rate_colorbar')]),
+    ('column', 'plot_contourplots_of_rates', (), {}, [('time', 'depth'), ('', 'rate_colorbar')]),
+    ('column', 'contour_plot_of_delta', ('A',), {}, [('time', 'depth'), ('', 'delta_A')]),
+    ('column', 'contour_plot_of_delta', ('pH',), {},
+     [('time', 'depth'), ('', r'Rate of pH change $[\Delta/T]$')]),
+    ('column', 'plot_contourplots_of_deltas', (), {},
+     [axis for name in _PLOT_SPECIES for axis in (('time', 'depth'), ('', f'delta_{name}'))]
+     + [('time', 'depth'), ('', r'Rate of pH change $[\Delta/T]$')]),
+    ('column', 'plot_saturation_index', ('A', 'B', 'Ks'), {}, [('time', 'depth'), ('', 'Saturation index AB')]),
+    ('column', 'custom_plot', ([0, 1], [1, 0], 'T', 'Y', 'X'), {}, [('X', 'Y')]),
+])
+def test_plot_axis_labels_follow_unit_declaration(unit_label_models, kind, method, args, kwargs, expected_axes):
+    declaration, models = unit_label_models
+    expected = [tuple(_PLOT_LABELS.get(label, (label,) * 4)[declaration] for label in pair)
+                for pair in expected_axes]
+    try:
+        getattr(models[kind], method)(*args, **kwargs)
+        actual = [(ax.get_xlabel(), ax.get_ylabel())
+                  for number in plt.get_fignums() for ax in plt.figure(number).axes]
+        assert actual == expected
+    finally:
+        plt.close('all')

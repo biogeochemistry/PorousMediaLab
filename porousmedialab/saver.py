@@ -2,14 +2,34 @@ import numpy as np
 import h5py
 
 
+_UNIT_KEYS = ('length', 'time', 'concentration')
 
-def save_dict_to_hdf5(dic, filename):
+
+def save_dict_to_hdf5(dic, filename, attrs=None):
     """Save strings, bytes, numbers, and NumPy arrays from a dict to HDF5.
 
     Every nested dictionary, including an empty one, becomes an HDF5 group.
+    The optional attrs mapping supplies attributes for the root group.
     """
     with h5py.File(filename, 'w') as h5file:
         recursively_save_dict_contents_to_group(h5file, '/', dic)
+        for key, value in (attrs or {}).items():
+            h5file.attrs[key] = value
+
+
+def load_units_from_hdf5(filename):
+    """Return the declared model units saved by save_results_in_hdf5().
+
+    Files without unit attributes, such as files written before 4.19.0 or by
+    a model without declared units, return an empty dict.
+    """
+    with h5py.File(filename, 'r') as h5file:
+        attributes = h5file.attrs
+        found = {key: attributes[f'units_{key}'] for key in _UNIT_KEYS
+                 if f'units_{key}' in attributes}
+    return {key: value.decode('utf-8') if isinstance(value, bytes) else str(value)
+            for key, value in found.items()}
+
 
 def recursively_save_dict_contents_to_group(h5file, path, dic):
     """
