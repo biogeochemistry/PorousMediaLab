@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from porousmedialab import desolver
+from porousmedialab import ExpressionError, desolver
 from porousmedialab.batch import Batch
 from porousmedialab.column import Column
 
@@ -346,9 +346,17 @@ def test_failed_step_keeps_history_and_the_next_solve_succeeds(monkeypatch):
 def test_expression_error_propagates():
     """an exception raised by a user expression is not wrapped."""
     col = _chain(N=5, tend=0.02)
-    col.rates['r2'] = 'k2 * B * missing_name'
-    with pytest.raises(NameError, match='missing_name'):
+    col.rates['r2'] = 'k2 * B * len(1)'
+    with pytest.raises(TypeError, match='len'):
         col.solve(verbose=False)
+
+
+def test_unknown_name_is_reported_before_integration():
+    col = _chain(N=5, tend=0.02)
+    col.rates['r2'] = 'k2 * B * missing_name'
+    with pytest.raises(ExpressionError, match="rates\\['r2'\\].*'missing_name'"):
+        col.solve(verbose=False)
+    assert not col.C.concentration[:, 1:].any()
 
 
 def test_stiff_column_rhs_evaluations_do_not_grow_with_the_grid(monkeypatch):

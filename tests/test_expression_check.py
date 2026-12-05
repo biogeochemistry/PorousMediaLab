@@ -1,0 +1,335 @@
+"""Pre-run expression validation and unused-name reporting contracts."""
+import pickle
+import re
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import porousmedialab
+from porousmedialab import desolver
+from porousmedialab.batch import Batch
+from porousmedialab.column import Column
+
+METHODS = ['scipy', 'scipy_sequential', 'rk4', 'butcher5', 'batched_stiff']
+
+
+def _expressions():
+    return porousmedialab.ExpressionError, porousmedialab.UnusedNameWarning
+
+
+def _batch(method='scipy', rate='k * A', dcdt='-R', **options):
+    model = Batch(1, 0.1, method, **options)
+    model.add_species('A', 1)
+    model.constants['k'] = 1
+    model.rates['R'] = rate
+    model.dcdt['A'] = dcdt
+    return model
+
+
+def _column(method='scipy', rate='k * A', dcdt='-R'):
+    model = Column(1, 0.25, 0.2, 0.1, ode_method=method)
+    model.add_species(0.5, 'A', 0.01, 1, 0, 'flux', 0, 'flux')
+    model.constants['k'] = 1
+    model.rates['R'] = rate
+    model.dcdt['A'] = dcdt
+    return model
+
+
+def _solve(model):
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        model.solve(verbose=False)
+
+
+@pytest.mark.parametrize('build', [_batch, _column])
+@pytest.mark.parametrize('method', METHODS)
+def test_t1_issue_example_raises_before_integration(build, method):
+    ExpressionError, _ = _expressions()
+    model = build(method, rate='k * AA')
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        with pytest.raises(ExpressionError) as caught:
+            model.solve(verbose=False)
+    error = caught.value
+    assert isinstance(error, ValueError)
+    assert str(error) == "rates['R'] = 'k * AA': unknown name 'AA' at column 5. Did you mean 'A'?"
+    assert (error.section, error.key, error.expression) == ('rates', 'R', 'k * AA')
+    assert (error.name, error.column, error.suggestions) == ('AA', 5, ('A',))
+    assert not model.A.concentration[:, 1:].any()
+    assert not model.dynamic_functions
+    assert model.reaction_solver_stats is None
+
+
+@pytest.mark.parametrize('method', METHODS)
+def test_t2_unknown_rate_in_dcdt(method):
+    ExpressionError, _ = _expressions()
+    model = _batch(method, dcdt='-Rr')
+    with pytest.raises(ExpressionError, match=re.escape(
+            "dcdt['A'] = '-Rr': unknown name 'Rr' at column 2. Did you mean 'R'?")):
+        model.solve(verbose=False)
+
+
+@pytest.mark.parametrize('method', METHODS)
+@pytest.mark.parametrize('rate,dcdt,message', [
+    ('k * (A', '-R', "rates['R'] = 'k * (A': invalid syntax at column 5: '(' was never closed."),
+    ('  k * (A', '-R', "rates['R'] = '  k * (A': invalid syntax at column 7: '(' was never closed."),
+    ('k * A', '-R +', "dcdt['A'] = '-R +': invalid syntax at column 5: invalid syntax."),
+    ('(k * A\n + )', '-R',
+     "rates['R'] = '(k * A\\n + )': invalid syntax at line 2, column 4: invalid syntax."),
+])
+def test_t3_syntax_errors_report_position(method, rate, dcdt, message):
+    ExpressionError, _ = _expressions()
+    model = _batch(method, rate=rate, dcdt=dcdt)
+    with pytest.raises(ExpressionError) as caught:
+        model.solve(verbose=False)
+    assert str(caught.value).startswith(message)
+    assert caught.value.name is None and caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize('method', METHODS)
+def test_t4_rates_bind_in_insertion_order(method):
+    ExpressionError, _ = _expressions()
+    model = _batch(method)
+    model.rates.clear()
+    model.rates.update(R1='R2 * 2', R2='k * A')
+    model.dcdt['A'] = '-R1'
+    with pytest.raises(ExpressionError, match=re.escape(
+            "rates['R1'] = 'R2 * 2': 'R2' at column 1 is used before it is defined; rates are "
+            "evaluated in insertion order; define 'R2' before 'R1'.")):
+        model.solve(verbose=False)
+    model.rates.clear()
+    model.rates['R'] = 'R * k'
+    model.dcdt['A'] = '-R'
+    with pytest.raises(ExpressionError, match='rates cannot use their own value'):
+        model.solve(verbose=False)
+    model.rates.clear()
+    model.functions['f'] = 'R * 2'
+    model.rates['R'] = 'k * A'
+    model.dcdt['A'] = '-f'
+    with pytest.raises(ExpressionError, match='functions are evaluated before rates'):
+        model.solve(verbose=False)
+    model.functions['f'] = 'f * 2'
+    with pytest.raises(ExpressionError, match='functions cannot use their own value'):
+        model.solve(verbose=False)
+
+
+@pytest.mark.parametrize('method', METHODS)
+def test_t4_shadowing_and_backward_references_stay_valid(method):
+    model = _batch(method)
+    model.rates.clear()
+    model.rates.update(k='k * 2', R0='k * A', R='R0 / 2')
+    model.functions.update(g='h + 1', h='k')
+    model.dcdt['A'] = '-R * g / (h + 1)'
+    _solve(model)
+    reference = _batch(method, rate='k * A', dcdt='-R')
+    reference.constants['k'] = 1.0
+    _solve(reference)
+    assert model.A.concentration.tobytes() == reference.A.concentration.tobytes()
+
+
+@pytest.mark.parametrize('method,rate,methods', [
+    ('rk4', 'k * A * t', "'scipy', 'scipy_sequential', 'batched_stiff'"),
+    ('butcher5', 'np.maximum(k * A, 0)', "'scipy', 'scipy_sequential', 'batched_stiff'"),
+    ('scipy', 'k * tanh(A)', "'rk4', 'butcher5'"),
+])
+def test_t5_method_specific_names(method, rate, methods):
+    ExpressionError, _ = _expressions()
+    model = _batch(method, rate=rate)
+    with pytest.raises(ExpressionError, match=re.escape(
+            f"is not available with ode_method={method!r}; use ode_method {methods}.")):
+        model.solve(verbose=False)
+
+
+@pytest.mark.parametrize('method', ['scipy', 'scipy_sequential', 'batched_stiff'])
+@pytest.mark.parametrize('rate', [
+    'k * A * t', 'np.maximum(k * A, 0)', '(lambda z: z * k)(A)',
+    'k * A * len([q for q in range(1)])', 'where(A > 0, k * A, 0) * TIME ** 0',
+])
+def test_t6_generated_code_names_stay_valid(method, rate):
+    model = _batch(method, rate=rate)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        warnings.simplefilter('ignore', desolver.ReactionFallbackWarning)
+        model.solve(verbose=False)
+    assert np.isfinite(model.A.concentration).all()
+
+
+@pytest.mark.parametrize('rate,where', [
+    ('(lambda q: q)(k * A) + q', 'column 24'),
+    ('k * A * len([q for q in q])', 'column 25'),
+    ('k * A * len([0 for q[0] in range(1)])', 'column 20'),
+    ('(lambda: (q := k * A))() + q', 'column 28'),
+    ('(lambda q=q: q)(k * A)', 'column 11'),
+    ('(lambda é: é)(k * A) + q', 'column 24'),
+    ('\n  k * A * q', 'line 2, column 11'),
+])
+def test_t6_local_bindings_do_not_hide_free_names(rate, where):
+    ExpressionError, _ = _expressions()
+    model = _batch('scipy', rate=rate)
+    with pytest.raises(ExpressionError, match=re.escape(f"unknown name 'q' at {where}.")):
+        model.solve(verbose=False)
+
+
+def test_t6_walrus_target_is_local_to_its_expression():
+    model = _batch('scipy', rate='(scaled := k * A) + scaled')
+    reference = _batch('scipy', rate='2 * k * A')
+    _solve(model)
+    _solve(reference)
+    assert model.A.concentration.tobytes() == reference.A.concentration.tobytes()
+
+
+def test_t6_misspelled_function_suggests_a_function():
+    ExpressionError, _ = _expressions()
+    model = _batch('scipy', rate='k * exxp(-A)')
+    with pytest.raises(ExpressionError, match=re.escape("Did you mean 'exp'?")):
+        model.solve(verbose=False)
+    model = _batch('scipy', rate='k * missing')
+    with pytest.raises(ExpressionError, match=re.escape(
+            "unknown name 'missing' at column 5. It is not a species, constant, function or rate.")):
+        model.solve(verbose=False)
+
+
+def _unused_messages(caught):
+    _, UnusedNameWarning = _expressions()
+    return [w for w in caught if issubclass(w.category, UnusedNameWarning)]
+
+
+@pytest.mark.parametrize('method', METHODS)
+def test_t7_one_warning_lists_unused_rates_and_constants(method):
+    _, UnusedNameWarning = _expressions()
+    assert issubclass(UnusedNameWarning, UserWarning)
+    cases = [
+        (dict(extra_rate=True), "No rates, dcdt or functions expression uses rates 'Q'. Remove "
+                                "them, or ignore UnusedNameWarning if they are intentional."),
+        (dict(extra_constant=True), "No rates, dcdt or functions expression uses constants "
+                                    "'T'. Remove them, or ignore UnusedNameWarning if they are "
+                                    "intentional."),
+        (dict(extra_rate=True, extra_constant=True),
+         "No rates, dcdt or functions expression uses rates 'Q'; constants 'T'. Remove them, or "
+         "ignore UnusedNameWarning if they are intentional."),
+    ]
+    for options, message in cases:
+        model = _batch(method)
+        if options.get('extra_rate'):
+            model.rates['Q'] = '2 * k * A'
+        if options.get('extra_constant'):
+            model.constants['T'] = 5
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            model.solve(verbose=False)
+            model.solve(verbose=False)
+        notice, = _unused_messages(caught)
+        assert str(notice.message) == message
+        assert Path(notice.filename) == Path(__file__)
+
+
+def test_t7_warning_repeats_only_when_the_unused_set_changes():
+    model = _batch()
+    model.constants['T'] = 5
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        model.solve(verbose=False)
+        model.constants['T2'] = 6
+        model.solve(verbose=False)
+        model.solve(verbose=False)
+        del model.constants['T'], model.constants['T2']
+        model.solve(verbose=False)
+        model.constants['T'] = 5
+        model.solve(verbose=False)
+    assert [str(w.message).split(' Remove')[0] for w in _unused_messages(caught)] == [
+        "No rates, dcdt or functions expression uses constants 'T'.",
+        "No rates, dcdt or functions expression uses constants 'T', 'T2'.",
+        "No rates, dcdt or functions expression uses constants 'T'.",
+    ]
+
+
+def test_t8_check_raises_the_same_error_and_reports_unused_names():
+    ExpressionError, _ = _expressions()
+    model = _batch('rk4', rate='k * AA')
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with pytest.raises(ExpressionError) as from_check:
+            model.check()
+        with pytest.raises(ExpressionError) as from_solve:
+            model.solve(verbose=False)
+    assert str(from_check.value) == str(from_solve.value)
+    model = _batch('scipy')
+    model.rates['Q'] = 'A'
+    model.constants['T'] = 5
+    species, dcdt = dict(model.species), dict(model.dcdt)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        report = model.check()
+    assert not caught
+    assert (report.unused_rates, report.unused_constants) == (('Q',), ('T',))
+    assert str(report).endswith("uses rates 'Q'; constants 'T'. Remove them, or ignore "
+                                "UnusedNameWarning if they are intentional.")
+    assert dict(model.species) == species and dict(model.dcdt) == dcdt
+    clean = _batch('scipy').check()
+    assert (clean.unused_rates, clean.unused_constants) == ((), ())
+    assert 'UnusedNameWarning' not in str(clean)
+
+
+def test_t9_batch_cells_and_streaming():
+    ExpressionError, UnusedNameWarning = _expressions()
+    model = _batch('batched_stiff', rate='k * AA', N=3)
+    with pytest.raises(ExpressionError, match="Did you mean 'A'"):
+        model.solve(verbose=False)
+    stream = Batch(1, 0.1, 'scipy', streaming=True)
+    stream.add_species('A', 1)
+    stream.constants.update(k=1, T=5)
+    stream.rates['R'] = 'k * AA'
+    stream.dcdt['A'] = '-R'
+    with pytest.raises(ExpressionError):
+        stream.step(0.1)
+    assert stream.step_index == 0
+    stream.rates['R'] = 'k * A'
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        stream.step(0.1)
+        stream.step(0.1)
+    notice, = _unused_messages(caught)
+    assert "constants 'T'" in str(notice.message)
+
+
+def test_t10_error_pickles():
+    ExpressionError, _ = _expressions()
+    with pytest.raises(ExpressionError) as caught:
+        _batch(rate='k * AA').solve(verbose=False)
+    copy = pickle.loads(pickle.dumps(caught.value))
+    assert type(copy) is ExpressionError and str(copy) == str(caught.value)
+    assert vars(copy) == vars(caught.value)
+
+
+def test_t11_exports():
+    ExpressionError, UnusedNameWarning = _expressions()
+    assert {'ExpressionError', 'UnusedNameWarning'} <= set(porousmedialab.__all__)
+    assert issubclass(ExpressionError, ValueError)
+
+
+def test_t12_warm_restore_checks_the_receiving_model():
+    ExpressionError, _ = _expressions()
+
+    def model(method):
+        stream = Batch(1, 0.1, method, streaming=True)
+        stream.add_species('A', 1)
+        stream.constants['k'] = 1
+        stream.rates['R'] = 'k * A * (1 + t)'
+        stream.dcdt['A'] = '-R'
+        return stream
+
+    source = model('scipy')
+    source.step(0.1)
+    state = source.get_state()
+    target = model('scipy')
+    target.set_state(state)
+    target.step(0.1)
+    source.step(0.1)
+    assert target.state['A'].tobytes() == source.state['A'].tobytes()
+    target = model('rk4')
+    with pytest.raises(ExpressionError, match="name 't' at column 14 is not available with "
+                                              "ode_method='rk4'"):
+        target.set_state(state)
+    assert target.step_index == 0

@@ -20,18 +20,17 @@ import porousmedialab.desolver as desolver
 import porousmedialab.equilibriumsolver as equilibriumsolver
 import porousmedialab.phcalc as phcalc
 from porousmedialab.diagnostics import (
-    CheckItem, MassBalance, NumericalCheck, _REAL_AXIS_LIMIT, _STABILITY_TOL,
+    CheckItem, MassBalance, NumericalCheck, UnusedNames, _REAL_AXIS_LIMIT, _STABILITY_TOL,
     _flux_totals, _limits, _species_balance, first_exit, stability_function,
 )
 from porousmedialab.dotdict import DotDict
 import porousmedialab.saver as saver
-from porousmedialab import phase, reaction_backend, reaction_ir, rosenbrock
+from porousmedialab import expressions, phase, reaction_backend, reaction_ir, rosenbrock
 
 
 _EXPRESSION_NAMESPACE = desolver.expression_namespace()
-_RESERVED_SPECIES_NAMES = frozenset(
-    ('t', 'y', 'dydt', 'y_2d', 'dydt_2d', 'conc_2d', 'TIME')
-).union(_EXPRESSION_NAMESPACE, _EXPRESSION_NAMESPACE['__builtins__'])
+_RESERVED_SPECIES_NAMES = frozenset((*expressions.GENERATED_LOCALS, 'TIME')).union(
+    _EXPRESSION_NAMESPACE, _EXPRESSION_NAMESPACE['__builtins__'])
 
 # Lab.dynamic_functions entries owned by create_dynamic_functions.
 _LEGACY_ODE_FUNCTION_KEYS = ('dydt_str', 'dydt', 'solver', 'depth_constants',
@@ -757,6 +756,7 @@ class Lab:
         self._validate_acid_base_names()
         with self._stream_initialization():
             self._initialize_reaction_species()
+            self._check_expressions()
             self.init_rates_arrays()
 
     def _initialize_reaction_species(self):
@@ -1388,6 +1388,8 @@ class Lab:
 
         History models use the initial concentrations. Streaming models use
         the last committed state. The reaction estimate is local to that state.
+        Raises ExpressionError for an invalid rates, dcdt or functions entry
+        and reports unused rates and constants.
         """
         try:
             dt = _positive_finite(self.dt if dt is None else dt, 'dt')
@@ -1395,13 +1397,15 @@ class Lab:
             raise ValueError("dt must be a positive finite number") from None
         with warnings.catch_warnings(record=True), np.errstate(all='ignore'):
             warnings.simplefilter('always')
+            unused = self._reaction_setup_snapshot()._expression_check()
             items = tuple(self._transport_check_items(dt))
             reaction = self._reaction_check_item(dt)
         if reaction is not None:
             items += (reaction,)
         return NumericalCheck(dt, getattr(self, 'dx', None), items,
                               self._check_limit(items, 'dx_max'),
-                              self._check_limit(items, 'dt_max'))
+                              self._check_limit(items, 'dt_max'),
+                              unused.rates, unused.constants)
 
     @staticmethod
     def _check_limit(items, attribute):
@@ -2223,6 +2227,21 @@ class Lab:
             return ChainMap(self.constants, acid or {}, phases)
         return ChainMap(self.constants, acid) if acid else self.constants
 
+    def _expression_check(self) -> UnusedNames:
+        """Raise ExpressionError for an invalid expression and return unused names."""
+        generated = self._expression_functions().keys() - self.functions.keys()
+        values = {*self.species, *self._expression_constants(), *generated}
+        return expressions.check_expressions(values, self.functions, self.rates, self.dcdt,
+                                             self.ode_method, self.constants)
+
+    def _check_expressions(self):
+        """Check after generated species exist and warn when the unused set changes."""
+        unused = self._expression_check()
+        if unused and unused != self.__dict__.get('_unused_names_warned'):
+            warnings.warn(unused.message(), expressions.UnusedNameWarning,
+                          stacklevel=_reaction_warning_stacklevel())
+        self._unused_names_warned = unused
+
     def _acid_base_histories(self):
         return {
             self._diagnostic_binding_name(name, d): d.get('alpha', d['concentration'])
@@ -2478,6 +2497,7 @@ class Lab:
         self._validate_acid_base_names()
         with self._stream_initialization():
             self._initialize_reaction_species()
+            self._check_expressions()
             if self._has_acid_base():
                 self.acid_base_equilibrium_solve(0)
             self._reaction_dcdt()

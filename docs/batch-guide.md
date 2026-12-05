@@ -203,6 +203,13 @@ batch.rates['R4'] = 'k1 * CH4 * Km / (Km + CO2)'
 
 **Available functions:** `exp`, `log`, `log10`, `sqrt`, `sin`, `cos`, `tan`, `abs`, `where`
 
+`'scipy'`, `'scipy_sequential'` and `'batched_stiff'` also accept `t` and
+`np.<function>`. `'rk4'` and `'butcher5'` also accept numexpr functions such
+as `tanh`. A name that the selected method cannot evaluate raises
+`ExpressionError` before the run.
+The rates above are alternatives. A rate that no expression uses triggers
+`UnusedNameWarning`.
+
 ## Setting dcdt (Time Derivatives)
 
 Define how each species concentration changes over time:

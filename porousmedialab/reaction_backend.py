@@ -280,6 +280,7 @@ def prepare(model) -> None:
     try:
         numba = _import_numba()
         snapshot = model._reaction_setup_snapshot()
+        snapshot._expression_check()
         program = snapshot._compile_reaction_program(snapshot._reaction_dcdt())
         constants = snapshot._expression_constants()
         reaction_ir.validate_constants(constants, snapshot.N)

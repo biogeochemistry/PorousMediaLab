@@ -9,7 +9,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 import pytest
 
 from benchmarks.benchmark_batched_reactions import build_case
-from porousmedialab import desolver, reaction_ir
+from porousmedialab import ExpressionError, desolver, reaction_ir
 from porousmedialab.batch import Batch
 from porousmedialab.column import Column
 
@@ -338,8 +338,9 @@ def test_t7_missing_name_and_selected_singular_tangent():
     model = Batch(0.001, 0.001, 'batched_stiff', scipy_method='BDF')
     model.add_species('A', 0, allow_negative=True)
     model.dcdt['A'] = 'missing'
-    with pytest.warns(desolver.ReactionFallbackWarning, match='missing'):
-        with pytest.raises(NameError, match='missing'):
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', desolver.ReactionFallbackWarning)
+        with pytest.raises(ExpressionError, match=r"dcdt\['A'\] = 'missing': unknown name"):
             model.solve(verbose=False)
 
     model.dcdt['A'] = '1 + sqrt(A)'

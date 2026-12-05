@@ -22,7 +22,7 @@ import pytest
 
 from benchmarks.benchmark_batched_reactions import build_case
 from benchmarks.fixtures import vansjo_stress
-from porousmedialab import Batch, Column, NegativeConcentrationError, desolver
+from porousmedialab import Batch, Column, ExpressionError, NegativeConcentrationError, desolver
 from porousmedialab import reaction_backend as backend
 from porousmedialab import _ros3_numba, reaction_ir, rosenbrock
 from porousmedialab.lab import Lab
@@ -228,6 +228,14 @@ def test_t4_backend_unavailability_diagnostics(monkeypatch, failure, detail):
         model.step(.01)
     assert model.reaction_solver_stats.last_backend_fallback == 'backend_incompatible'
     assert_allclose(model.state['A'], np.exp(-.01), rtol=2e-8)
+
+
+def test_prepare_reports_unknown_name_before_compiling(native):
+    model = _batch('k * AA')
+    model.constants['k'] = 1
+    message = "dcdt['A'] = 'k * AA': unknown name 'AA' at column 5. Did you mean 'A'?"
+    with pytest.raises(ExpressionError, match=f'^{re.escape(message)}$'):
+        backend.prepare(model)
 
 
 def test_prepare_reports_unsupported_expression_once(native):

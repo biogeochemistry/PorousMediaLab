@@ -75,7 +75,6 @@ sediment.constants['y2'] = 20
 sediment.constants['k_OM1'] = 1
 sediment.constants['k_OM2'] = 0.1
 sediment.constants['H'] = 10**(-7.5 + 3)
-sediment.constants['T'] = 5
 sediment.constants['F'] = 0.6
 sediment.constants['Km_O2'] = 20e-3
 sediment.constants['Km_NO3'] = 5e-3

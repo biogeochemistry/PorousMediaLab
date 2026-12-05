@@ -372,6 +372,13 @@ The reaction check estimates local stability at the initial concentrations
 reaction proceeds. Columns using upwind or auto advection report Peclet as an
 accuracy guideline.
 
+`'scipy'`, `'scipy_sequential'` and `'batched_stiff'` also accept `t` and
+`np.<function>`. `'rk4'` and `'butcher5'` also accept numexpr functions such
+as `tanh`. A name that the selected method cannot evaluate raises
+`ExpressionError` before the run. Unused rates and constants appear in the
+check report and trigger `UnusedNameWarning` at the start of a run when the
+set changes.
+
 `mass_balance("O2")["O2"]` reports the inventory, outward-positive boundary
 and nonlocal exchanges, and changes from reactions, clamps and equilibrium.
 Column amounts are per bulk area. `balance.closes()` compares the relative

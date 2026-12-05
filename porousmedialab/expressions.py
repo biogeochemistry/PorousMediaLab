@@ -1,0 +1,222 @@
+"""Check rate, dcdt and function expressions before a run."""
+
+import ast
+import difflib
+from dataclasses import dataclass
+
+import numexpr as ne
+
+from porousmedialab import desolver
+from porousmedialab.diagnostics import UnusedNames
+
+# Every ODE method evaluates these functions.
+PORTABLE_FUNCTIONS = frozenset(('exp', 'log', 'log10', 'sqrt', 'sin', 'cos', 'tan', 'abs', 'where'))
+# Locals of the generated SciPy functions. Lab also reserves them as species names.
+GENERATED_LOCALS = ('t', 'y', 'dydt', 'y_2d', 'dydt_2d', 'conc_2d')
+_NAMESPACE = desolver.expression_namespace()
+_GENERATED = frozenset((*GENERATED_LOCALS, *_NAMESPACE['__builtins__'],
+                        *(name for name in _NAMESPACE if not name.startswith('_'))))
+_NUMEXPR = frozenset(getattr(ne.expressions, 'functions', PORTABLE_FUNCTIONS))
+METHOD_NAMES = {
+    'scipy': _GENERATED, 'scipy_sequential': _GENERATED, 'batched_stiff': _GENERATED,
+    'rk4': _NUMEXPR, 'butcher5': _NUMEXPR,
+}
+_KINDS = 'species, constant, function or rate'
+
+
+class ExpressionError(ValueError):
+    """An invalid rates, dcdt or functions entry, found before integration."""
+
+    def __init__(self, message, *, section=None, key=None, expression=None, name=None,
+                 column=None, suggestions=()):
+        super().__init__(message)
+        self.section, self.key, self.expression = section, key, expression
+        self.name, self.column, self.suggestions = name, column, tuple(suggestions)
+
+    def __reduce__(self):
+        return type(self), (str(self),), self.__dict__
+
+
+class UnusedNameWarning(UserWarning):
+    """Rates or constants that no rates, dcdt or functions expression references."""
+
+
+@dataclass(frozen=True)
+class _Entry:
+    section: str
+    key: str
+    text: str
+
+    @property
+    def label(self):
+        return f'{self.section}[{self.key!r}] = {self.text!r}'
+
+    def error(self, detail, **context):
+        return ExpressionError(f'{self.label}: {detail}', section=self.section, key=self.key,
+                               expression=self.text, **context)
+
+
+def _position(text, lineno, offset, *, byte_offset=False):
+    """Map a position in the stripped AST input to the original expression."""
+    # The parser normalizes CRLF and CR to LF. Other Unicode line separators
+    # can occur inside strings and do not advance AST line numbers.
+    normalized = text.replace('\r\n', '\n').replace('\r', '\n')
+    lead = normalized[:len(normalized) - len(normalized.lstrip())]
+    lines = normalized.strip().split('\n')
+    line = lines[min(lineno, len(lines)) - 1]
+    if byte_offset:
+        column = len(line.encode()[:offset].decode(errors='ignore')) + 1
+    else:
+        end = len(line) + 1
+        column = min(offset, end) if offset and offset > 0 else end
+    if lineno == 1:
+        column += len(lead.rsplit('\n', 1)[-1])
+    return lineno + lead.count('\n'), column
+
+
+def _where(lineno, column):
+    return f'column {column}' if lineno == 1 else f'line {lineno}, column {column}'
+
+
+def _parse(entry):
+    try:
+        return ast.parse(entry.text.strip(), mode='eval')
+    except SyntaxError as exc:
+        lineno, column = _position(entry.text, exc.lineno or 1, exc.offset)
+        raise entry.error(f'invalid syntax at {_where(lineno, column)}: {exc.msg}.',
+                          column=column) from None
+
+
+class _NameLoads(ast.NodeVisitor):
+    """Collect loads with their lexical scopes and record direct calls."""
+
+    def __init__(self):
+        self.assignments = set()
+        self.scopes = (self.assignments,)
+        self.loads = []
+        self.calls = set()
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load):
+            self.loads.append((node, self.scopes))
+
+    def visit_Call(self, node):
+        self.calls.add(id(node.func))
+        self.generic_visit(node)
+
+    def visit_NamedExpr(self, node):
+        self.assignments.add(node.target.id)
+        self.visit(node.value)
+
+    def visit_Lambda(self, node):
+        args = node.args
+        self.visit(args)  # Defaults are evaluated in the enclosing scope.
+        outer_scopes, outer_assignments = self.scopes, self.assignments
+        self.assignments = {arg.arg for arg in ast.iter_child_nodes(args)
+                            if isinstance(arg, ast.arg)}
+        self.scopes = (*outer_scopes, self.assignments)
+        self.visit(node.body)
+        self.scopes, self.assignments = outer_scopes, outer_assignments
+
+    def _visit_comprehension(self, node):
+        first, *rest = node.generators
+        self.visit(first.iter)  # The first iterable is outside the implicit scope.
+        targets = {part.id for generator in node.generators for part in ast.walk(generator.target)
+                   if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store)}
+        outer_scopes = self.scopes
+        self.scopes = (*outer_scopes, targets)
+        self.visit(first.target)
+        for condition in first.ifs:
+            self.visit(condition)
+        for generator in rest:
+            self.visit(generator)
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(child, ast.comprehension):
+                self.visit(child)
+        self.scopes = outer_scopes
+
+    visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _visit_comprehension
+
+
+def _free_names(tree):
+    """Load free names in source order."""
+    visitor = _NameLoads()
+    visitor.visit(tree)
+    loads = (node for node, scopes in visitor.loads
+             if not any(node.id in scope for scope in scopes))
+    return sorted(loads, key=lambda node: (node.lineno, node.col_offset)), visitor.calls
+
+
+class _Checker:
+    """Bind names in evaluation order: functions, then rates, then dcdt."""
+
+    def __init__(self, values, functions, rates, method):
+        self.values = frozenset(values)
+        self.rates = rates
+        self.method = method
+        self.builtins = PORTABLE_FUNCTIONS | METHOD_NAMES.get(method, _GENERATED)
+        self.model = self.values | functions.keys() | rates.keys()
+        self.defined = set(self.values | functions.keys())
+        self.used = set()
+
+    def check(self, section, key, expression):
+        entry = _Entry(section, key, str(expression))
+        visible = self.defined
+        if section == 'functions' and key not in self.values:
+            # A function can reuse a same-named species or constant only.
+            visible = self.defined - {key}
+        free, calls = _free_names(_parse(entry))
+        for node in free:
+            self.used.add(node.id)
+            if node.id not in visible and node.id not in self.builtins:
+                raise self._error(entry, node, id(node) in calls)
+        if section == 'rates':
+            self.defined.add(key)
+
+    def _error(self, entry, node, call):
+        name = node.id
+        lineno, column = _position(entry.text, node.lineno, node.col_offset,
+                                   byte_offset=True)
+        where = _where(lineno, column)
+        context = dict(name=name, column=column)
+        if name in self.rates or (name == entry.key and entry.section != 'dcdt'):
+            return entry.error(f'{name!r} at {where} is used before it is defined; '
+                               f'{self._order(entry, name)}', **context)
+        methods = [method for method, names in METHOD_NAMES.items() if name in names]
+        if methods:
+            listed = ', '.join(map(repr, methods))
+            return entry.error(f'name {name!r} at {where} is not available with '
+                               f'ode_method={self.method!r}; use ode_method {listed}.', **context)
+        return self._unknown(entry, name, where, call, context)
+
+    def _order(self, entry, name):
+        if name == entry.key:
+            return f'{entry.section} cannot use their own value.'
+        if entry.section == 'functions':
+            return 'functions are evaluated before rates and cannot use them.'
+        return f'rates are evaluated in insertion order; define {name!r} before {entry.key!r}.'
+
+    def _unknown(self, entry, name, where, call, context):
+        candidates = {n for n in self.model if not n.startswith('_pml_')}
+        if call:
+            candidates |= self.builtins
+        suggestions = tuple(difflib.get_close_matches(name, sorted(candidates), n=3))
+        hint = (' Did you mean ' + ' or '.join(map(repr, suggestions)) + '?' if suggestions
+                else f' It is not a {_KINDS}.')
+        return entry.error(f'unknown name {name!r} at {where}.{hint}',
+                           suggestions=suggestions, **context)
+
+
+def check_expressions(values, functions, rates, dcdt, method, constants):
+    """Raise ExpressionError for the first invalid entry and return the unused names.
+
+    values are names bound before any expression (species, constants and
+    generated bindings). Entries are checked in evaluation order.
+    """
+    checker = _Checker(values, functions, rates, method)
+    for section, mapping in (('functions', functions), ('rates', rates), ('dcdt', dcdt)):
+        for key, expression in mapping.items():
+            checker.check(section, key, expression)
+    used = checker.used
+    return UnusedNames(tuple(name for name in rates if name not in used),
+                       tuple(name for name in constants if name not in used))

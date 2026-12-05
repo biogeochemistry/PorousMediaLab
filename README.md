@@ -120,6 +120,13 @@ Use `model.check()` to inspect transport and explicit reaction limits before
 solving. After a run, `model.mass_balance()` shows whether the recorded
 exchanges account for the change in each species inventory.
 
+Before the first step, `solve()`, `step()` and `check()` parse every `rates`,
+`dcdt` and `functions` entry. Unknown names, syntax errors and rates used before
+their definition raise `ExpressionError` with the entry, the position and the
+closest known names. `solve()` and `step()` list rates and constants that no
+expression uses in an `UnusedNameWarning` when the set changes. `check()`
+reports them in `unused_rates` and `unused_constants`.
+
 ## Development Commands (Makefile)
 
 The project includes a Makefile for common tasks:

@@ -6,6 +6,7 @@ from enum import Enum
 from itertools import product
 from math import factorial
 import pickle
+import re
 import warnings
 
 import numpy as np
@@ -15,7 +16,7 @@ from scipy.sparse import issparse
 from scipy.sparse.linalg import SuperLU
 
 import porousmedialab as pml
-from porousmedialab import Batch, Column, NumericalCheck, NumericalInstabilityError
+from porousmedialab import Batch, Column, ExpressionError, NumericalCheck, NumericalInstabilityError
 from porousmedialab import NumericalStabilityWarning, ReactionStepWarning, TransportStabilityWarning
 from porousmedialab import desolver, lab
 from porousmedialab.diagnostics import SpeciesBalance, stability_function
@@ -146,7 +147,7 @@ def test_t4_solve_warns_once_and_obeys_warning_filters():
 
 def test_check_handles_evaluation_errors_without_changing_filters():
     model = _decaying_batch()
-    model.dcdt['A'] = 'missing_constant*A'
+    model.dcdt['A'] = '-A[0]'
     with warnings.catch_warnings(record=True) as caught, np.errstate(all='raise'):
         warnings.simplefilter('error')
         filters = warnings.filters.copy()
@@ -154,8 +155,21 @@ def test_check_handles_evaluation_errors_without_changing_filters():
         assert not caught and warnings.filters == filters
         assert set(np.geterr().values()) == {'raise'}
     assert item.ok is None and np.isnan(item.value)
-    assert 'KeyError' in item.note and 'missing_constant' in item.note
+    assert 'ValueError' in item.note and 'A[0]' in item.note
     assert 'n/a' in repr(model.check())
+
+
+def test_check_reports_unknown_names_without_changing_filters():
+    model = _decaying_batch()
+    model.dcdt['A'] = 'missing_constant*A'
+    with warnings.catch_warnings(record=True) as caught, np.errstate(all='raise'):
+        warnings.simplefilter('error')
+        filters = warnings.filters.copy()
+        with pytest.raises(ExpressionError, match=re.escape(
+                "dcdt['A'] = 'missing_constant*A': unknown name 'missing_constant' at column 1.")):
+            model.check()
+        assert not caught and warnings.filters == filters
+        assert set(np.geterr().values()) == {'raise'}
 
 
 def _closed_column(**options):
