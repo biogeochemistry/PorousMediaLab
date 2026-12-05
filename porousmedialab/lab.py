@@ -4,7 +4,7 @@
 from collections import ChainMap
 from collections.abc import Mapping
 from contextlib import contextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from inspect import currentframe
 import keyword
@@ -21,7 +21,7 @@ import porousmedialab.equilibriumsolver as equilibriumsolver
 import porousmedialab.phcalc as phcalc
 from porousmedialab.dotdict import DotDict
 import porousmedialab.saver as saver
-from porousmedialab import phase, reaction_ir, rosenbrock
+from porousmedialab import phase, reaction_backend, reaction_ir, rosenbrock
 
 
 _EXPRESSION_NAMESPACE = desolver.expression_namespace()
@@ -32,7 +32,7 @@ _RESERVED_SPECIES_NAMES = frozenset(
 # Lab.dynamic_functions entries owned by create_dynamic_functions.
 _LEGACY_ODE_FUNCTION_KEYS = ('dydt_str', 'dydt', 'solver', 'depth_constants',
                              'dydt_vectorized_str', 'dydt_vectorized')
-_BATCHED_FUNCTION_KEYS = ('batched_stiff', 'batched_stiff_fallback')
+_BATCHED_FUNCTION_KEYS = ('batched_stiff', 'batched_stiff_fallback', 'reaction_lowering')
 _ODE_FUNCTION_KEYS = _LEGACY_ODE_FUNCTION_KEYS + _BATCHED_FUNCTION_KEYS
 _ACID_BASE_CONSTANT_KEYS = frozenset(('pKa', 'pKw', 'conc_to_molar'))
 _NEGATIVE_POLICIES = ('clip', 'raise', 'allow')
@@ -210,7 +210,7 @@ def _merge_reaction_stats(previous, step):
     if previous is None or step is None:
         return previous if step is None else step
     maxima = ('max_node_attempts', 'max_clip_correction')
-    route = ('last_route', 'last_fallback_reason')
+    route = ('last_route', 'last_fallback_reason', 'last_backend', 'last_backend_fallback')
     fields = {name: value + getattr(previous, name)
               for name, value in vars(step).items() if name not in (*maxima, *route)}
     fields.update({name: max(getattr(previous, name), getattr(step, name)) for name in maxima})
@@ -388,7 +388,8 @@ class Lab:
     def __init__(self, tend, dt, tstart=0, *, rtol=desolver._SCIPY_RTOL,
                  atol=desolver._SCIPY_ATOL, scipy_method='LSODA',
                  non_negative_rates=True, ode_max_substeps=4096,
-                 negative_policy='clip', negative_tol=None, streaming=False):
+                 negative_policy='clip', negative_tol=None, streaming=False,
+                 reaction_backend='numpy', reaction_threads=1):
         """ init function
 
         initialize the lab class
@@ -436,6 +437,8 @@ class Lab:
         self.scipy_method = scipy_method
         self.non_negative_rates = non_negative_rates
         self.ode_max_substeps = ode_max_substeps
+        self.reaction_backend = reaction_backend
+        self.reaction_threads = reaction_threads
         self.negative_policy = negative_policy
         self.negative_tol = negative_tol
         # Default spatial resolution; subclasses (Column, Batch) override this.
@@ -731,10 +734,31 @@ class Lab:
         # Warm checkpoints already contain the result of initial speciation.
         self._validate_acid_base_names()
         with self._stream_initialization():
-            self.add_time_variable()
-            if self._has_acid_base():
-                self.create_acid_base_system()
+            self._initialize_reaction_species()
             self.init_rates_arrays()
+
+    def _initialize_reaction_species(self):
+        self.add_time_variable()
+        if self._has_acid_base():
+            self.create_acid_base_system()
+
+    def _reaction_setup_snapshot(self):
+        # Structural setup inserts generated species and can refresh phase
+        # bindings. Keep the existing histories and transport factors shared.
+        snapshot = object.__new__(type(self))
+        snapshot.__dict__ = self.__dict__.copy()
+        for name in ('species', 'profiles', 'dcdt'):
+            setattr(snapshot, name, copy(getattr(self, name)))
+        if self.streaming:
+            snapshot._stream_seeds = self._stream_seeds.copy()
+        snapshot.time = self.time[:2]
+        snapshot.dynamic_functions = DotDict()
+        snapshot._phase_bindings = deepcopy(self.__dict__.get('_phase_bindings', {}))
+        if not (self.streaming and self._stream_started):
+            snapshot._validate_acid_base_names()
+            with snapshot._stream_initialization():
+                snapshot._initialize_reaction_species()
+        return snapshot
 
     def _input_profile(self, name, value):
         message = f"state profile for {name!r} must be a finite real array of shape ({self.N},)"
@@ -956,6 +980,27 @@ class Lab:
         self._ode_max_substeps = _positive_int(value, 'ode_max_substeps')
 
     @property
+    def reaction_backend(self):
+        """Engine for the batched stiff reaction stage."""
+        return self.__dict__.get('_reaction_backend', 'numpy')
+
+    @reaction_backend.setter
+    def reaction_backend(self, value):
+        if not isinstance(value, str) or value not in ('numpy', 'compiled'):
+            raise ValueError(f"reaction_backend must be 'numpy' or 'compiled', got {value!r}")
+        self._reaction_backend = value
+        self._drop_compiled(('reaction_lowering',))
+
+    @property
+    def reaction_threads(self):
+        """Maximum threads for the compiled reaction backend."""
+        return self.__dict__.get('_reaction_threads', 1)
+
+    @reaction_threads.setter
+    def reaction_threads(self, value):
+        self._reaction_threads = _positive_int(value, 'reaction_threads')
+
+    @property
     def reaction_solver_stats(self):
         """Cumulative work for batched reaction calls since reset."""
         if self.ode_method == 'batched_stiff':
@@ -1069,7 +1114,8 @@ class Lab:
         # Generated Python functions and SciPy solver objects cannot be pickled.
         # Rebuild their namespaces from the restored state on the next step.
         state = self.__dict__.copy()
-        if state.get('_acid_base_bindings') or state.get('_phase_bindings'):
+        if (state.get('_acid_base_bindings') or state.get('_phase_bindings')
+                or state.get('_reaction_backend') == 'compiled'):
             state['dynamic_functions'] = self._pickle_dynamic_functions()
         return state
 
@@ -2041,14 +2087,17 @@ class Lab:
             frozenset(self._expression_constants()), self.non_negative_rates, self.N,
         )
 
+    def _compile_reaction_program(self, dcdt):
+        return reaction_ir.compile_reactions(
+            self.species, self._expression_functions(), self._expression_constants(), self.rates, dcdt,
+            N=self.N, non_negative_rates=self.non_negative_rates,
+            allow_negative=self._allow_negative_species())
+
     def _compile_batched(self):
         dcdt = self._reaction_dcdt()
         key = self._batched_program_key()
         try:
-            program = reaction_ir.compile_reactions(
-                self.species, self._expression_functions(), self._expression_constants(), self.rates, dcdt,
-                N=self.N, non_negative_rates=self.non_negative_rates,
-                allow_negative=self._allow_negative_species())
+            program = self._compile_reaction_program(dcdt)
             classification = None
         except reaction_ir.UnsupportedReaction as exc:
             program, classification = None, (exc.reason, exc.location, str(exc))
@@ -2125,9 +2174,8 @@ class Lab:
         self._constants_changed_in_run = False
         self._validate_acid_base_names()
         with self._stream_initialization():
-            self.add_time_variable()
+            self._initialize_reaction_species()
             if self._has_acid_base():
-                self.create_acid_base_system()
                 self.acid_base_equilibrium_solve(0)
             self._reaction_dcdt()
             self._validate_phase_factor_names(self.__dict__.get('_phase_factors', ()))
@@ -2315,6 +2363,7 @@ class Lab:
         counters = {
             name: value + getattr(previous, name)
             for name, value in vars(work).items()
+            if name not in ('last_backend', 'last_backend_fallback')
         }
         counters['max_node_attempts'] = max(previous.max_node_attempts, work.max_node_attempts)
         correction = np.abs(clipped - raw)
@@ -2322,9 +2371,38 @@ class Lab:
             previous, calls=previous.calls + 1,
             fallback_calls=previous.fallback_calls + int(reason is not None),
             last_route=route, last_fallback_reason=reason,
+            backend_calls=previous.backend_calls + int(work.last_backend == 'compiled'),
+            last_backend=work.last_backend, last_backend_fallback=work.last_backend_fallback,
             clipped_entries=previous.clipped_entries + int(np.count_nonzero(correction)),
             max_clip_correction=max(previous.max_clip_correction, float(correction.max(initial=0))),
             **counters)
+
+    def _warn_reaction_backend(self, key, reason, location, message):
+        notices = self.__dict__.setdefault('_reaction_fallback_warnings', set())
+        notice = (key, reason, location)
+        if notice not in notices:
+            warnings.warn(f'batched_stiff: compiled reaction backend {message}. Using NumPy ROS3.',
+                          desolver.ReactionBackendWarning, stacklevel=_reaction_warning_stacklevel())
+            notices.add(notice)
+        return f'{reason} at {location}' if location else reason
+
+    def _try_compiled_reactions(self, initial, key, program, constants, work):
+        try:
+            return reaction_backend.integrate(self, program, initial, constants, work), None
+        except reaction_backend._Unavailable as exc:
+            detail = '' if exc.reason == 'backend_not_installed' else f': {exc.detail}'
+            reason = self._warn_reaction_backend(key, exc.reason, None,
+                                                 f'unavailable ({exc.reason}{detail})')
+        except reaction_ir.UnsupportedReaction as exc:
+            action = 'lower' if exc.reason == 'unsupported_compiled_expression' else 'use'
+            reason = self._warn_reaction_backend(key, exc.reason, exc.location,
+                                                 f'cannot {action} {exc.location} ({exc.detail})')
+        except rosenbrock.SingularTangent as exc:
+            location = f'dcdt[{tuple(self.species)[exc.row]!r}]'
+            reason = self._warn_reaction_backend(
+                key, 'compiled_singular_analytical_jacobian', location,
+                f'found a nonfinite analytical Jacobian at {location} ({exc})')
+        return None, reason
 
     def _solve_batched_reactions(self, initial, key, program, classification):
         work = rosenbrock._Work()
@@ -2332,6 +2410,13 @@ class Lab:
             try:
                 constants = self._expression_constants()
                 reaction_ir.validate_constants(constants, self.N)
+                if self.reaction_backend == 'compiled':
+                    done, work.last_backend_fallback = self._try_compiled_reactions(
+                        initial, key, program, constants, work)
+                    if done is not None:
+                        work.last_backend = 'compiled'
+                        return (*done, 'ros3', None)
+                work.last_backend = 'numpy'
                 result, work = rosenbrock.integrate(
                     program, initial, self.dt, constants, rtol=self.rtol,
                     atol=self.atol, max_attempts=self.ode_max_substeps, counts=work)
@@ -2339,6 +2424,7 @@ class Lab:
             except reaction_ir.UnsupportedReaction as exc:
                 classification = exc.reason, exc.location, str(exc)
             except rosenbrock.SingularTangent as exc:
+                work.last_backend = None
                 name = tuple(self.species)[exc.row]
                 location = f'dcdt[{name!r}]'
                 reason = 'singular_analytical_jacobian'

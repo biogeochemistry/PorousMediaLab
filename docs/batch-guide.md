@@ -17,6 +17,9 @@ batch = Batch(tend=40, dt=1)
 - `streaming` (bool): Keep a two-slot window for caller-controlled time steps (default `False`).
 - `ode_method` (str): Reaction solver. Options are `'scipy'` (default),
   `'scipy_sequential'`, `'batched_stiff'`, `'rk4'` and `'butcher5'`.
+- `reaction_backend` (str): `'numpy'` (default) or `'compiled'` for `'batched_stiff'`.
+- `reaction_threads` (int): Compiled reaction workers. The default `1` uses the
+  serial dispatcher. Higher values allow parallel work across cells.
 - `N` (int): Number of independent reaction cells (default `1`). Pass it
   by keyword at construction.
 - `rtol`, `atol` (float): Relative and absolute tolerances for the SciPy and batched stiff solvers.
@@ -309,6 +312,20 @@ classification. `reaction_solver_stats` provides a read-only snapshot of
 the route, fallback reason, evaluations, attempts, and endpoint clipping
 accumulated since `reset()`. The property is `None` until the first completed
 batched call and when a legacy solver is selected.
+
+#### Optional compiled backend
+
+Install `porousmedialab[fast]` and select `reaction_backend='compiled'` with
+`ode_method='batched_stiff'`. Call `reaction_backend.prepare(batch)` from the
+`porousmedialab.reaction_backend` module to warm the configured dispatcher before a
+timed run. When the engine cannot run a reaction call, the solver tries NumPy
+ROS3 and emits a `ReactionBackendWarning` once per program classification. This
+warning is a subclass of `ReactionFallbackWarning`.
+
+In `batch.reaction_solver_stats`, `backend_calls` counts completed compiled
+reaction calls, `last_backend` records the last ROS3 engine (`'numpy'` or
+`'compiled'`, or `None` if ROS3 did not complete), and `last_backend_fallback`
+records why the compiled backend was bypassed, when applicable.
 
 ## Accessing Results
 

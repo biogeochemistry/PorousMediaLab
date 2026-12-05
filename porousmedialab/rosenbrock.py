@@ -22,7 +22,11 @@ _E3 = 0.22354069897811569627360909276199
 
 @dataclass(frozen=True)
 class ReactionSolverStats:
-    """Cumulative work and clipping for completed batched reaction calls."""
+    """Work and clipping for completed batched reaction calls.
+
+    Backend calls count successful compiled integrations. The last backend
+    and its fallback describe ROS3 routing. SciPy routing has its own fields.
+    """
 
     calls: int = 0
     fallback_calls: int = 0
@@ -39,6 +43,9 @@ class ReactionSolverStats:
     max_node_attempts: int = 0
     clipped_entries: int = 0
     max_clip_correction: float = 0.0
+    backend_calls: int = 0
+    last_backend: str | None = None
+    last_backend_fallback: str | None = None
 
 
 class SingularTangent(RuntimeError):
@@ -60,6 +67,8 @@ class _Work:
     node_accepted: int = 0
     node_rejected: int = 0
     max_node_attempts: int = 0
+    last_backend: str | None = None
+    last_backend_fallback: str | None = None
 
 
 def _factor_blocks(matrix, work):
