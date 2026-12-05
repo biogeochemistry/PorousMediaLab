@@ -4,7 +4,7 @@ import pytest
 import numpy as np
 from numpy.testing import assert_allclose
 
-from tests.physics_helpers import column_inventory
+from tests.physics_helpers import assert_balance_matches_column_history, column_inventory
 from porousmedialab.analytical_solutions import ogata_banks
 from porousmedialab.column import Column
 from porousmedialab.batch import Batch
@@ -200,6 +200,9 @@ class TestMassConservation:
     def test_column_closed_system_mass_conservation(self):
         """A nonuniform closed column conserves mass as its cosine mode decays."""
         col, mode = _closed_cosine_column(dx=0.5)
+        balance = col.mass_balance('C')
+        assert balance.closes()
+        assert_balance_matches_column_history(col, 'C', balance)
         mass = column_inventory(col)
         assert_allclose(mass, mass[0], rtol=1e-12, atol=0)
 

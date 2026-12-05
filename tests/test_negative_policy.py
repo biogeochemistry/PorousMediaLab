@@ -8,6 +8,8 @@ import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
 import pytest
 
+from tests.physics_helpers import assert_balance_matches_column_history
+
 from porousmedialab import Batch, Calibrator, Column, NegativeConcentrationError, desolver
 from porousmedialab.lab import ClampCount, Lab, NegativeConcentrationError as LabError
 from porousmedialab.richardsmodel import ColumnWaterFlow
@@ -221,6 +223,11 @@ def test_t6_zero_clamp_conserves_closed_column_inventory(method, splitting):
     model.dcdt.update(A='-R', B='R')
     model.solve(verbose=False)
     assert model.clamp_count == ClampCount()
+    balance = model.mass_balance()
+    assert balance.closes()
+    for name in ('A', 'B'):
+        assert balance[name].clamp == 0.
+        assert_balance_matches_column_history(model, name, balance)
     inventory = model.inventory('A') + model.inventory('B')
     assert_allclose(inventory, inventory[0], rtol=1e-12, atol=0)
 

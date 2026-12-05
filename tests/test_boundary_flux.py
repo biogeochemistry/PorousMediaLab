@@ -6,6 +6,8 @@ import numpy as np
 import pytest
 from scipy.integrate import trapezoid
 
+from tests.physics_helpers import assert_balance_matches_column_history
+
 from porousmedialab import Column
 from porousmedialab.desolver import (
     BoundaryFlux,
@@ -101,6 +103,10 @@ def test_freeze_thaw_preserves_carbon_and_tracks_direct_dirichlet_changes(splitt
     )
     temperature = column.boundary_flux('Temperature')
     _assert_closure(column.inventory('Temperature'), temperature.top_flux, temperature.bottom_flux)
+    balance = column.mass_balance()
+    assert balance.closes()
+    for name in balance.species:
+        assert_balance_matches_column_history(column, name, balance)
 
 
 def test_two_node_budget_uses_dirichlet_value_on_shared_inner_face():

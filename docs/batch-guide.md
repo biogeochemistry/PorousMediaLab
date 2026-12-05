@@ -223,6 +223,19 @@ batch.solve(verbose=True)
 **Parameters:**
 - `verbose` (bool): If `True`, prints progress and time estimates
 
+### Numerical checks and mass balance
+
+Use `batch.check()` to estimate explicit reaction step limits at the initial
+concentrations. Use `batch.check(dt=...)` to check a proposed width. Streaming
+batches use the latest committed concentrations.
+
+After solving or stepping, `batch.mass_balance()` reports the concentration
+change attributed to reaction, clamp and equilibrium for every physical
+species. Each species has one value per cell, including a one-element array
+for `N=1`. The report covers completed steps since the last reset or streaming
+state import. Use `balance.closes()` to check the relative residual in every
+cell.
+
 ## Driving a batch one step at a time
 
 ```python

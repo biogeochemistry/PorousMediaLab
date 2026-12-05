@@ -357,6 +357,27 @@ through a diagnostic, use a rate such as `kL * (CO2 - CO2sat)` on DIC.
 column.solve(verbose=True)
 ```
 
+### Numerical checks and mass balance
+
+```python
+print(column.check())
+column.solve(verbose=False)
+balance = column.mass_balance()
+print(balance)
+```
+
+`check(dt=...)` evaluates a proposed step width without changing the model.
+The reaction check estimates local stability at the initial concentrations
+(or the committed streaming state). Stability limits can change as a nonlinear
+reaction proceeds. Columns using upwind or auto advection report Peclet as an
+accuracy guideline.
+
+`mass_balance("O2")["O2"]` reports the inventory, outward-positive boundary
+and nonlocal exchanges, and changes from reactions, clamps and equilibrium.
+Column amounts are per bulk area. `balance.closes()` compares the relative
+residual of each species with a default tolerance of `1e-12`. The report covers
+completed steps since `reset()` or a streaming `set_state()`.
+
 ## Streaming time steps
 
 Choose `streaming=True` to advance a column from a coupled driver. Pass a
