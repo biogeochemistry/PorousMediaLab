@@ -286,10 +286,10 @@ warns above this limit. Backward Euler preserves the sign at any step width.
 
 ## Defining Reactions
 
-Declare a rate's carrier with `add_rate(name, expression, per=...)` and
-write each derivative as a stoichiometric sum. This example transfers a
-solute to an immobile solid using precipitation per pore-water volume and
-dissolution per mass of solid.
+Use `add_reaction(name, equation, rate, per=...)` to derive the derivatives
+from a chemical equation. This example transfers a solute to an immobile
+solid using precipitation per pore-water volume and dissolution per mass
+of solid.
 
 ```python
 from porousmedialab import Column, TotalFlux
@@ -298,21 +298,45 @@ column = Column(length=1, dx=0.1, tend=0.1, dt=0.01, porosity=lambda x: 0.7 + 0.
 column.add_species('A', D=0.1, init_conc=1, top=TotalFlux(0), bottom=TotalFlux(0))
 column.add_species('S', init_conc=0.1, mobile=False, phase='solid', density=2.65)
 
-column.add_rate('precipitation', '0.5 * A', per='aqueous')
-column.add_rate('dissolution', '0.2 * S', per='S')
-column.dcdt['A'] = '-precipitation + dissolution'
-column.dcdt['S'] = 'precipitation - dissolution'
+column.add_reaction('precipitation', 'A -> S', '0.5 * A', per='aqueous')
+column.add_reaction('dissolution', 'S -> A', '0.2 * S', per='S')
+print(column.reaction_table())
 column.solve(verbose=False)
 total_inventory = column.inventory('A') + column.inventory('S')
 ```
 
-The default `per='aqueous'` selects pore-water volume. Use `per='solid'`
-for solid volume or pass a registered species name to use its carrier, such
-as `per='S'` for mass of solids above. Phase names take precedence over species
-names. Phase bases require a species of that phase when a conversion is
-needed. `column.rate_basis` is a read-only view of the declared bases.
+Register the species and constants first. Separate terms with `+` and use
+`->` to separate the sides. Coefficients need a space before the species
+name. They can be numbers, fractions such as `1/4`, or parenthesized
+expressions of model constants, as in `(yield_A) A -> S`. Either side can
+be empty for a source or sink. A mapping such as `{'A': -2, 'S': 1}`
+is equivalent to `'2 A -> S'`. For a reversible reaction, use a signed
+rate with `non_negative_rates=False`.
+
+| `per` | Rate basis |
+| --- | --- |
+| `None` (default) | Common capacity of all species with a nonzero net coefficient. If their capacities differ, specify a carrier. |
+| `'aqueous'` or `'solid'` | Pore-water or solid volume. At least one registered species must declare the selected phase. |
+| A species in the equation | That species' carrier, including solid mass when it has a density. |
+
+Phase names take precedence over species names. A capacity is the volume
+fraction `theta`, or `theta * density` for a mass-basis solid. A reaction
+with a water-flow-bound species and `per=None` must change only species
+bound to water flow.
+
+`column.reaction_table()` lists the equations, rates, carriers, net
+coefficients and per-species balances before phase conversion. To change
+a rate expression, edit `column.rates[name]`. Build Monod and inhibition
+factors with `monod('O2', 'Km_O2')` and `inhibition('O2', 'Km_O2')` from
+`porousmedialab.kinetics`. The helpers return strings for use after `*`,
+such as `'k * OM * ' + monod('O2', 'Km_O2')`.
+
+For manual derivatives, use `add_rate(name, expression, per=...)` with
+`column.dcdt[species]`. Its default `per='aqueous'` selects pore-water volume.
 A plain `column.rates[name] = expression` assignment or `add_rate(..., per=None)`
-stores an unscaled rate.
+stores an unscaled rate. Both styles can appear in the same model. Terms
+from declared reactions are added to any hand-written derivatives.
+`column.rate_basis` shows the declared rate bases.
 
 Each occurrence of a declared rate `R` uses the following conversion, with
 `F = theta_solid / theta_aqueous` evaluated at every node.

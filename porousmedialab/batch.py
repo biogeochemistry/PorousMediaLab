@@ -63,6 +63,10 @@ class Batch(BatchPlottingMixin, Lab):
         if ode_method == 'scipy_sequential':
             self._check_sequential_method()
 
+    def _validate_reaction_per(self, reaction):
+        if reaction.per is not None:
+            raise ValueError(f"Reaction {reaction.name!r}: Batch has a single phase; per must be None")
+
     def _validate_rate_basis(self, per):
         if per is not None and (not isinstance(per, str) or per != 'aqueous'):
             raise ValueError("Batch has a single phase; per must be 'aqueous' or None")

@@ -80,14 +80,13 @@ Start with the [documentation](https://biogeochemistry.github.io/PorousMediaLab/
 
 ```python
 from porousmedialab import Column, Fixed, TotalFlux
+from porousmedialab.kinetics import monod
 
 column = Column(length=25, dx=0.2, tend=1, dt=1e-3, w=0.2, porosity=0.9)
 column.add_species('O2', D=368, init_conc=0, top=Fixed(0.231))
 column.add_species('OM', D=20, init_conc=15, phase='solid', top=TotalFlux(180))
 column.constants.update(k=1, Km=0.02)
-column.add_rate('R', 'k * OM * O2 / (Km + O2)', per='solid')
-column.dcdt['OM'] = '-R'
-column.dcdt['O2'] = '-R'   # converted to pore-water volume by the declared phases
+column.add_reaction('R', 'OM + O2 ->', 'k * OM * ' + monod('O2', 'Km'), per='solid')
 column.solve()
 ```
 

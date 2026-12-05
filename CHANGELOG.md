@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.22.0] - 2026-12-05
+
+### Added
+- `Batch.add_reaction()` and `Column.add_reaction()` derive stoichiometric
+  contributions from chemical equations or signed coefficient mappings.
+  Column reactions can declare a rate per phase volume or species carrier.
+  (#102)
+- `reaction_table()` returns a `ReactionTable` with declared reactions and
+  balances before phase conversion. Exported xarray reaction rates include
+  an `equation` attribute. (#102)
+- `porousmedialab.kinetics.monod()` and `inhibition()` build rate expression
+  strings. (#102)
+
 ## [4.21.0] - 2026-12-05
 
 ### Added
