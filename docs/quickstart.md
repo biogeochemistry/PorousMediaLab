@@ -48,22 +48,13 @@ batch.plot_profiles()
 A 1D column with diffusion and advection:
 
 ```python
-from porousmedialab.column import Column
+from porousmedialab import Column, Fixed
 
 # Create column: 10 cm long, 0.1 cm mesh, 1 day simulation
-column = Column(length=10, dx=0.1, tend=1, dt=0.001, w=0.5)
+column = Column(length=10, dx=0.1, tend=1, dt=0.001, w=0.5, porosity=0.9)
 
-# Add dissolved species
-column.add_species(
-    theta=0.9,              # Porosity
-    name='C',               # Species name
-    D=100,                  # Diffusion coefficient (cm²/day)
-    init_conc=0,            # Initial concentration
-    bc_top_value=1.0,       # Top boundary value
-    bc_top_type='dirichlet',# Constant concentration at top
-    bc_bot_value=0,         # Zero diffusive flux at the bottom
-    bc_bot_type='flux'      # Advection can carry concentration out
-)
+# Fix the top concentration and use zero diffusive flux at the bottom.
+column.add_species('C', D=100, init_conc=0, top=Fixed(1.0))
 
 # Run simulation
 column.solve()

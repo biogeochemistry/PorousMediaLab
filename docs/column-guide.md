@@ -5,9 +5,9 @@ The `Column` class solves the 1D advection-diffusion-reaction equation in porous
 ## Creating a Column
 
 ```python
-from porousmedialab.column import Column
+from porousmedialab import Column, Fixed, TotalFlux
 
-column = Column(length=25, dx=0.2, tend=1, dt=0.001, w=0.2)
+column = Column(length=25, dx=0.2, tend=1, dt=0.001, w=0.2, porosity=0.9)
 ```
 
 **Parameters:**
@@ -18,6 +18,10 @@ column = Column(length=25, dx=0.2, tend=1, dt=0.001, w=0.2)
 - `dt` (float): Timestep, or nominal width in streaming mode
 - `streaming` (bool): Keep a two-slot window for caller-controlled time steps (default `False`).
 - `w` (float): Default advection velocity (burial rate)
+- `porosity` (float, length-`N` array, or callable): Pore volume fraction
+  in `(0, 1]` at each of the `N` grid nodes. A callable `f(x)` receives
+  a copy of the depth grid and returns a scalar or a length-`N` array.
+  `column.porosity` is a read-only array, or `None` if you omit porosity.
 - `time_weight` (float): Implicit transport weight from 0.5 (Crank-Nicolson)
   to 1.0 (backward Euler). The default is 0.5.
 - `advection` (str): `'central'` (default), `'upwind'`, or `'auto'`.
@@ -59,34 +63,23 @@ was bypassed, when applicable. See [Optional compiled backend](batch-guide.md#op
 ## Adding Species
 
 ```python
-column.add_species(
-    theta=0.9,              # Porosity or 1-porosity
-    name='O2',              # Species name
-    D=368,                  # Diffusion coefficient
-    init_conc=0,            # Initial concentration (scalar or array)
-    bc_top_value=0.231,     # Top boundary value
-    bc_top_type='dirichlet',# Top boundary type
-    bc_bot_value=0,         # Bottom boundary value
-    bc_bot_type='flux',     # Bottom boundary type
-    w=None,                 # Species-specific advection (optional)
-    mobile=True,            # Integrate transport
-    phase='aqueous'         # Pore-water volume basis
-)
+column.add_species('O2', D=368, init_conc=0, top=Fixed(0.231))
 ```
 
 **Parameters:**
-- `theta` (float or array): Porosity for dissolved species, (1-porosity) for solids
-- `phase` (str or None) declares `'aqueous'` or `'solid'`. Species of the same
-  declared phase must have identical `theta` arrays. The default `None` gives
-  the species its own carrier.
+- `name` (str): Species identifier.
+- `D` (float or length-`N` array): Positive effective diffusivity at the grid nodes.
+- `init_conc` (float or array): Initial concentration profile.
+- `phase` (str or None): Use `'aqueous'` for porosity or `'solid'` for
+  `1 - porosity`. Solids require porosity below 1 at each node. The
+  default phase is aqueous when you omit `theta`.
+- `theta` (float or array): Explicit volume fraction. When you supply
+  `theta` without `phase`, the species has its own carrier.
+- `top`, `bottom`: Boundary objects from the table below. Either side can
+  default to `NoFlux()`.
 - `density` (float, length-`N` array, or None) is mass per volume of solids
   and requires `phase='solid'`. Registration copies positive finite values to
   read-only float64 storage.
-- `name` (str): Species identifier
-- `D` (float or length-`N` array): Positive effective diffusivity at the grid nodes
-- `init_conc` (float or array): Initial concentration profile
-- `bc_top_value`, `bc_bot_value`: Boundary values
-- `bc_top_type`, `bc_bot_type`: See the boundary types below.
 - `w` (float): Species-specific advection velocity (uses column default if not set)
 - `time_weight`, `advection`: Optional overrides for transported species.
   Each `None` value inherits the corresponding column default at registration.
@@ -95,13 +88,33 @@ column.add_species(
 - `negative_policy` (str or None) overrides the model policy for this species.
 - `allow_negative=True` is the legacy alias for `negative_policy='allow'`.
 
-For an immobile species, supply the phase fraction and initial concentration.
-Omit `D`, `w`, and the boundary conditions. Reactions and equilibria can still
-change its concentration at each node.
+If you supply both `theta` and `phase` on a column with porosity, `theta`
+must equal the phase fraction at each node. Use `1 - phi` for solids when
+porosity is `phi`. Rounding can make a literal such as `0.2` differ
+from `1 - 0.8`. You can omit `theta` to use the
+column fraction. In a column without porosity, supply `theta` yourself.
+Species of the same declared phase must have identical `theta` arrays.
+
+For an immobile species, omit `D`, `w`, and the boundary conditions.
+Reactions and equilibria can still change its concentration at each node.
 
 ```python
-column.add_species(theta=0.1, name='N2_sink', init_conc=0.0, mobile=False)
+column.add_species('N2_sink', init_conc=0.0, mobile=False)
 ```
+
+### Legacy positional form
+
+```python
+column.add_species(0.9, 'O2', 368, 0, 0.231, 'dirichlet', 0, 'flux')
+```
+
+A non-string first positional argument selects the legacy order. Pass
+the name first or use keywords only for the keyword form. Both forms
+accept the four `bc_*` fields. If you use any of them, supply all four
+for a mobile species. Combining any `bc_*` field with a boundary object
+raises `ValueError`, even when they refer to different sides. A legacy
+positional declaration with no boundary objects still requires the
+`bc_*` fields for mobile species.
 
 ## Negative concentrations
 
@@ -145,16 +158,16 @@ top and upward at the bottom. In the table, `g` is the prescribed boundary
 value and `kappa` is the carrier capacity per bulk volume. It equals `theta`
 for volume-based concentrations and `theta*density` for mass-based solids.
 
-| Type strings (case-insensitive) | Top | Bottom | Typical use |
-| --- | --- | --- | --- |
-| `'dirichlet'`, `'constant'` | `C = g` | `C = g` | Known concentration |
-| `'neumann'`, `'flux'` | `-kappa*D*dC/dx = g` | `+kappa*D*dC/dx = g` | Zero-gradient outflow or burial |
-| `'danckwerts'`, `'total_flux'` | `-kappa*D*dC/dx + kappa*w*C = g` | `+kappa*D*dC/dx - kappa*w*C = g` | Deposition, an inlet feed, or a closed boundary |
+| Boundary object | Type strings (case-insensitive) | Top | Bottom | Typical use |
+| --- | --- | --- | --- | --- |
+| `Fixed(g)` | `'dirichlet'`, `'constant'` | `C = g` | `C = g` | Known concentration |
+| `Flux(g)` | `'neumann'`, `'flux'` | `-kappa*D*dC/dx = g` | `+kappa*D*dC/dx = g` | Prescribed diffusive flux |
+| `TotalFlux(g)` | `'danckwerts'`, `'total_flux'` | `-kappa*D*dC/dx + kappa*w*C = g` | `+kappa*D*dC/dx - kappa*w*C = g` | Deposition, an inlet feed, or a closed boundary |
+| `NoFlux()` | `'flux'` with value 0 | `dC/dx = 0` | `dC/dx = 0` | Zero-gradient outflow or burial |
 
-Advection carries the boundary concentration through a Neumann boundary. A
-value of zero gives a zero gradient. A Danckwerts boundary includes both
-diffusion and advection in the prescribed flux and closes at a value of zero.
-Without advection, the two flux conditions give the same result.
+`NoFlux()` sets zero diffusive flux and allows advective exchange. Use
+`TotalFlux(0)` to close a boundary under advection. Without advection,
+the two flux conditions give the same result.
 
 For a feed with concentration `C_in` and downward velocity `w`, prescribe
 `kappa*w*C_in` at a Danckwerts top boundary. Use zero Neumann flux at the
@@ -173,18 +186,7 @@ Dissolved oxygen above uses the porosity `phi` for its phase fraction.
 Solid organic matter uses `1 - phi`.
 
 ```python
-phi = 0.9
-column.add_species(
-    theta=1-phi,
-    name='OM',
-    phase='solid',
-    D=20,
-    init_conc=10,
-    bc_top_value=100,
-    bc_top_type='danckwerts',
-    bc_bot_value=0,
-    bc_bot_type='flux'
-)
+column.add_species('OM', D=20, init_conc=10, phase='solid', top=TotalFlux(100))
 ```
 
 Solids typically have:
@@ -225,6 +227,9 @@ after stepping requires calling `reset()` before the next step.
 Only transported pore-water solutes can exchange. In a model with declared
 phases, the solute must have `phase='aqueous'`. Solids, gas or sorbed
 partition partners, and water-flow-bound species are excluded.
+Keyword species that take their volume fraction from column porosity
+declare a phase. In a mixed model, add `phase='aqueous'` to any legacy
+solute declaration that uses nonlocal exchange.
 
 The exchange amount is positive when solute leaves the pore water. It uses
 the same concentration-times-length units as boundary amounts, for example
@@ -246,14 +251,11 @@ solute to an immobile solid using precipitation per pore-water volume and
 dissolution per mass of solid.
 
 ```python
-from porousmedialab import Column
+from porousmedialab import Column, TotalFlux
 
-column = Column(length=1, dx=0.1, tend=0.1, dt=0.01)
-phi = 0.7 + 0.2 * (1 - column.x)
-column.add_species(phi, 'A', 0.1, 1, 0, 'total_flux', 0, 'total_flux',
-                   phase='aqueous')
-column.add_species(1 - phi, 'S', init_conc=0.1, mobile=False,
-                   phase='solid', density=2.65)
+column = Column(length=1, dx=0.1, tend=0.1, dt=0.01, porosity=lambda x: 0.7 + 0.2 * (1 - x))
+column.add_species('A', D=0.1, init_conc=1, top=TotalFlux(0), bottom=TotalFlux(0))
+column.add_species('S', init_conc=0.1, mobile=False, phase='solid', density=2.65)
 
 column.add_rate('precipitation', '0.5 * A', per='aqueous')
 column.add_rate('dissolution', '0.2 * S', per='S')
@@ -395,13 +397,11 @@ width.
 
 ```python
 import numpy as np
-from porousmedialab import Column
+from porousmedialab import Column, Fixed
 
-column = Column(length=4, dx=0.1, tend=1, dt=0.01, streaming=True)
-column.add_species(theta=0.8, name="A", D=0.02 + 0.01 * column.x,
-                   init_conc=1, bc_top_value=1, bc_top_type="dirichlet",
-                   bc_bot_value=0, bc_bot_type="flux")
-column.change_boundary_conditions("A", None, 1.2, "dirichlet", 0, "flux")
+column = Column(length=4, dx=0.1, tend=1, dt=0.01, streaming=True, porosity=0.8)
+column.add_species("A", D=0.02 + 0.01 * column.x, init_conc=1, top=Fixed(1))
+column.set_boundary("A", top=Fixed(1.2))
 checkpoint = column.get_state()
 reports = [column.step(0.01)]
 if reports[0].top_flux["A"] < -0.0082:
@@ -614,8 +614,8 @@ column.change_boundary_conditions(
 
 ### Time-dependent values and schedules
 
-Both `add_species()` and `change_boundary_conditions()` accept numbers,
-callables `f(t)` and `(times, values)` tables for boundary values. A callable
+Boundary objects and the legacy value fields accept numbers, callables
+`f(t)` and `(times, values)` tables. A callable
 receives a Python float in model time units and returns a finite real scalar.
 Tables use linear interpolation over finite, strictly increasing times and
 must cover the evaluation times. History models check table coverage at
@@ -623,20 +623,22 @@ registration. Transport samples tables at step ends, so use a sufficiently
 small step to resolve changes between knots.
 
 Call `set_boundary()` to update either side independently. Pass a number,
-callable or table to keep the current kind. Pass `(kind, value)` to change it,
-or a list of `(start, kind, value)` entries in increasing time order. Omit a
-side to keep its inputs. This Freeze-Thaw example alternates open and closed
-oxygen exchange:
+callable or table to keep the current kind. Pass a boundary object or
+`(kind, value)` to set the kind and value together. For a schedule, pass a
+list of `(start, kind, value)` entries in increasing time order. Omit a
+side to keep its inputs. This Freeze-Thaw example alternates the oxygen
+boundary between a fixed concentration and zero diffusive flux.
 
 ```python
 import numpy as np
+from porousmedialab import Fixed
 
 def surface_temperature(t):
     days = 365 * t
     mean = 5 if days % 14 < 7 else -10
     return mean + 5 * np.sin(2 * np.pi * days)
 
-column.set_boundary("Temperature", top=surface_temperature)
+column.set_boundary("Temperature", top=Fixed(surface_temperature))
 column.set_boundary("O2", top=[
     (0, "dirichlet", 0.231),
     (7 / 365, "flux", 0),
@@ -681,7 +683,7 @@ pickle. Use `copy.deepcopy()` to copy a model with a lambda source.
 ## Complete Example
 
 ```python
-from porousmedialab.column import Column
+from porousmedialab import Column, Fixed, TotalFlux
 
 # Create sediment column
 w = 0.2       # Burial rate (cm/yr)
@@ -691,43 +693,16 @@ t = 1         # Simulation time (years)
 dt = 1e-3     # Timestep (years)
 phi = 0.9     # Porosity
 
-sediment = Column(L, dx, t, dt, w)
+sediment = Column(L, dx, t, dt, w, porosity=phi)
 
 # Add dissolved oxygen
-sediment.add_species(
-    theta=phi,
-    name='O2',
-    D=368,                    # Molecular diffusion
-    init_conc=0,
-    bc_top_value=0.231,       # Saturation concentration
-    bc_top_type='dirichlet',
-    bc_bot_value=0,
-    bc_bot_type='flux'
-)
+sediment.add_species('O2', D=368, init_conc=0, top=Fixed(0.231))
 
 # Add organic matter (solid)
-sediment.add_species(
-    theta=1-phi,
-    name='OM',
-    D=20,                     # Bioturbation
-    init_conc=10,
-    bc_top_value=100,         # Total deposition flux
-    bc_top_type='danckwerts',
-    bc_bot_value=0,
-    bc_bot_type='flux'
-)
+sediment.add_species('OM', D=20, init_conc=10, phase='solid', top=TotalFlux(100))
 
 # Add CO2 product
-sediment.add_species(
-    theta=phi,
-    name='CO2',
-    D=368,
-    init_conc=0,
-    bc_top_value=0,
-    bc_top_type='dirichlet',
-    bc_bot_value=0,
-    bc_bot_type='flux'
-)
+sediment.add_species('CO2', D=368, init_conc=0, top=Fixed(0))
 
 # Define reaction
 sediment.constants['k'] = 1.0

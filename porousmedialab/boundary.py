@@ -1,10 +1,68 @@
-"""Private boundary input parsing and time-level evaluation."""
+"""Boundary-condition objects and private boundary input parsing."""
 
+from dataclasses import dataclass
 from math import inf, isfinite
 from numbers import Real
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 import numpy as np
+
+
+class _Condition:
+    __slots__ = ()
+    kind: ClassVar[str]
+
+    def __post_init__(self):
+        parse_value(self.value, type(self).__name__)
+
+    def __repr__(self):
+        return f"{type(self).__name__}({self.value!r})"
+
+
+@dataclass(frozen=True, repr=False)
+class Fixed(_Condition):
+    """Fixed concentration, C = value at the boundary, in species concentration units."""
+
+    value: object
+    kind: ClassVar[str] = 'dirichlet'
+
+
+@dataclass(frozen=True, repr=False)
+class Flux(_Condition):
+    """Diffusive flux per bulk area per time, positive into either boundary.
+
+    For downward depth x and capacity kappa, the flux is -kappa*D*dC/dx
+    at the top and +kappa*D*dC/dx at the bottom.
+    """
+
+    value: object
+    kind: ClassVar[str] = 'flux'
+
+
+@dataclass(frozen=True, repr=False)
+class TotalFlux(_Condition):
+    """Diffusive plus advective flux per bulk area per time, positive inward.
+
+    For downward depth x, velocity w and capacity kappa, the flux is
+    -kappa*D*dC/dx + kappa*w*C at the top and its opposite at the bottom.
+    """
+
+    value: object
+    kind: ClassVar[str] = 'total_flux'
+
+
+@dataclass(frozen=True, repr=False)
+class NoFlux(_Condition):
+    """Zero diffusive flux, dC/dx = 0. Advection can still carry solute.
+
+    Use TotalFlux(0) for a closed boundary under advection.
+    """
+
+    kind: ClassVar[str] = 'flux'
+    value: ClassVar[float] = 0.0
+
+    def __repr__(self):
+        return 'NoFlux()'
 
 
 class Table(NamedTuple):
@@ -124,7 +182,9 @@ def _parse_schedule(spec, label, t_now, span):
 def parse_side(spec, kind, label, t_now, span):
     if isinstance(spec, list):
         return _parse_schedule(spec, label, t_now, span)
-    if isinstance(spec, tuple) and len(spec) == 2 and isinstance(spec[0], str):
+    if isinstance(spec, _Condition):
+        kind, spec = spec.kind, spec.value
+    elif isinstance(spec, tuple) and len(spec) == 2 and isinstance(spec[0], str):
         kind, spec = spec
     return fixed(kind, parse_value(spec, label, span))
 

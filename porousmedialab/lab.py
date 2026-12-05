@@ -1202,9 +1202,9 @@ class Lab:
 
         Contract method: concrete subclasses must implement this. The
         signature is intentionally permissive because subclass signatures
-        diverge (``Batch.add_species(name, init_conc)`` vs
-        ``Column.add_species(theta, name, D, init_conc, bc_top_value,
-        bc_top_type, bc_bot_value, bc_bot_type, ...)``).
+        diverge. Batch takes a name and initial concentration. Column accepts
+        a name with keyword fields and boundary objects, or the legacy
+        positional order starting with theta and name.
         """
         raise NotImplementedError(
             "add_species must be implemented by a Lab subclass (e.g. Batch, Column)"

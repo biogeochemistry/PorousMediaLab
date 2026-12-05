@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.18.0] - 2026-12-05
+
+### Added
+- `Column(..., porosity=...)` takes a scalar, a length-`N` array or a callable
+  of depth. `column.porosity` is read-only. (#95)
+- `Column.add_species(name, *, D, init_conc, phase='aqueous', top=..., bottom=...)`
+  keyword form. `phase='aqueous'` uses the porosity and `phase='solid'` uses
+  `1 - porosity`. You can still supply an explicit `theta`. (#95)
+- Boundary-condition objects `Fixed`, `Flux`, `TotalFlux` and `NoFlux`.
+  Omitted sides default to `NoFlux()`, a zero diffusive flux. `set_boundary()`
+  accepts the same objects. (#95)
+
+### Changed
+- Passing `phase=` with `theta=` raises `ValueError` when the column has a
+  porosity and `theta` differs from that phase's volume fraction. Combining a
+  boundary object with `bc_*` arguments raises `ValueError`. The two forms
+  give bit-identical numerical results for equivalent declarations. (#95)
+
 ## [4.17.0] - 2026-12-05
 
 ### Added

@@ -29,6 +29,8 @@ _BOUNDARY_ARGS = ('bc_top_type', 'bc_top_value', 'bc_bot_type', 'bc_bot_value')
 _BOUNDARY_SIDES = ('top', 'bottom')
 _EMPTY_BOUNDARY = (None, None)
 _BOUNDARY_UNDO = (*_BOUNDARY_ARGS, '_bc_inputs', '_bc_cache', '_bc_end', '_exchange_levels')
+_LEGACY_SPECIES_ORDER = ('theta', 'name', 'D', 'init_conc', *_BOUNDARY_FIELDS, 'w',
+                         'int_transport', 'allow_negative')
 
 
 # One-sided first-derivative stencils at a boundary node, keyed by accuracy
@@ -75,6 +77,84 @@ def _flow_array(flow, field, shape):
     return array
 
 
+def _column_porosity(value, x):
+    if value is None:
+        return None
+    if callable(value):
+        value = value(x.copy())
+    n = x.size
+    message = (f"porosity must be a real scalar or a length-N array (N={n}) with values in (0, 1], "
+               "or a callable f(x) that returns one")
+    try:
+        raw = np.asarray(value)
+        if raw.dtype.kind not in 'iuf' or raw.shape not in ((), (n,)):
+            raise ValueError(message)
+        with np.errstate(over='ignore'):
+            porosity = np.broadcast_to(raw, (n,)).astype(np.float64, copy=True)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(message) from error
+    if not np.all((porosity > 0) & (porosity <= 1)):
+        raise ValueError(message)
+    porosity.flags.writeable = False
+    return porosity
+
+
+def _bind_species_args(args, fields):
+    """Bind positional arguments to the named fields and identify the legacy form."""
+    legacy = bool(args) and not isinstance(args[0], str)
+    order = _LEGACY_SPECIES_ORDER if legacy else ('name',)
+    if len(args) > len(order):
+        if legacy:
+            raise TypeError(f"add_species() takes at most {len(order)} positional arguments "
+                            f"({len(args)} given)")
+        raise TypeError("add_species() takes the species name as its only positional argument "
+                        "when the name comes first; pass the other fields as keywords")
+    for key, value in zip(order, args):
+        if fields[key] is not _MISSING:
+            raise TypeError(f"add_species() got multiple values for argument {key!r}")
+        fields[key] = value
+    if fields['name'] is _MISSING:
+        raise TypeError("add_species() missing required argument: 'name'")
+    return legacy
+
+
+def _boundary_condition(name, side, value):
+    if value is None:
+        return boundary.NoFlux()
+    if isinstance(value, boundary._Condition):
+        return value
+    raise TypeError(f"add_species({name!r}): {side} must be Fixed, Flux, TotalFlux or NoFlux, "
+                    f"got {value!r}")
+
+
+def _check_boundary_input(name, given, used, mobile):
+    if given and used:
+        raise ValueError(f"add_species({name!r}): {given[0]}= conflicts with {used[0]}=. "
+                         "Pass boundary objects (top=, bottom=) or the bc_* fields, not both")
+    if given and mobile is not None and not mobile:
+        raise ValueError(f"Immobile species {name!r} takes no boundary conditions "
+                         f"(mobile=False); omit {', '.join(given)}")
+
+
+def _boundary_fields(name, sides, fields, *, legacy, mobile):
+    """Resolve the object form to the four existing boundary fields."""
+    given = [side for side, value in zip(_BOUNDARY_SIDES, sides) if value is not None]
+    used = [key for key, value in zip(_BOUNDARY_FIELDS, fields) if value is not _MISSING]
+    _check_boundary_input(name, given, used, mobile)
+    if used or (legacy and not given):
+        return fields
+    if isinstance(mobile, (bool, np.bool_)) and not mobile:
+        return fields
+    top = _boundary_condition(name, 'top', sides[0])
+    bottom = _boundary_condition(name, 'bottom', sides[1])
+    return top.value, top.kind, bottom.value, bottom.kind
+
+
+def _check_phase(phase):
+    if phase is not None and (not isinstance(phase, str) or phase not in phase_rates.PHASES):
+        raise ValueError(f"phase must be 'aqueous', 'solid' or None, got {phase!r}")
+
+
 _DEFAULT_TRANSPORT_SCHEME = (0.5, 'central')
 
 
@@ -97,7 +177,7 @@ class Column(ColumnPlottingMixin, Lab):
                  scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096,
                  negative_policy='clip', negative_tol=None, streaming=False,
                  time_weight=0.5, advection='central',
-                 reaction_backend='numpy', reaction_threads=1):
+                 reaction_backend='numpy', reaction_threads=1, porosity=None):
         """ initializing the domain of the column model
 
         Arguments:
@@ -142,6 +222,10 @@ class Column(ColumnPlottingMixin, Lab):
                 the compiled engine. Engine fallback emits ReactionBackendWarning,
                 a subclass of ReactionFallbackWarning.
             reaction_threads {int} -- compiled reaction threads (default: 1).
+            porosity {float, array-like, callable or None} -- pore volume fraction
+                in (0, 1], a scalar, a length-N array, or f(x) returning either.
+                The callable receives a copy of the depth grid and runs once.
+                The result is stored as the read-only column.porosity array.
         """
         self._transport_defaults = (desolver._time_weight(time_weight), desolver._advection(advection))
         self.splitting = splitting
@@ -160,6 +244,7 @@ class Column(ColumnPlottingMixin, Lab):
                          reaction_threads=reaction_threads)
         self.x = build_regular_grid(0, length, dx, "space")
         self.N = self.x.size
+        self._porosity = _column_porosity(porosity, self.x)
         self.length = length
         self.dx = dx
         self.w = w
@@ -173,6 +258,8 @@ class Column(ColumnPlottingMixin, Lab):
             self.__dict__.update(attributes)
         for name, value in slots.items():
             setattr(self, name, value)
+        if self.porosity is not None:
+            self.porosity.flags.writeable = False
         # Revalidate cached factors when loading a saved column.
         self.__dict__.pop('_last_phase_material', None)
         for species in self.__dict__.get('species', {}).values():
@@ -193,6 +280,11 @@ class Column(ColumnPlottingMixin, Lab):
             species['AL_lu'] = desolver.factorize_transport_matrix(species['AL'])
 
     @property
+    def porosity(self):
+        """Read-only pore volume fraction per node, or None when omitted."""
+        return self.__dict__.get('_porosity')
+
+    @property
     def splitting(self):
         """Operator splitting scheme for transport and reactions."""
         return self._splitting
@@ -203,26 +295,46 @@ class Column(ColumnPlottingMixin, Lab):
             raise ValueError(f"splitting must be 'lie' or 'strang', got {value!r}")
         self._splitting = value
 
-    def add_species(self,
-                    theta,
-                    name,
-                    D=_MISSING,
-                    init_conc=_MISSING,
-                    bc_top_value=_MISSING,
-                    bc_top_type=_MISSING,
-                    bc_bot_value=_MISSING,
-                    bc_bot_type=_MISSING,
-                    w=None,
-                    int_transport=_MISSING,
-                    allow_negative=None,
-                    *,
-                    negative_policy=None,
-                    mobile=None,
-                    phase=None,
-                    density=None,
-                    time_weight=None,
-                    advection=None):
+    def add_species(self, *args, name=_MISSING, theta=_MISSING, D=_MISSING, init_conc=_MISSING,
+                    phase=_MISSING, density=None, top=None, bottom=None, w=_MISSING,
+                    mobile=None, int_transport=_MISSING, allow_negative=_MISSING,
+                    negative_policy=None, time_weight=None, advection=None,
+                    bc_top_value=_MISSING, bc_top_type=_MISSING,
+                    bc_bot_value=_MISSING, bc_bot_type=_MISSING) -> None:
         """Add a chemical species to the column model.
+
+        Use ``add_species(name, D=..., init_conc=..., top=Fixed(...))``.
+        The name is the only positional argument in this form. With
+        ``Column(..., porosity=...)``, omitted theta uses the porosity
+        for aqueous species (the default phase), or 1 minus the porosity
+        for ``phase='solid'``. Solid species need porosity below 1 at every
+        node. An explicit theta without phase leaves the species phase
+        undeclared. With both phase and column porosity, an explicit theta
+        must match that phase's volume fraction exactly.
+
+        Boundary objects use depth x and velocity w positive downward,
+        and capacity kappa = theta (or theta*density for mass-based solids).
+        Fluxes are per unit bulk area per time, positive into either end.
+
+        ==============  ================================  ================================
+        Object          Top                               Bottom
+        ==============  ================================  ================================
+        Fixed(g)        C = g                             C = g
+        Flux(g)         -kappa*D*dC/dx = g                +kappa*D*dC/dx = g
+        TotalFlux(g)    -kappa*D*dC/dx + kappa*w*C = g    +kappa*D*dC/dx - kappa*w*C = g
+        NoFlux()        dC/dx = 0                         dC/dx = 0
+        ==============  ================================  ================================
+
+        Omitted sides default to NoFlux(), which allows advective exchange.
+        Use TotalFlux(0) for a closed boundary under advection. Boundary
+        values may be numbers, functions of time, or (times, values) tables.
+
+        Legacy positional form:
+            ``add_species(theta, name, D, init_conc, bc_top_value, bc_top_type,
+            bc_bot_value, bc_bot_type, w, int_transport, allow_negative)``.
+            A non-string first positional argument selects this order.
+            When using the bc_* fields, supply all four for mobile species.
+            When using a boundary object in either form, omit every bc_* field.
 
         Face Peclet numbers above 2 allow central advection to oscillate.
         With uniform porosity the threshold is |w|*dx/D > 2. A 'neumann'
@@ -233,25 +345,14 @@ class Column(ColumnPlottingMixin, Lab):
         Fourier number at most 1 to avoid negative explicit diagonals.
 
         Arguments:
-            theta {numpy.array} -- porosity or 1 minus porosity
             name {str} -- name of the element. 'TIME' is reserved by the solver.
             D {float or array-like} -- effective diffusion at the grid nodes
             init_conc {float or numpy.array} -- initial concentration
-            bc_top_value {number, callable or table} -- concentration for 'dirichlet'/'constant',
-                inward diffusive flux (-kappa*D*dC/dx) for 'neumann'/'flux',
-                or inward total flux (-kappa*D*dC/dx + kappa*w*C) for
-                'danckwerts'/'total_flux'. Depth x increases downward and
-                kappa is theta for volume or theta*density for mass.
-            bc_top_type {str or None} -- top boundary type. None is valid
-                for species without transport.
-            bc_bot_value {number, callable or table} -- concentration or inward flux as above.
-                Inward flux at the bottom is positive upward. Zero Neumann
-                flux allows advective exchange. Zero Danckwerts flux closes
-                the boundary.
-            bc_bot_type {str or None} -- bottom boundary type. None is valid
-                for species without transport.
 
         Keyword Arguments:
+            theta {float or array-like} -- explicit phase volume fraction.
+            top, bottom {Fixed, Flux, TotalFlux, NoFlux or None} -- conditions
+                at the ends of the column. None is equivalent to omission.
             mobile {bool or None} -- False for an immobile species. Omit D,
                 w and boundary conditions in that case. None follows
                 int_transport, which defaults to True.
@@ -270,8 +371,55 @@ class Column(ColumnPlottingMixin, Lab):
             advection {str or None} -- 'central', 'upwind', or 'auto'.
                 None inherits the column default. Applies only to transported species.
         """
+        fields = dict(theta=theta, name=name, D=D, init_conc=init_conc,
+                      bc_top_value=bc_top_value, bc_top_type=bc_top_type,
+                      bc_bot_value=bc_bot_value, bc_bot_type=bc_bot_type,
+                      w=w, int_transport=int_transport, allow_negative=allow_negative)
+        legacy = _bind_species_args(args, fields)
+        name = fields['name']
         self._validate_species_name(name)
-        boundaries = (bc_top_value, bc_top_type, bc_bot_value, bc_bot_type)
+        boundaries = _boundary_fields(name, (top, bottom), tuple(fields[key] for key in _BOUNDARY_FIELDS),
+                                      legacy=legacy, mobile=mobile)
+        theta, phase = self._species_theta(name, fields['theta'], phase)
+        w, allow_negative = fields['w'], fields['allow_negative']
+        self._register_species_fields(
+            name, theta, fields['D'], fields['init_conc'], boundaries,
+            None if w is _MISSING else w, fields['int_transport'],
+            None if allow_negative is _MISSING else allow_negative,
+            negative_policy=negative_policy, mobile=mobile, phase=phase, density=density,
+            time_weight=time_weight, advection=advection)
+
+    def _phase_fraction(self, name, phase):
+        _check_phase(phase)
+        porosity = self.porosity
+        if phase is None or porosity is None:
+            raise ValueError(f"add_species({name!r}): pass theta=, or phase='aqueous' or 'solid' "
+                             "with Column(..., porosity=...)")
+        if phase == 'aqueous':
+            return porosity
+        fraction = 1 - porosity
+        if not np.all(fraction > 0):
+            raise ValueError(f"add_species({name!r}): phase='solid' needs porosity < 1 at every node")
+        return fraction
+
+    def _species_theta(self, name, theta, phase):
+        if theta is _MISSING:
+            phase = 'aqueous' if phase is _MISSING else phase
+            return self._phase_fraction(name, phase), phase
+        phase = None if phase is _MISSING else phase
+        if phase is not None and self.porosity is not None:
+            expected = self._phase_fraction(name, phase)
+            supplied = np.ones(self.N) * theta
+            if not np.array_equal(supplied, expected):
+                difference = np.max(np.abs(supplied - expected))
+                raise ValueError(f"add_species({name!r}): theta conflicts with phase={phase!r}. The column "
+                                 f"porosity gives a different {phase} volume fraction (max |difference| "
+                                 f"{difference:.3g}). Omit theta to use the porosity, or omit phase")
+        return theta, phase
+
+    def _register_species_fields(self, name, theta, D, init_conc, boundaries, w, int_transport,
+                                 allow_negative, *, negative_policy, mobile, phase, density,
+                                 time_weight, advection):
         D, w, boundaries, int_transport = self._resolve_mobility(
             name, D, w, boundaries, int_transport, mobile)
         if init_conc is _MISSING:
@@ -312,8 +460,7 @@ class Column(ColumnPlottingMixin, Lab):
                 advection_default if advection is None else desolver._advection(advection))
 
     def _declared_carrier_fields(self, name, theta, phase, density):
-        if phase is not None and (not isinstance(phase, str) or phase not in phase_rates.PHASES):
-            raise ValueError(f"phase must be 'aqueous', 'solid' or None, got {phase!r}")
+        _check_phase(phase)
         if density is not None and phase != 'solid':
             raise ValueError("density requires phase='solid'")
         if phase is None:
@@ -727,8 +874,10 @@ class Column(ColumnPlottingMixin, Lab):
             parser(top, bottom)
 
     def set_boundary(self, species, *, top=None, bottom=None) -> None:
-        """Set a side's value, (kind, value), or list of (start, kind, value).
+        """Set a side with a boundary object, value, (kind, value), or schedule.
 
+        Fixed, Flux, TotalFlux and NoFlux set the kind and value together.
+        A schedule is a list of (start, kind, value) entries.
         Values may be numbers, callables of model time, or (times, values)
         interpolation tables. None preserves the side. A schedule uses the
         entry at the step end, with a switch at that end applied from the
