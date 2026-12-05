@@ -85,6 +85,24 @@ class CheckItem:
 
 
 @dataclass(frozen=True)
+class UnusedNames:
+    """Rates and constants in definition order that no expression references."""
+
+    rates: tuple[str, ...] = ()
+    constants: tuple[str, ...] = ()
+
+    def __bool__(self):
+        return bool(self.rates or self.constants)
+
+    def message(self):
+        groups = [f"{label} {', '.join(map(repr, names))}"
+                  for label, names in (('rates', self.rates), ('constants', self.constants))
+                  if names]
+        return ("No rates, dcdt or functions expression uses " + '; '.join(groups)
+                + ". Remove them, or ignore UnusedNameWarning if they are intentional.")
+
+
+@dataclass(frozen=True)
 class NumericalCheck:
     """Numerical limits estimated at the initial or committed model state."""
 
@@ -93,6 +111,8 @@ class NumericalCheck:
     items: tuple[CheckItem, ...]
     dx_max: float
     dt_max: float
+    unused_rates: tuple[str, ...] = ()
+    unused_constants: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -119,8 +139,10 @@ class NumericalCheck:
         limits = ', '.join(_limits(self.dx_max, self.dt_max) + [
             f'{name}: no limit' for name, value in (('dx', self.dx_max), ('dt', self.dt_max))
             if not isfinite(value)])
+        unused = UnusedNames(self.unused_rates, self.unused_constants)
         return '\n'.join([f'Numerical check (dt = {self.dt:.4g}{grid})',
-                          _table(rows), *notes, f'Stability limits: {limits}.'])
+                          _table(rows), *notes, f'Stability limits: {limits}.',
+                          *([unused.message()] if unused else [])])
 
     __repr__ = __str__
 

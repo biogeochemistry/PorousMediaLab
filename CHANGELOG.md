@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.17.0] - 2026-12-05
+
+### Added
+- `solve()`, `step()`, `check()` and `reaction_backend.prepare()` check every
+  `rates`, `dcdt` and `functions` entry before the first step. Unknown names,
+  syntax errors, rates used before their definition and names the selected
+  `ode_method` cannot evaluate raise `ExpressionError`, a `ValueError` that
+  states the entry, the expression, the column and the closest known names. (#94)
+- `UnusedNameWarning`, a `UserWarning`, lists rates and constants that no
+  expression uses when the set changes. `NumericalCheck` reports them in
+  `unused_rates` and `unused_constants`. (#94)
+
+### Changed
+- Invalid expressions raise `ExpressionError` before integration instead of
+  `NameError`, `UnboundLocalError`, `KeyError` or `SyntaxError` during it.
+  Valid models give bit-identical results. (#94)
+- `check()` raises `ExpressionError` for an invalid expression instead of
+  reporting the error in the reaction item note. `set_state()` raises it when
+  a warm checkpoint meets expressions that the model's `ode_method` cannot
+  evaluate. (#94)
+
 ## [4.16.0] - 2026-12-05
 
 ### Added
