@@ -26,6 +26,7 @@ from porousmedialab.diagnostics import (
 from porousmedialab.dotdict import DotDict
 import porousmedialab.saver as saver
 from porousmedialab import expressions, phase, reaction_backend, reaction_ir, rosenbrock
+from porousmedialab import stoichiometry
 from porousmedialab import units as _units_module
 
 
@@ -1215,6 +1216,8 @@ class Lab:
             raise ValueError(f"Species {name!r} is already registered")
         if name in self.__dict__.get('diagnostics', {}):
             raise ValueError(f"Diagnostic {name!r} is already registered")
+        if name in self.__dict__.get('_reactions', ()):
+            raise ValueError(f"{name!r} is already a reaction name")
         self._warn_on_attribute_shadow(name)
 
     def _warn_on_attribute_shadow(self, name):
@@ -1479,7 +1482,7 @@ class Lab:
             return None
         limit = _REAL_AXIS_LIMIT[method]
         try:
-            if all(_is_zero_dcdt(expr) for expr in self.dcdt.values()):
+            if all(_is_zero_dcdt(expr) for expr in self._merged_dcdt().values()):
                 return None
             names, jacobian = self._check_jacobian()
             eigenvalues, vectors = np.linalg.eig(jacobian)
@@ -2205,12 +2208,73 @@ class Lab:
         """
         self._assert_setup()
         self._validate_rate_name(name)
+        if name in self.__dict__.get('_reactions', ()):
+            raise ValueError(f"Rate {name!r} belongs to a reaction; edit rates[{name!r}] to change "
+                             "its expression")
         if not isinstance(expression, str):
             raise TypeError("rate expression must be a string")
         self._validate_rate_basis(per)
         if not isinstance(self.rates, phase.RateExpressions):
             self.rates = phase.RateExpressions(self.rates)
         self.rates.declare(name, expression, per)
+
+    def add_reaction(self, name: str, equation: str | Mapping[str, Real | str], rate: str, *,
+                     per: str | None = None) -> None:
+        """Declare a reaction and add its terms to the solver derivatives.
+
+        Use 'reactants -> products' or a mapping of species to signed coefficients.
+        Store the expression in rates[name]. In a Column, per selects the rate's
+        carrier when changed species have different capacities. Each contribution
+        is scaled by the rate carrier's capacity divided by the target capacity.
+        Batch requires per=None. Hand-written dcdt entries remain editable.
+        """
+        self._assert_setup()
+        self._validate_rate_name(name)
+        if name in self.__dict__.get('_reactions', ()):
+            raise ValueError(f"{name!r} is already a reaction")
+        if name in self.rates:
+            raise ValueError(f"{name!r} is already a rate")
+        if not isinstance(rate, str):
+            raise TypeError("rate expression must be a string")
+        parse = stoichiometry.from_mapping if isinstance(equation, Mapping) else stoichiometry.parse_equation
+        species = {name: self.species[name] for name in self._physical_species() if name != 'TIME'}
+        sides = parse(equation, species, self.constants, self.diagnostics)
+        reaction = stoichiometry.Reaction(name, *sides, per)
+        if not reaction.net():
+            raise ValueError(f"Reaction {name!r} changes no species: every species has the "
+                             "same coefficient on both sides")
+        self._validate_reaction_per(reaction)
+        self._check_reaction_carriers(reaction)
+        self.rates[name] = rate
+        self.__dict__.setdefault('_reactions', {})[name] = reaction
+
+    def _validate_reaction_per(self, reaction):
+        if reaction.per is not None:
+            raise ValueError(f"Reaction {reaction.name!r}: per is not supported by {type(self).__name__}")
+
+    def _check_reaction_carriers(self, reaction):
+        pass
+
+    def _validate_reactions(self):
+        for reaction in self.__dict__.get('_reactions', {}).values():
+            if reaction.name not in self.rates:
+                raise ValueError(f"Reaction {reaction.name!r} has no rate: rates[{reaction.name!r}] "
+                                 "was removed")
+            self._check_reaction_carriers(reaction)
+
+    def _merged_dcdt(self):
+        reactions = self.__dict__.get('_reactions')
+        if not reactions:
+            return self.dcdt
+        return stoichiometry.merge(self.dcdt, reactions.values(), _is_zero_dcdt)
+
+    def reaction_table(self) -> stoichiometry.ReactionTable:
+        """Return declared reactions and physical species balances before phase conversion."""
+        merged = self._merged_dcdt()
+        balance = {name: str(merged.get(name, '0')) for name in self._physical_species()
+                   if name != 'TIME'}
+        reactions = self.__dict__.get('_reactions', {}).values()
+        return stoichiometry.table(reactions, self.rates, balance)
 
     def _validate_rate_name(self, name):
         if (not isinstance(name, str) or not name.isidentifier()
@@ -2226,11 +2290,16 @@ class Lab:
             raise ValueError(f"per must be a string or None, got {per!r}")
 
     def _rate_bases(self):
-        return self.rates._basis if isinstance(self.rates, phase.RateExpressions) else {}
+        basis = self.rates._basis if isinstance(self.rates, phase.RateExpressions) else {}
+        reactions = self.__dict__.get('_reactions')
+        if reactions:
+            return {**basis, **{name: reaction.per for name, reaction in reactions.items()
+                                if reaction.per is not None}}
+        return basis
 
     @property
     def rate_basis(self) -> Mapping[str, str]:
-        """A read-only view of the bases declared via add_rate()."""
+        """A read-only view of the bases declared via add_rate() and add_reaction()."""
         return MappingProxyType(self._rate_bases())
 
     def effective_dcdt(self) -> dict[str, str]:
@@ -2242,10 +2311,14 @@ class Lab:
 
     def _rate_structure(self, names):
         basis = self._rate_bases()
-        return (tuple(basis.items()),) if basis else ()
+        structure = (tuple(basis.items()),) if basis else ()
+        reactions = self.__dict__.get('_reactions')
+        if reactions:
+            structure += (('reactions', tuple(r.structure() for r in reactions.values())),)
+        return structure
 
-    def _phase_plan(self):
-        return self.dcdt, {}
+    def _phase_plan(self, dcdt):
+        return dcdt, {}
 
     def _refresh_phase_factors(self, factors=None, bindings=None):
         pass
@@ -2255,18 +2328,21 @@ class Lab:
             if name in self.constants or name in self.functions or name in self.rates:
                 raise ValueError(f"Generated phase factor {name!r} collides with an expression name")
 
+    def _planned(self):
+        return bool(self.__dict__.get('_reactions') or self._rate_bases())
+
     def _reaction_dcdt(self):
         cached = self.__dict__.get('_phase_cache')
-        basis = self._rate_bases()
-        if not basis and cached is None:
+        planned = self._planned()
+        if not planned and cached is None:
             return self.dcdt
         key = (tuple((name, str(expr)) for name, expr in self.dcdt.items()),
                self._rate_structure(tuple(self.species)))
         if cached is not None and cached[0] == key:
             return self.dcdt if cached[1] is None else cached[1]
-        dcdt, factors = self._phase_plan()
+        dcdt, factors = self._phase_plan(self._merged_dcdt())
         self._bind_phase_factors(factors)
-        self._phase_cache = (key, None if dcdt is self.dcdt else dcdt) if basis else None
+        self._phase_cache = (key, None if dcdt is self.dcdt else dcdt) if planned else None
         if cached is not None:
             self._drop_compiled()
         return dcdt
@@ -2288,9 +2364,10 @@ class Lab:
 
     def _expression_check(self) -> UnusedNames:
         """Raise ExpressionError for an invalid expression and return unused names."""
+        self._validate_reactions()
         generated = self._expression_functions().keys() - self.functions.keys()
         values = {*self.species, *self._expression_constants(), *generated}
-        return expressions.check_expressions(values, self.functions, self.rates, self.dcdt,
+        return expressions.check_expressions(values, self.functions, self.rates, self._merged_dcdt(),
                                              self.ode_method, self.constants)
 
     def _check_expressions(self):

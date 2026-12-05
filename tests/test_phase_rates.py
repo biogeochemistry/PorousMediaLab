@@ -26,6 +26,8 @@ MANUAL_DERIVATIVES = {
         'SO4': '-R_pre_CaSO4 + R_dis_CaSO4*CF',
     },
     'Freeze-Thaw': {
+        'OM': '-R1-R2',
+        'O2': '-R1-R8',
         'FeOH3': '-4*R2+R8/CF',
         'Fe2': '-R8+4*R2*CF',
         'TIC': 'R1+R2*CF',
@@ -38,7 +40,7 @@ EXAMPLES_DERIVATIVES = {
     },
     'Freeze-Thaw': {
         'FeOH3': '-4 * R2 + R8 / _pml_F',
-        'Fe2': '-R8 + 4 * (R2 * _pml_F)',
+        'Fe2': '4 * (R2 * _pml_F) - R8',
         'TIC': 'R1 + R2 * _pml_F',
     },
 }
@@ -50,11 +52,19 @@ def notebook_cells(case):
     return [''.join(cell['source']) for cell in notebook['cells'] if cell['cell_type'] == 'code']
 
 
+class ManualRateColumn(Column):
+    def add_reaction(self, name, equation, rate, *, per=None):
+        # The manual comparison supplies its own derivatives and phase factors.
+        self.rates[name] = rate
+
+
 def notebook_setup(case, method='scipy', splitting='lie', steps=100, *, manual=False):
+    model_type = ManualRateColumn if manual else Column
+
     def column(length, dx, tend, dt, **kwargs):
         if steps is not None:
             tend = round(steps * dt, 10)
-        return Column(length, dx, tend, dt, ode_method=method, splitting=splitting, **kwargs)
+        return model_type(length, dx, tend, dt, ode_method=method, splitting=splitting, **kwargs)
 
     scope = {'np': np, 'Column': column}
     for source in notebook_cells(case)[1:]:

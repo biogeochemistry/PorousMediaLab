@@ -42,8 +42,11 @@ def _variables(model):
         kind = 'diagnostic' if name in diagnostics else 'species'
         yield name, kind, values, _units_attr(_concentration_unit(model, name))
     rate_unit = _units_attr(_rate_unit(model))
+    reactions = vars(model).get('_reactions', {})
     for name, values in model.estimated_rates.items():
         expression = {'expression': str(model.rates[name])} if name in model.rates else {}
+        if name in reactions:
+            expression['equation'] = reactions[name].equation
         yield name, 'rate', values, {**expression, **rate_unit}
 
 

@@ -507,16 +507,65 @@ class Column(ColumnPlottingMixin, Lab):
                           if '_exchange_alpha' in self.species[name])
         return super()._rate_structure(names) + declarations + exchanges
 
-    def _phase_plan(self):
+    def _phase_plan(self, dcdt):
         basis = self._rate_bases()
         if not basis:
-            return self.dcdt, {}
+            return dcdt, {}
         tokens = {name: phase_rates.carrier_token(name, entry)
                   for name, entry in self.species.items()}
         anchors = phase_rates.phase_anchors(self.species)
         bound = {name for name, entry in self.species.items() if entry.get('_water_flow')}
         bound.update(('phase', self.species[name].get('phase')) for name in tuple(bound))
-        return phase_rates.phase_plan(self.dcdt, basis, tokens, anchors, bound)
+        return phase_rates.phase_plan(dcdt, basis, tokens, anchors, bound)
+
+    def _validate_reaction_per(self, reaction):
+        per = reaction.per
+        if per is None:
+            return
+        self._validate_rate_basis(per)
+        if per in phase_rates.PHASES:
+            if not any(entry.get('phase') == per for entry in self.species.values()):
+                raise ValueError(f"Reaction {reaction.name!r}: per={per!r} needs a species declared "
+                                 f"with phase={per!r}. Pass per=<species> instead")
+        elif per not in reaction.species:
+            raise ValueError(f"Reaction {reaction.name!r}: per={per!r} is not in the equation. "
+                             f"Use one of {', '.join(map(repr, reaction.species))}, "
+                             "or per='aqueous' or 'solid'")
+
+    def _reaction_carrier(self, name):
+        species = self.species[name]
+        if species.get('density') is not None:
+            return 'solid mass'
+        return species.get('phase') or f'theta of {name}'
+
+    def _same_capacity(self, names):
+        reference = self._capacity(self.species[names[0]])
+        return all(np.array_equal(reference, self._capacity(self.species[name])) for name in names[1:])
+
+    def _carrier_message(self, name, changed):
+        groups = {}
+        for species in changed:
+            groups.setdefault(self._reaction_carrier(species), []).append(species)
+        listed = '; '.join(f"{', '.join(members)} ({carrier})" for carrier, members in groups.items())
+        declared = {entry.get('phase') for entry in self.species.values()}
+        aliases = ' or '.join(repr(phase) for phase in phase_rates.PHASES if phase in declared)
+        hint = f" or per={aliases}" if aliases else ''
+        return (f"Reaction {name!r} changes species with different capacities: {listed}. "
+                f"Pass per=<species> (one of {', '.join(map(repr, changed))}){hint} "
+                "to name the volume (or solid mass) the rate is expressed per")
+
+    def _check_reaction_carriers(self, reaction):
+        if reaction.per is not None:
+            return
+        names = tuple(reaction.net())
+        bound = tuple(name for name in names if self.species[name].get('_water_flow'))
+        if bound and len(bound) != len(names):
+            raise ValueError(f"Reaction {reaction.name!r} mixes ColumnWaterFlow species "
+                             f"({', '.join(bound)}) with other species. A reaction with a "
+                             "water-flow-bound species may change only water-flow-bound species, "
+                             "and no per= conversion involves them")
+        if not self._same_capacity(names):
+            raise ValueError(self._carrier_message(reaction.name, names))
 
     def _refresh_phase_factors(self, factors=None, bindings=None):
         anchors = phase_rates.phase_anchors(self.species)
@@ -1372,6 +1421,9 @@ class Column(ColumnPlottingMixin, Lab):
         return name, theta, self._material_bytes(self._capacity(species)) if density is not None else None
 
     def _prepare_stream_transport(self, width, first):
+        reactions = self.__dict__.get('_reactions')
+        if reactions:
+            self._validate_reactions()
         signature = self._phase_material_signature(self.__dict__.get('_phase_factors', {}))
         if signature != self.__dict__.get('_last_phase_material', ()):
             self._refresh_phase_factors()

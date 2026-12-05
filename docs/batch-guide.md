@@ -82,6 +82,29 @@ batch.add_species(name='CO2', init_conc=0)
 - `negative_policy` (str or None) overrides the model policy for this species.
 - `allow_negative=True` is the legacy alias for `negative_policy='allow'`.
 
+## Declaring reactions
+
+Use `add_reaction(name, equation, rate)` to derive the derivatives from a
+chemical equation. A Batch has one volume basis per cell, so `per` must
+be `None`.
+
+```python
+from porousmedialab import Batch
+
+batch = Batch(1.0, 0.01)
+batch.add_species('A', 1.0)
+batch.add_species('B', 0.0)
+batch.add_reaction('decay', '2 A -> B', '0.2 * A')
+print(batch.reaction_table())
+batch.solve(verbose=False)
+```
+
+You can also write the equation as `{'A': -2, 'B': 1}`. The
+[column reaction guide](column-guide.md#defining-reactions) covers
+equation syntax and the `porousmedialab.kinetics` string helpers.
+A declared reaction contributes to any hand-written `batch.dcdt` entries.
+`batch.reaction_table()` shows the combined derivatives.
+
 ## Registering rates
 
 Batch has one volume basis per cell. Use `batch.add_rate(name, expression)`
@@ -98,8 +121,8 @@ batch.dcdt['A'] = '-decay'
 batch.solve(verbose=False)
 ```
 
-Batch accepts only `per='aqueous'` and `per=None`. Neither applies a
-conversion. `batch.rate_basis` is a read-only view of explicitly declared
+`Batch.add_rate` accepts `per='aqueous'` and `per=None`. Both use the
+same concentration basis. `batch.rate_basis` is a read-only view of explicitly declared
 bases, and `batch.effective_dcdt()` returns a copy of the derivative
 expressions used by the solvers.
 
