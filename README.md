@@ -67,6 +67,11 @@ See the [changelog](https://github.com/biogeochemistry/PorousMediaLab/blob/maste
 | 100 | 3 | 23x |
 | 500 | 5 | 62x |
 
+## Calibration
+
+Fit model parameters to measurements with parameter uncertainty and local
+sensitivity. See the [Calibration Guide](docs/calibration-guide.md).
+
 # How to use
 
 Start with the [documentation](https://biogeochemistry.github.io/PorousMediaLab/) and [example notebooks](https://github.com/biogeochemistry/PorousMediaLab/tree/master/examples).

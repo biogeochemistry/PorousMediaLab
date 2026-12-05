@@ -9,6 +9,7 @@ PorousMediaLab is a Python toolbox for batch and 1D reactive transport modeling 
 | [Quickstart](quickstart.md) | Get started in 5 minutes |
 | [Batch Guide](batch-guide.md) | Complete guide to 0D batch reactor simulations |
 | [Column Guide](column-guide.md) | Complete guide to 1D reactive transport |
+| [Calibration Guide](calibration-guide.md) | Fit model parameters and assess uncertainty and sensitivity |
 | [Richards Guide](richards-guide.md) | Variably saturated water flow and mapping to Column grids |
 
 ## Tutorials
@@ -26,7 +27,7 @@ Step-by-step tutorials with real-world examples:
 - **Unsaturated flow** - Richards water flow mapped onto Column grids ([guide](richards-guide.md))
 - **pH Equilibrium** - Built-in acid-base chemistry calculations
 - **Henry Equilibrium** - Gas-liquid partitioning
-- **Calibration** - Parameter optimization against experimental data
+- **Calibration** - Parameter optimization against experimental data with parameter uncertainty and local sensitivity
 - **Visualization** - Built-in plotting methods
 
 ## Installation
