@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.20.0] - 2026-12-05
+
+### Added
+- `model.to_xarray()` returns stored concentrations, acid-base diagnostics and
+  estimated rates as an `xarray.Dataset` with a `time` coordinate, `x` for
+  columns, `cell` for batches with multiple cells, and declared units and
+  constants as attributes. (#100)
+- `model.to_dataframe(species=None, *, x=None, time=None)` returns stored
+  concentrations as a long `pandas.DataFrame`. The selectors use the nearest
+  grid nodes, and the table reports the coordinates used. (#100)
+- The optional `porousmedialab[export]` extra installs xarray. (#100)
+
+### Changed
+- The guides document `concentration`, `rates` and `estimated_rates` as
+  public result fields and `AL`, `AR`, `AL_lu`, `B` and `_`-prefixed fields
+  as internal. Registering a species named `to_xarray` or `to_dataframe`
+  warns of the attribute conflict. (#100)
+
 ## [4.19.0] - 2026-12-05
 
 ### Added

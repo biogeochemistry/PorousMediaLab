@@ -1314,6 +1314,34 @@ class Lab:
         attributes = {f'units_{key}': str(value) for key, value in self.units.items()}
         saver.save_dict_to_hdf5(results, filename, attrs=attributes)
 
+    def to_xarray(self):
+        """Return the stored results as an xarray.Dataset (requires xarray).
+
+        One variable per species, acid-base diagnostic and estimated rate,
+        with dimensions ('x', 'time') for Column, ('cell', 'time') for
+        Batch(N > 1) and ('time',) for Batch(N=1). Values are copies of the
+        stored arrays. Adaptive solvers store zero rates until
+        reconstruct_rates(). Constants and declared units are attributes.
+        """
+        self._require_history("to_xarray")
+        from porousmedialab import export
+        return export.to_xarray(self)
+
+    def to_dataframe(self, species=None, *, x=None, time=None):
+        """Return stored concentrations as a long pandas.DataFrame (requires pandas).
+
+        Columns: time, x (Column) or cell (Batch with N > 1), species, value.
+        x and time select the nearest grid nodes; the x and time columns
+        hold the coordinates actually used.
+        """
+        self._require_history("to_dataframe")
+        from porousmedialab import export
+        return export.to_dataframe(self, species, x=x, time=time)
+
+    def _export_axis(self):
+        """Name and coordinate values of the node axis, or (None, None) for one cell."""
+        return (None, None) if self.N == 1 else ('cell', np.arange(self.N, dtype=np.int64))
+
     @contextmanager
     def _record_history_step(self, i):
         names = self._physical_species()

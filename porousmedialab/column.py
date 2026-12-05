@@ -1949,6 +1949,9 @@ class Column(ColumnPlottingMixin, Lab):
     _balance_units = 'amount per bulk area (concentration x length)'
     _BALANCE_UNIT_KEYS = ('length', 'concentration')
 
+    def _export_axis(self):
+        return 'x', self.x.copy()
+
     def _balance_inventory(self, name, index):
         if self.streaming:
             return float(self._step_weights((name,))[0] @ self.profiles[name])

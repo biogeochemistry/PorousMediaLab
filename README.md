@@ -161,6 +161,23 @@ D = column.convert(1e-9, 'm2/s')  # 315.576 cm2/yr
 example, `mol/L` to `mg/L`) or a required model unit that is undeclared. A year
 is the Julian year of 365.25 days.
 
+## Exporting results
+
+After a run, `model.to_xarray()` returns an `xarray.Dataset` and
+`model.to_dataframe()` returns a long `pandas.DataFrame`. Both copy the stored
+arrays. Call `reconstruct_rates()` first to get reaction rates evaluated at
+the stored concentrations. Adaptive solvers store zeros until reconstruction.
+
+```python
+column.reconstruct_rates()
+ds = column.to_xarray()
+ds['O2'].sel(x=5.0, method='nearest').plot()
+df = column.to_dataframe('O2', x=[2.0, 5.0], time=1.0)
+# Columns: time, x, species, value. x and time hold the selected grid nodes.
+```
+
+Install xarray with `pip install "porousmedialab[export]"` or `pip install xarray`.
+
 ## Development Commands (Makefile)
 
 The project includes a Makefile for common tasks:
