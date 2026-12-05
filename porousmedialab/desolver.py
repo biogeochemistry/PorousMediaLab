@@ -1612,6 +1612,10 @@ class ReactionFallbackWarning(UserWarning):
     """The batched stiff reaction solver used the configured SciPy fallback."""
 
 
+class ReactionBackendWarning(ReactionFallbackWarning):
+    """The compiled reaction backend was requested but NumPy ROS3 was used."""
+
+
 class ODESolverError(RuntimeError):
     """Raised when the ODE solver fails to converge."""
     pass

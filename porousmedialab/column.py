@@ -95,7 +95,8 @@ class Column(ColumnPlottingMixin, Lab):
                  rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
                  scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096,
                  negative_policy='clip', negative_tol=None, streaming=False,
-                 time_weight=0.5, advection='central'):
+                 time_weight=0.5, advection='central',
+                 reaction_backend='numpy', reaction_threads=1):
         """ initializing the domain of the column model
 
         Arguments:
@@ -135,6 +136,11 @@ class Column(ColumnPlottingMixin, Lab):
                 Crank-Nicolson to backward Euler.
             advection {str} -- 'central', donor-node 'upwind', or 'auto'
                 upwinding above the directional or boundary Peclet threshold.
+            reaction_backend {str} -- 'numpy' (default) or 'compiled' for
+                'batched_stiff'. See porousmedialab.reaction_backend to prepare
+                the compiled engine. Engine fallback emits ReactionBackendWarning,
+                a subclass of ReactionFallbackWarning.
+            reaction_threads {int} -- compiled reaction threads (default: 1).
         """
         self._transport_defaults = (desolver._time_weight(time_weight), desolver._advection(advection))
         self.splitting = splitting
@@ -149,7 +155,8 @@ class Column(ColumnPlottingMixin, Lab):
                          non_negative_rates=non_negative_rates,
                          ode_max_substeps=ode_max_substeps,
                          negative_policy=negative_policy, negative_tol=negative_tol,
-                         streaming=streaming)
+                         streaming=streaming, reaction_backend=reaction_backend,
+                         reaction_threads=reaction_threads)
         self.x = build_regular_grid(0, length, dx, "space")
         self.N = self.x.size
         self.length = length

@@ -78,6 +78,32 @@ Start with the [documentation](https://biogeochemistry.github.io/PorousMediaLab/
 - In terminal run ```jupyter notebook```;
 - You will see the folders in your home folder. You can navigate in any folder and create a new notebook with your model.
 
+## Fast reaction backend
+
+Install the optional Numba engine with `pip install 'porousmedialab[fast]'`.
+Select it when constructing a `Batch` or `Column`.
+
+```python
+from porousmedialab import Batch, reaction_backend
+
+model = Batch(1.0, 0.01, ode_method='batched_stiff', N=64,
+              reaction_backend='compiled', reaction_threads=1)
+model.add_species('A', 1.0)
+model.dcdt['A'] = '-A'
+reaction_backend.prepare(model)  # Warm the dispatcher and disk cache before solving.
+model.solve()
+```
+
+NumPy ROS3 is the default. When compilation or a live binding prevents use
+of the optional engine, the solver warns and uses NumPy ROS3. The last engine
+and its fallback reason are available in `model.reaction_solver_stats`.
+
+Set `reaction_threads` above 1 to parallelize across nodes. The serial
+dispatcher leaves Numba's thread pool uninitialized. Use the `spawn` or
+`forkserver` multiprocessing start method if the parent has used a threaded
+dispatcher or may be compiling a reaction kernel. `fork` requires a quiescent
+parent with no concurrent Numba compilation.
+
 # Development installation using Poetry
 
 - Install Python version 3.10 or higher ([click](https://www.python.org/downloads/));

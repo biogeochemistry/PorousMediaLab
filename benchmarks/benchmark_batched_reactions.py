@@ -16,6 +16,7 @@ import platform
 import subprocess
 import sys
 from time import perf_counter_ns
+from types import FunctionType
 
 
 THREADS = (
@@ -81,7 +82,8 @@ class _TimedColumn(Column):
         def counted(t, y):
             self.rhs_calls += 1
             return function(t, y)
-        return counted
+        # The SciPy reaction stage refreshes live constants through these globals.
+        return FunctionType(counted.__code__, function.__globals__, closure=counted.__closure__)
 
     def _integrate_reactions(self, i):
         start = perf_counter_ns()
@@ -94,14 +96,21 @@ class _TimedColumn(Column):
         self.step_ns.append(perf_counter_ns() - start)
 
 
-def timed_solve(case, steps, method, *, tight=False):
+def timed_solve(case, steps, method, *, tight=False, backend='numpy', threads=1):
     column = build_case(case, steps, method, _TimedColumn)
+    if method == ROS3:
+        column.reaction_backend = backend
+        column.reaction_threads = threads
     if tight:
         column.rtol, column.atol = 1e-9, 1e-12
     start = perf_counter_ns()
     column.solve(verbose=False)
     elapsed = perf_counter_ns() - start
     stats = column.reaction_solver_stats
+    if method == ROS3 and (stats.fallback_calls or stats.last_backend != backend
+                           or stats.last_backend_fallback or
+                           (backend == 'compiled' and stats.backend_calls != stats.calls)):
+        raise RuntimeError(f'{case} failed to use the requested {backend} backend: {stats}')
     work = (asdict(stats) if stats else
             {'rhs_calls': column.rhs_calls, 'rhs_node_evals': column.rhs_calls * column.N})
     return column, {'solve_ns': elapsed, 'step_ns': column.step_ns,
@@ -115,10 +124,11 @@ def _peak_rss():
     return peak if sys.platform == 'darwin' else peak * 1024
 
 
-def _memory_sample(case, steps, method):
+def _memory_sample(case, steps, method, *, backend, threads):
     completed = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), '--case', case,
-         '--memory-sample', method, '--memory-steps', str(steps)],
+         '--memory-sample', method, '--memory-steps', str(steps),
+         '--backend', backend, '--threads', str(threads)],
         check=True, capture_output=True, text=True)
     return int(completed.stdout.strip())
 
@@ -129,18 +139,16 @@ def _distribution(values):
             'iqr': float(q3 - q1)}
 
 
-def _paired(case, steps, baseline, count, reference):
+def _paired(case, steps, baseline, count, reference, options):
     warm, _ = timed_solve(case, steps, baseline)
     accuracy = accuracy_metrics(warm, reference)
-    timed_solve(case, steps, ROS3)
+    timed_solve(case, steps, ROS3, **options)
     pairs = []
     for index in range(count):
         order = (baseline, ROS3) if index % 2 == 0 else (ROS3, baseline)
         runs = {}
         for method in order:
-            column, runs[method] = timed_solve(case, steps, method)
-            if method == ROS3 and column.reaction_solver_stats.fallback_calls:
-                raise RuntimeError(f'{case} used the SciPy fallback')
+            _, runs[method] = timed_solve(case, steps, method, **options)
         pairs.append({'order': order, **runs})
     return {
         'pairs': pairs, 'accuracy': accuracy, 'passes_accuracy': passes_accuracy(case, accuracy),
@@ -152,27 +160,25 @@ def _paired(case, steps, baseline, count, reference):
     }
 
 
-def _benchmark(case, pairs):
+def _benchmark(case, pairs, options):
     steps, _ = CASES[case]
     reference, _ = timed_solve(case, steps, 'BDF', tight=True)
     check, _ = timed_solve(case, steps, 'LSODA', tight=True)
-    ros3, _ = timed_solve(case, steps, ROS3)
+    ros3, _ = timed_solve(case, steps, ROS3, **options)
     crosscheck = accuracy_metrics(check, reference)
     accuracy = accuracy_metrics(ros3, reference)
     if crosscheck['max'] > 0.02 or not passes_accuracy(case, accuracy):
         raise RuntimeError(f'{case} accuracy gate failed: ROS3={accuracy}, references={crosscheck}')
-    if ros3.reaction_solver_stats.fallback_calls:
-        raise RuntimeError(f'{case} used the SciPy fallback')
     result = {
         'steps': steps, 'N': ros3.N, 'S': len(ros3.species),
         'accuracy': accuracy, 'tight_references': crosscheck,
         'peak_process_rss_bytes': {
-            method: _memory_sample(case, steps, method) for method in ('LSODA', 'BDF', ROS3)
+            method: _memory_sample(case, steps, method, **options) for method in ('LSODA', 'BDF', ROS3)
         },
         'baselines': {},
     }
     for baseline in ('LSODA', 'BDF'):
-        result['baselines'][baseline] = _paired(case, steps, baseline, pairs, reference)
+        result['baselines'][baseline] = _paired(case, steps, baseline, pairs, reference, options)
         comparison = result['baselines'][baseline]
         ratio = comparison['solve_speedup']['median']
         qualifier = 'matched accuracy gate' if comparison['passes_accuracy'] else 'baseline missed accuracy gate'
@@ -180,10 +186,10 @@ def _benchmark(case, pairs):
     return result
 
 
-def _year():
-    column, result = timed_solve('vansjo', 365, ROS3)
-    if column.reaction_solver_stats.fallback_calls:
-        raise RuntimeError('Vansjo used the SciPy fallback')
+def _year(options):
+    if options['backend'] == 'compiled':
+        timed_solve('vansjo', 1, ROS3, **options)
+    _, result = timed_solve('vansjo', 365, ROS3, **options)
     result.update(steps=365, seconds_per_simulated_year=result['solve_ns'] / 1e9,
                   peak_process_rss_bytes=_peak_rss())
     print(f"vansjo, 365 steps: {result['seconds_per_simulated_year']:.3f} s per simulated year")
@@ -211,23 +217,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--case', choices=(*CASES, 'all', 'year'), default='all')
     parser.add_argument('--pairs', type=int, default=10)
+    parser.add_argument('--backend', choices=('numpy', 'compiled'), default='numpy')
+    parser.add_argument('--threads', type=int, default=1)
     parser.add_argument('--report', type=Path)
     parser.add_argument('--memory-sample', choices=('LSODA', 'BDF', ROS3), help=argparse.SUPPRESS)
     parser.add_argument('--memory-steps', type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error('--pairs must be positive')
+    if args.threads < 1:
+        parser.error('--threads must be positive')
+    options = dict(backend=args.backend, threads=args.threads)
     if args.memory_sample:
-        timed_solve(args.case, args.memory_steps, args.memory_sample)
+        timed_solve(args.case, args.memory_steps, args.memory_sample, **options)
         print(_peak_rss())
         return
-    results = {'environment': _environment()}
+    results = {'environment': _environment(), **options}
     if args.case == 'year':
-        results['year'] = _year()
+        results['year'] = _year(options)
     else:
         cases = CASES if args.case == 'all' else (args.case,)
         for case in cases:
-            results[case] = _benchmark(case, args.pairs)
+            results[case] = _benchmark(case, args.pairs, options)
     report = json.dumps(results, indent=2)
     if args.report:
         args.report.write_text(report + '\n', encoding='utf-8')

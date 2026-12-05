@@ -23,6 +23,9 @@ column = Column(length=25, dx=0.2, tend=1, dt=0.001, w=0.2)
 - `advection` (str): `'central'` (default), `'upwind'`, or `'auto'`.
 - `ode_method` (str): Reaction solver. Options are `'scipy'` (default),
   `'scipy_sequential'`, `'batched_stiff'`, `'rk4'` and `'butcher5'`.
+- `reaction_backend` (str): `'numpy'` (default) or `'compiled'` for `'batched_stiff'`.
+- `reaction_threads` (int): Compiled reaction workers. The default `1` uses the
+  serial dispatcher. Higher values allow parallel work across depths.
 - `numexpr_threads` (int): Optional process-wide numexpr thread count. Applies
   to `'rk4'`, `'butcher5'` and their rate reconstruction.
 - `splitting` (str): `'lie'` (default) or `'strang'`. Strang splitting gives
@@ -45,6 +48,13 @@ attempt budget. See [Batched stiff reactions](batch-guide.md#batched-stiff-react
 for the expression grammar, tolerance scaling, and SciPy fallback.
 `column.reaction_solver_stats` reports cumulative work and endpoint clipping
 since `reset()`, including both Strang halves.
+
+Install `porousmedialab[fast]` to select `reaction_backend='compiled'`. When the
+compiled backend cannot run a reaction call, the solver tries NumPy ROS3 and
+emits a `ReactionBackendWarning`, a subclass of `ReactionFallbackWarning`.
+`backend_calls` counts completed compiled calls, `last_backend` records the
+last ROS3 engine, and `last_backend_fallback` records why the compiled backend
+was bypassed, when applicable. See [Optional compiled backend](batch-guide.md#optional-compiled-backend).
 
 ## Adding Species
 

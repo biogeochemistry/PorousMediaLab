@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.15.0] - 2026-12-05
+
+### Added
+- Opt-in compiled ROS3 reactions for `batched_stiff` via the `fast` extra.
+  Select the backend with `reaction_backend='compiled'` and set
+  `reaction_threads` to parallelize across independent nodes. (#105)
+- Backend routing and fallback diagnostics in `ReactionSolverStats`.
+- `porousmedialab.reaction_backend` provides `available()`, `engine_info()`,
+  and `prepare()` to inspect and warm the optional engine. Engine fallback
+  emits `ReactionBackendWarning`, a subclass of `ReactionFallbackWarning`.
+
 ## [4.14.0]
 
 ### Added

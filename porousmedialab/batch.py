@@ -16,7 +16,8 @@ class Batch(BatchPlottingMixin, Lab):
     def __init__(self, tend, dt, ode_method='scipy', *, N=1, tstart=0,
                  rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
                  scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096,
-                 negative_policy='clip', negative_tol=None, streaming=False):
+                 negative_policy='clip', negative_tol=None, streaming=False,
+                 reaction_backend='numpy', reaction_threads=1):
         """Initialize a closed reactor without spatial transport.
 
         Args:
@@ -41,13 +42,19 @@ class Batch(BatchPlottingMixin, Lab):
             negative_policy (str): 'clip' (default), 'raise', or 'allow'.
             negative_tol (float or None): absolute negative tolerance in
                 concentration units. None uses the solver tolerances and species scale.
+            reaction_backend (str): 'numpy' (default) or 'compiled' for
+                'batched_stiff'. See porousmedialab.reaction_backend to prepare
+                the compiled engine. Engine fallback emits ReactionBackendWarning,
+                a subclass of ReactionFallbackWarning.
+            reaction_threads (int): compiled reaction threads (default: 1).
         """
         super().__init__(tend, dt, tstart=tstart, rtol=rtol, atol=atol,
                          scipy_method=scipy_method,
                          non_negative_rates=non_negative_rates,
                          ode_max_substeps=ode_max_substeps,
                          negative_policy=negative_policy, negative_tol=negative_tol,
-                         streaming=streaming)
+                         streaming=streaming, reaction_backend=reaction_backend,
+                         reaction_threads=reaction_threads)
         self.N = _positive_int(N, 'N')
         self.ode_method = ode_method
         if ode_method == 'scipy_sequential':
