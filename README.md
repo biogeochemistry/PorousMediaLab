@@ -71,6 +71,24 @@ See the [changelog](https://github.com/biogeochemistry/PorousMediaLab/blob/maste
 
 Start with the [documentation](https://biogeochemistry.github.io/PorousMediaLab/) and [example notebooks](https://github.com/biogeochemistry/PorousMediaLab/tree/master/examples).
 
+## Quick start
+
+```python
+from porousmedialab import Column, Fixed, TotalFlux
+
+column = Column(length=25, dx=0.2, tend=1, dt=1e-3, w=0.2, porosity=0.9)
+column.add_species('O2', D=368, init_conc=0, top=Fixed(0.231))
+column.add_species('OM', D=20, init_conc=15, phase='solid', top=TotalFlux(180))
+column.constants.update(k=1, Km=0.02)
+column.add_rate('R', 'k * OM * O2 / (Km + O2)', per='solid')
+column.dcdt['OM'] = '-R'
+column.dcdt['O2'] = '-R'   # converted to pore-water volume by the declared phases
+column.solve()
+```
+
+Species are aqueous by default when you omit `theta`, `phase='solid'` uses
+`1 - porosity`, and omitted boundaries use `NoFlux()` (zero diffusive flux).
+
 # Installation using pip
 
 - Install Python version 3.10 or higher ([click](https://www.python.org/downloads/));

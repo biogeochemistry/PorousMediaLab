@@ -12,7 +12,7 @@ Marine sediment diagenesis involves:
 ## Step 1: Set Up the Column
 
 ```python
-from porousmedialab.column import Column
+from porousmedialab import Column, Fixed, TotalFlux
 
 # Domain parameters
 w = 0.2      # Burial rate (cm/yr)
@@ -22,7 +22,7 @@ L = 25       # Sediment depth (cm)
 phi = 0.9    # Porosity
 dt = 1e-3    # Timestep (years)
 
-sediment = Column(L, dx, t, dt, w)
+sediment = Column(L, dx, t, dt, w, porosity=phi)
 ```
 
 ## Step 2: Add Dissolved Species
@@ -31,15 +31,15 @@ Dissolved species use porosity `phi`. The top concentrations are fixed.
 At the bottom, zero diffusive flux allows burial to carry material out.
 
 ```python
-sediment.add_species(theta=phi, name='O2', D=368, init_conc=0, bc_top_value=0.231, bc_top_type='dirichlet', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=phi, name='NO3', D=359, init_conc=0, bc_top_value=1.5e-3, bc_top_type='dirichlet', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=phi, name='Mn2', D=220, init_conc=2e-3, bc_top_value=2e-3, bc_top_type='dirichlet', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=phi, name='Fe2', D=127, init_conc=0, bc_top_value=0, bc_top_type='dirichlet', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=phi, name='SO4', D=189, init_conc=15, bc_top_value=28, bc_top_type='dirichlet', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=phi, name='NH4', D=363, init_conc=22e-3, bc_top_value=22e-3, bc_top_type='dirichlet', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=phi, name='CH4', D=220, init_conc=0, bc_top_value=0, bc_top_type='dirichlet', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=phi, name='TIC', D=220, init_conc=0, bc_top_value=0, bc_top_type='dirichlet', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=phi, name='TRS', D=284, init_conc=0, bc_top_value=0, bc_top_type='dirichlet', bc_bot_value=0, bc_bot_type='flux')
+sediment.add_species('O2', D=368, init_conc=0, top=Fixed(0.231))
+sediment.add_species('NO3', D=359, init_conc=0, top=Fixed(1.5e-3))
+sediment.add_species('Mn2', D=220, init_conc=2e-3, top=Fixed(2e-3))
+sediment.add_species('Fe2', D=127, init_conc=0, top=Fixed(0))
+sediment.add_species('SO4', D=189, init_conc=15, top=Fixed(28))
+sediment.add_species('NH4', D=363, init_conc=22e-3, top=Fixed(22e-3))
+sediment.add_species('CH4', D=220, init_conc=0, top=Fixed(0))
+sediment.add_species('TIC', D=220, init_conc=0, top=Fixed(0))
+sediment.add_species('TRS', D=284, init_conc=0, top=Fixed(0))
 ```
 
 ## Step 3: Add Solid Species
@@ -50,16 +50,16 @@ The bottom has zero diffusive flux and allows burial. Adsorption is
 omitted, so `adsFe`, `adsMn` and `adsNH4` remain at numerical zero.
 
 ```python
-sediment.add_species(theta=1-phi, name='OM1', D=20, init_conc=15, bc_top_value=180, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=1-phi, name='OM2', D=20, init_conc=5, bc_top_value=40, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=1-phi, name='MnO2', D=20, init_conc=0, bc_top_value=40, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=1-phi, name='FeOH3', D=20, init_conc=0, bc_top_value=75, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=1-phi, name='MnCO3', D=20, init_conc=0, bc_top_value=0, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=1-phi, name='FeCO3', D=20, init_conc=0, bc_top_value=0, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=1-phi, name='adsFe', D=20, init_conc=0, bc_top_value=0, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=1-phi, name='adsMn', D=20, init_conc=0, bc_top_value=0, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=1-phi, name='adsNH4', D=20, init_conc=0, bc_top_value=0, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
-sediment.add_species(theta=1-phi, name='FeS', D=20, init_conc=0, bc_top_value=0, bc_top_type='danckwerts', bc_bot_value=0, bc_bot_type='flux')
+sediment.add_species('OM1', D=20, init_conc=15, phase='solid', top=TotalFlux(180))
+sediment.add_species('OM2', D=20, init_conc=5, phase='solid', top=TotalFlux(40))
+sediment.add_species('MnO2', D=20, init_conc=0, phase='solid', top=TotalFlux(40))
+sediment.add_species('FeOH3', D=20, init_conc=0, phase='solid', top=TotalFlux(75))
+sediment.add_species('MnCO3', D=20, init_conc=0, phase='solid', top=TotalFlux(0))
+sediment.add_species('FeCO3', D=20, init_conc=0, phase='solid', top=TotalFlux(0))
+sediment.add_species('adsFe', D=20, init_conc=0, phase='solid', top=TotalFlux(0))
+sediment.add_species('adsMn', D=20, init_conc=0, phase='solid', top=TotalFlux(0))
+sediment.add_species('adsNH4', D=20, init_conc=0, phase='solid', top=TotalFlux(0))
+sediment.add_species('FeS', D=20, init_conc=0, phase='solid', top=TotalFlux(0))
 ```
 
 ## Step 4: Define Constants
