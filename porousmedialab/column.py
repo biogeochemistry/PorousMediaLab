@@ -169,6 +169,7 @@ class Column(ColumnPlottingMixin, Lab):
     _water_flow_acid_start = None
 
     _defer_transport_history = False
+    _UNIT_KEYS = ('length', 'time', 'concentration')
     _TRANSPORT_CACHE_SIZE = 8
 
     def __init__(self, length, dx, tend, dt, w=0, ode_method='scipy',
@@ -177,7 +178,7 @@ class Column(ColumnPlottingMixin, Lab):
                  scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096,
                  negative_policy='clip', negative_tol=None, streaming=False,
                  time_weight=0.5, advection='central',
-                 reaction_backend='numpy', reaction_threads=1, porosity=None):
+                 reaction_backend='numpy', reaction_threads=1, porosity=None, units=None):
         """ initializing the domain of the column model
 
         Arguments:
@@ -226,6 +227,10 @@ class Column(ColumnPlottingMixin, Lab):
                 in (0, 1], a scalar, a length-N array, or f(x) returning either.
                 The callable receives a copy of the depth grid and runs once.
                 The result is stored as the read-only column.porosity array.
+            units {mapping or None} -- declared 'length', 'time' and
+                'concentration' units, for example
+                dict(length='cm', time='yr', concentration='mmol/L').
+                Used in plot labels, check(), mass_balance() and saved files.
         """
         self._transport_defaults = (desolver._time_weight(time_weight), desolver._advection(advection))
         self.splitting = splitting
@@ -241,7 +246,7 @@ class Column(ColumnPlottingMixin, Lab):
                          ode_max_substeps=ode_max_substeps,
                          negative_policy=negative_policy, negative_tol=negative_tol,
                          streaming=streaming, reaction_backend=reaction_backend,
-                         reaction_threads=reaction_threads)
+                         reaction_threads=reaction_threads, units=units)
         self.x = build_regular_grid(0, length, dx, "space")
         self.N = self.x.size
         self._porosity = _column_porosity(porosity, self.x)
@@ -1942,6 +1947,7 @@ class Column(ColumnPlottingMixin, Lab):
                          "phase volume fractions from species theta")
 
     _balance_units = 'amount per bulk area (concentration x length)'
+    _BALANCE_UNIT_KEYS = ('length', 'concentration')
 
     def _balance_inventory(self, name, index):
         if self.streaming:

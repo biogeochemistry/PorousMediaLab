@@ -145,6 +145,22 @@ closest known names. `solve()` and `step()` list rates and constants that no
 expression uses in an `UnusedNameWarning` when the set changes. `check()`
 reports them in `unused_rates` and `unused_constants`.
 
+## Declaring units
+
+Declare the units a model uses to label plots, `check()` and `mass_balance()`
+reports and saved HDF5 files. The numerics do not change.
+
+```python
+from porousmedialab import Column
+
+column = Column(25, 0.2, 1, 0.001, units=dict(length='cm', time='yr', concentration='mmol/L'))
+D = column.convert(1e-9, 'm2/s')  # 315.576 cm2/yr
+```
+
+`convert()` raises `ValueError` for an unknown unit, a dimension mismatch (for
+example, `mol/L` to `mg/L`) or a required model unit that is undeclared. A year
+is the Julian year of 365.25 days.
+
 ## Development Commands (Makefile)
 
 The project includes a Makefile for common tasks:

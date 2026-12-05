@@ -1,5 +1,6 @@
 """Tests for HDF5 save/load functionality."""
 
+import h5py
 import pytest
 import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
@@ -9,6 +10,7 @@ from porousmedialab.column import Column
 from porousmedialab.saver import (
     save_dict_to_hdf5,
     load_dict_from_hdf5,
+    load_units_from_hdf5,
     recursively_save_dict_contents_to_group,
     recursively_load_dict_contents_from_group
 )
@@ -264,3 +266,42 @@ class TestLabResultsFile:
         second = load_dict_from_hdf5(str(tmp_path / 'second.h5'))
         assert_array_equal(second['estimated_rates']['R'],
                            first['estimated_rates']['R'])
+
+
+@pytest.mark.parametrize('declaration', [
+    None,
+    {'time': np.str_('d')},
+    {'length': 'cm', 'time': 'yr', 'concentration': 'µmol/L'},
+])
+def test_saved_result_units_are_root_attributes_separate_from_datasets(temp_hdf5_file, declaration):
+    model = Column(1, .5, .5, .25, units=declaration)
+    model.add_species('A', theta=1, init_conc=2, mobile=False)
+    model.rates['R'] = 'k * A'
+    model.constants['k'] = .5
+    model.dcdt['A'] = '0 * R'
+    model.solve(verbose=False)
+    model.save_results_in_hdf5(temp_hdf5_file)
+    expected_units = declaration or {}
+
+    with h5py.File(temp_hdf5_file, 'r') as handle:
+        assert dict(handle.attrs) == {f'units_{key}': unit for key, unit in expected_units.items()}
+        assert all(isinstance(value, str) for value in handle.attrs.values())
+        assert not handle['concentrations/A'].attrs
+    loaded_units = load_units_from_hdf5(temp_hdf5_file)
+    assert list(loaded_units.items()) == list(expected_units.items())
+    assert Column(1, .5, .5, .25, units=loaded_units).units == expected_units
+    loaded = load_dict_from_hdf5(temp_hdf5_file)
+    assert loaded.keys() == {'time', 'concentrations', 'estimated_rates', 'rates', 'parameters'}
+    assert_array_equal(loaded['time'], [0., .25, .5])
+    assert_array_equal(loaded['concentrations']['A'], np.full((3, 3), 2.))
+    assert_array_equal(loaded['estimated_rates']['R'], np.ones((3, 3)))
+    assert loaded['rates'] == {'R': 'k * A'}
+    assert loaded['parameters'] == {'k': '0.5'}
+
+
+def test_load_units_decodes_utf8_bytes_and_ignores_other_attrs(temp_hdf5_file):
+    with h5py.File(temp_hdf5_file, 'w') as handle:
+        handle.attrs['units_concentration'] = np.bytes_('µmol/L'.encode('utf-8'))
+        handle.attrs['units_mass'] = 'kg'
+        handle.attrs['title'] = 'External model'
+    assert load_units_from_hdf5(temp_hdf5_file) == {'concentration': 'µmol/L'}

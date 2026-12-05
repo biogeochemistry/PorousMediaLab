@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.19.0] - 2026-12-05
+
+### Added
+- Declare `units=dict(length=..., time=..., concentration=...)` on `Column`
+  or `units=dict(time=..., concentration=...)` on `Batch`. The read-only
+  `model.units` mapping supplies labels for plots, `check()` and
+  `mass_balance()` and `units_*` attributes for saved HDF5 results. (#99)
+- `model.convert(value, from_unit, to_unit=None)` and
+  `porousmedialab.units.convert()` convert between common length, time,
+  amount, mass and volume units using exact rational factors. A year is
+  365.25 days. (#99)
+- `porousmedialab.saver.load_units_from_hdf5()` reads saved unit
+  declarations. (#99)
+
+### Changed
+- Registering a species named `units` or `convert` warns of the attribute
+  conflict. Use `species[...]` to access that species. (#99)
+
 ## [4.18.0] - 2026-12-05
 
 ### Added

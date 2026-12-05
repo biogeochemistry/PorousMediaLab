@@ -17,7 +17,7 @@ class Batch(BatchPlottingMixin, Lab):
                  rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
                  scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096,
                  negative_policy='clip', negative_tol=None, streaming=False,
-                 reaction_backend='numpy', reaction_threads=1):
+                 reaction_backend='numpy', reaction_threads=1, units=None):
         """Initialize a closed reactor without spatial transport.
 
         Args:
@@ -47,6 +47,9 @@ class Batch(BatchPlottingMixin, Lab):
                 the compiled engine. Engine fallback emits ReactionBackendWarning,
                 a subclass of ReactionFallbackWarning.
             reaction_threads (int): compiled reaction threads (default: 1).
+            units (mapping or None): declared 'time' and 'concentration'
+                units, for example dict(time='d', concentration='umol/L').
+                Used in plot labels, check(), mass_balance() and saved files.
         """
         super().__init__(tend, dt, tstart=tstart, rtol=rtol, atol=atol,
                          scipy_method=scipy_method,
@@ -54,7 +57,7 @@ class Batch(BatchPlottingMixin, Lab):
                          ode_max_substeps=ode_max_substeps,
                          negative_policy=negative_policy, negative_tol=negative_tol,
                          streaming=streaming, reaction_backend=reaction_backend,
-                         reaction_threads=reaction_threads)
+                         reaction_threads=reaction_threads, units=units)
         self.N = _positive_int(N, 'N')
         self.ode_method = ode_method
         if ode_method == 'scipy_sequential':

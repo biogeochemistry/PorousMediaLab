@@ -514,3 +514,86 @@ def test_t10_public_diagnostics_exports():
     assert set(names) <= set(pml.__all__)
     assert set(names) <= set(dir(pml))
     assert all(isinstance(getattr(pml, name), type) for name in names)
+
+
+@pytest.mark.parametrize('declaration, space, time, length_header, time_header', [
+    (None, '', '', 'dx_max', 'dt_max'),
+    ({'length': 'cm', 'time': 'yr'}, ' cm', ' yr', 'dx_max [cm]', 'dt_max [yr]'),
+])
+def test_check_report_displays_units_in_header_limits_and_summary(declaration, space, time,
+                                                               length_header, time_header):
+    model = Column(10, .5, .5, .01, w=1, ode_method='rk4', units=declaration)
+    model.add_species(.9, 'A', 10., 0., 1., 'dirichlet', 0., 'flux')
+    with pytest.warns(TransportStabilityWarning, match="species 'S' loses implicit positivity"):
+        model.add_species(.1, 'S', 1e-18, 1., .1, 'flux', 0., 'flux')
+    model.constants['k'] = 2.
+    model.rates['R'] = 'k*A*S'
+    model.dcdt.update(A='-R', S='-R*0.9/0.1')
+
+    report = model.check()
+    assert (report.length_unit, report.time_unit) == (space.strip() or None, time.strip() or None)
+    expected = '\n'.join([
+        f'Numerical check (dt = 0.01{time}, dx = 0.5{space})',
+        f'species  quantity          value  limit  status  {length_header}  {time_header}',
+        f'A        cell Peclet       0.05   2      ok      {"20":<{len(length_header)}}  -',
+        f'A        Courant           0.02   1      ok      {"-":<{len(length_header)}}  0.5',
+        f'A        diffusion number  0.4    1      ok      {"-":<{len(length_header)}}  0.025',
+        f'S        cell Peclet       5e+17  2      FAIL    {"2e-18":<{len(length_header)}}  -',
+        f'S        Courant           0.02   1      ok      {"-":<{len(length_header)}}  0.5',
+        f'S        diffusion number  4e-20  1      ok      {"-":<{len(length_header)}}  2.5e+17',
+        f'S        reaction step     0.2    2.785  ok      {"-":<{len(length_header)}}  0.1393',
+        f'Stability limits: dx <= 2e-18{space}, dt <= 0.1393{time}.',
+    ])
+    assert str(report) == expected
+    assert repr(report) == expected
+    assert model.check(dt=1).summary() == (
+        f'2 stability limits violated: S cell Peclet 5e+17 > 2 (dx <= 2e-18{space}); '
+        f'S reaction step is unstable (dt <= 0.1393{time})'
+    )
+
+
+@pytest.mark.parametrize('declaration, time', [(None, ''), ({'time': 'd'}, ' d')])
+def test_instability_advice_displays_declared_time_unit(declaration, time):
+    model = _decaying_batch(tend=20, non_negative_rates=False, negative_policy='allow', units=declaration)
+    with (pytest.warns(ReactionStepWarning, match='reaction step is unstable'),
+          pytest.raises(NumericalInstabilityError) as caught):
+        model.solve(verbose=False)
+    assert str(caught.value) == (
+        "Numerical instability at time index 47 (t = 4.7): species 'A' reached 5.239e+303 at cell 0. "
+        f"Adjust dt and dx manually; check() suggests dt <= 0.002785{time}."
+    )
+
+
+@pytest.mark.parametrize('declaration, amount_unit, time_unit', [
+    (None, None, None),
+    ({'time': 'yr'}, None, 'yr'),
+    ({'length': 'cm', 'time': 'yr', 'concentration': 'mmol/L'}, 'cm*mmol/L', 'yr'),
+    ({'length': 'cm2/cm', 'concentration': 'mmol/L'}, 'cm2*mmol/cm/L', None),
+])
+def test_column_mass_balance_unit_is_complete_and_convertible(declaration, amount_unit, time_unit):
+    model = Column(1, .5, .5, .25, units=declaration)
+    model.add_species('A', theta=1, init_conc=2, mobile=False)
+    model.solve(verbose=False)
+
+    report = model.mass_balance()
+    assert report.units == 'amount per bulk area (concentration x length)'
+    assert (report.unit, report.time_unit) == (amount_unit, time_unit)
+    t_end = '0.5' if time_unit is None else '0.5 yr'
+    amount = report.units if amount_unit is None else f'{report.units}, {amount_unit}'
+    assert str(report) == (f'Mass balance (t = 0 to {t_end}, 2 steps)\n{amount}\n'
+                           'species  start  end  max relative residual\n'
+                           'A        2      2    0')
+    if amount_unit is not None:
+        assert model.convert(1, report.unit, 'mmol/m2') == 10.0
+
+
+def test_batch_mass_balance_has_concentration_and_time_units():
+    model = Batch(1, .5, units={'time': 'd', 'concentration': 'mM'})
+    model.add_species('A', 2)
+    model.solve(verbose=False)
+    report = model.mass_balance()
+    assert (report.units, report.unit, report.time_unit) == ('concentration', 'mM', 'd')
+    assert str(report) == ('Mass balance (t = 0 to 1 d, 2 steps)\n'
+                           'concentration, mM\n'
+                           'species  start  end   max relative residual\n'
+                           'A        [2.]   [2.]  0')

@@ -14,6 +14,10 @@ batch = Batch(tend=40, dt=1)
 - `tstart` (float): Start time of simulation (default `0`)
 - `tend` (float): End time of simulation (in your chosen time units)
 - `dt` (float): Timestep for integration, or nominal width in streaming mode
+- `units` (mapping or None): Declared `time` and `concentration` units, such as
+  `dict(time='d', concentration='mM')`. Either can be omitted. A `length` key
+  raises `ValueError`. See [Declaring units and converting inputs](column-guide.md#declaring-units-and-converting-inputs)
+  for supported units and `convert()`.
 - `streaming` (bool): Keep a two-slot window for caller-controlled time steps (default `False`).
 - `ode_method` (str): Reaction solver. Options are `'scipy'` (default),
   `'scipy_sequential'`, `'batched_stiff'`, `'rk4'` and `'butcher5'`.
@@ -368,6 +372,9 @@ plt.plot(batch.time, batch.O2.concentration[0])
 
 ## Plotting Methods
 
+Plots show declared time and concentration units where applicable. When
+`time_factor != 1`, the rescaled time and rate axes keep their generic labels.
+
 Built-in plotting methods:
 
 ```python
@@ -409,6 +416,11 @@ Pass a filename to write somewhere else:
 ```python
 batch.save_results_in_hdf5('batch-results.h5')
 ```
+
+The HDF5 root group has `units_time` and `units_concentration` attributes
+for the units you declare. Read them back as a mapping with
+`porousmedialab.saver.load_units_from_hdf5('batch-results.h5')`. Files without
+declared units return an empty dictionary.
 
 ## Advanced: Henry Equilibrium
 

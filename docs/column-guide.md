@@ -18,6 +18,8 @@ column = Column(length=25, dx=0.2, tend=1, dt=0.001, w=0.2, porosity=0.9)
 - `dt` (float): Timestep, or nominal width in streaming mode
 - `streaming` (bool): Keep a two-slot window for caller-controlled time steps (default `False`).
 - `w` (float): Default advection velocity (burial rate)
+- `units` (mapping or None): Declared `length`, `time` and `concentration`
+  units. Any subset is allowed. Read the declaration through `column.units`.
 - `porosity` (float, length-`N` array, or callable): Pore volume fraction
   in `(0, 1]` at each of the `N` grid nodes. A callable `f(x)` receives
   a copy of the depth grid and returns a scalar or a length-`N` array.
@@ -59,6 +61,45 @@ emits a `ReactionBackendWarning`, a subclass of `ReactionFallbackWarning`.
 `backend_calls` counts completed compiled calls, `last_backend` records the
 last ROS3 engine, and `last_backend_fallback` records why the compiled backend
 was bypassed, when applicable. See [Optional compiled backend](batch-guide.md#optional-compiled-backend).
+
+## Declaring units and converting inputs
+
+The solver uses the numbers you supply. Declare units to label plots and
+numerical reports and to record the units in saved HDF5 results. Call
+`column.convert()` to convert a scalar or array before passing it to the solver.
+
+```python
+column = Column(25, 0.2, 1, 0.001, units=dict(length='cm', time='yr', concentration='mmol/L'))
+diffusivity = column.convert(1e-9, 'm2/s')  # 315.576 cm2/yr
+flux = column.convert(1, 'mmol/m2/d')      # 36.525 (mmol/L)*cm/yr
+```
+
+With no explicit target, `convert` expresses the source quantity in the required
+declared units. Diffusivity uses length squared per time. Areal flux uses
+concentration times length per time (`C*L/T`). Missing units raise
+`ValueError` if the conversion needs them. For an explicit target, use
+`column.convert(value, from_unit, to_unit)` or import `convert` from
+`porousmedialab.units`. The conversion requires matching dimensions.
+`mol/L` and `mg/L` differ in their amount and mass basis.
+
+| Dimension | Symbols |
+| --- | --- |
+| Length | `km`, `m`, `dm`, `cm`, `mm`, `um`, `nm` |
+| Time | `s`, `min`, `h`, `hr`, `d`, `day`, `yr`, `y`, `a` |
+| Amount | `mol`, `mmol`, `umol`, `nmol`, `pmol` |
+| Mass | `kg`, `g`, `mg`, `ug`, `ng` |
+| Volume | `L`, `l`, `mL`, `ml`, `uL`, `ul` |
+| Molar concentration | `M`, `mM`, `uM`, `nM` |
+
+Symbols are case-sensitive. Use `u`, `µ` or `μ` for the micro prefix.
+Powers can follow a symbol as in `m2`, `m^2`, `cm³` and `s-1`. Multiply
+with spaces, `*` or `·` before the first slash. Each slash divides by one
+term. Write `cm*mmol/L` for a product with `mmol/L` or `1/s` for reciprocal
+seconds. Concentration declarations accept amount per volume, mass per volume
+and amount per mass, such as `mmol/L`, `mg/L` and `umol/g`.
+
+`convert` uses the Julian year (365.25 d). A time grid set with
+`dt = 1/365` and `contour_plot(days=True)` use 365 days per year.
 
 ## Adding Species
 
@@ -387,6 +428,11 @@ Column amounts are per bulk area. `balance.closes()` compares the relative
 residual of each species with a default tolerance of `1e-12`. The report covers
 completed steps since `reset()` or a streaming `set_state()`.
 
+With declared units, `check()` labels the step width, grid spacing and
+corresponding limits. A mass balance has `report.unit` when both length
+and concentration are declared, for example `'cm*mmol/L'`. Use it as the
+source unit in `column.convert(value, report.unit, 'mmol/m2')`.
+
 ## Streaming time steps
 
 Choose `streaming=True` to advance a column from a coupled driver. Pass a
@@ -499,6 +545,10 @@ timeseries_at_d5 = column.O2.concentration[5, :]
 ```
 
 ## Plotting Methods
+
+Axes and colorbars show declared units where all required units are available.
+With `contour_plot(days=True)`, the rescaled time axis keeps the generic
+`Time` label.
 
 ```python
 # Final concentration profiles for all species
