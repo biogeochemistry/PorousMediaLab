@@ -370,6 +370,35 @@ import matplotlib.pyplot as plt
 plt.plot(batch.time, batch.O2.concentration[0])
 ```
 
+| Field | Role | Meaning |
+| --- | --- | --- |
+| `batch.time` | Public result | Stored times, shape `(T,)`. |
+| `species[name].concentration`, `diagnostics[name].concentration` | Public result | Stored concentrations, shape `(N, T)`. Species start at their initial concentration in column 0. |
+| `estimated_rates[name]` | Public result | Reaction rates, shape `(N, T)`. After `reconstruct_rates()`, column `i` holds the rate evaluated at the concentrations at `time[i]`. During a run, `rk4` and `butcher5` put the rate of step `i+1` in column `i` and leave the last column zero. `scipy`, `scipy_sequential` and `batched_stiff` store zeros until reconstruction. |
+| `species[name].rates` | Public result | During a run, `rk4` and `butcher5` store the reaction change of step `i` divided by `dt` in column `i`. Adaptive solvers store zeros. After reconstruction, shape `(N, T-1)` holds forward differences of concentration divided by `dt` for all processes, labelled by interval start. |
+| `init_conc`, `allow_negative`, `negative_policy`, `int_transport` in a species record | Input | Model setup. |
+| `alpha` and `_`-prefixed species fields, `profiles`, `dynamic_functions` | Internal | Solver state that may change between releases. |
+
+### Exporting to xarray and pandas
+
+Install xarray with `pip install "porousmedialab[export]"`. Then run
+`ds = batch.to_xarray()` to copy the stored concentrations, diagnostics and
+estimated rates. Variables have dimension `('time',)` for `Batch(N=1)` and
+dimensions `('cell', 'time')` for `Batch(N>1)`. The `cell` coordinate starts
+at 0. If you need concentration changes per unit time, compute
+`ds['O2'].diff('time') / batch.dt`. Its values match the reconstructed
+species rates and are labelled by interval end.
+
+`batch.to_dataframe(['O2'], time=[0.1, 0.2])` returns the columns
+`time, species, value` for one cell and `time, cell, species, value` for
+multiple cells. It includes every cell. The `x` argument is reserved for
+columns. Each requested time selects the nearest stored time, ties go to the
+earlier time, and the table shows the times used. Selections more than half
+an end step past the grid raise `ValueError`. Select times to limit the size
+of the table for long runs.
+
+Both exports require history. For a streaming batch, use `batch.state`.
+
 ## Plotting Methods
 
 Plots show declared time and concentration units where applicable. When
@@ -421,6 +450,9 @@ The HDF5 root group has `units_time` and `units_concentration` attributes
 for the units you declare. Read them back as a mapping with
 `porousmedialab.saver.load_units_from_hdf5('batch-results.h5')`. Files without
 declared units return an empty dictionary.
+
+After saving, `to_xarray()` contains the same stored times, species
+concentrations and reconstructed rates as the HDF5 file for those variables.
 
 ## Advanced: Henry Equilibrium
 

@@ -37,13 +37,13 @@ jobs:
 
       - name: Install dependencies
         if: steps.cached-poetry-dependencies.outputs.cache-hit != 'true'
-        run: poetry install --no-interaction --no-root
+        run: poetry install --no-interaction --no-root ${{ matrix.python-version == '3.11' && '-E export' || '' }}
 
       - name: Install project
-        run: poetry install --no-interaction
+        run: poetry install --no-interaction ${{ matrix.python-version == '3.11' && '-E export' || '' }}
 
-      - name: Verify the NumPy-only environment
-        run: poetry run python -c "from importlib.util import find_spec; assert find_spec('numba') is None"
+      - name: Verify the optional packages
+        run: poetry run python -c "from importlib.util import find_spec; assert find_spec('numba') is None; assert (find_spec('xarray') is not None) == ('${{ matrix.python-version }}' == '3.11')"
 
       - name: Run tests
         if: matrix.python-version != '3.11'

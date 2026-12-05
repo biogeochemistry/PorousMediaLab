@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "porousmedialab"
-version = "4.19.0"
+version = "4.20.0"
 description = "Toolbox for batch and 1D reactive transport modeling in porous media aimed on easiness of use for the user without computational background"
 authors = ["Igor Markelov <is.markelov@gmail.com>"]
 license = "MIT"
@@ -31,9 +31,11 @@ matplotlib = ">=3.4"
 seaborn = ">=0.11"
 h5py = ">=3.0"
 numba = { version = ">=0.61,<0.69", optional = true }
+xarray = { version = ">=2024.6", optional = true }
 
 [tool.poetry.extras]
 fast = ["numba"]
+export = ["xarray"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=7,<10"

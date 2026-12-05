@@ -544,6 +544,37 @@ profile_at_t10 = column.O2.concentration[:, 10]
 timeseries_at_d5 = column.O2.concentration[5, :]
 ```
 
+| Field | Role | Meaning |
+| --- | --- | --- |
+| `column.time`, `column.x` | Public result | Stored times and node depths, shapes `(T,)` and `(N,)`. |
+| `species[name].concentration`, `diagnostics[name].concentration` | Public result | Stored concentrations, shape `(N, T)`. Species start at their initial concentration in column 0. |
+| `estimated_rates[name]` | Public result | Reaction rates, shape `(N, T)`. After `reconstruct_rates()`, column `i` holds the rate evaluated at the concentrations at `time[i]`. During a run, `rk4` and `butcher5` put the rate of step `i+1` in column `i` and leave the last column zero. `scipy`, `scipy_sequential` and `batched_stiff` store zeros until reconstruction. |
+| `species[name].rates` | Public result | During a run, `rk4` and `butcher5` store the reaction change of step `i` divided by `dt` in column `i`. Adaptive solvers store zeros. After reconstruction, shape `(N, T-1)` holds forward differences of concentration divided by `dt` for transport, reactions and equilibrium together, labelled by interval start. |
+| `init_conc`, `theta`, `D`, `w`, `bc_*`, `phase`, `allow_negative`, `negative_policy`, `int_transport` in a species record | Input | Model setup. |
+| `AL`, `AR`, `AL_lu`, `B`, `alpha` and `_`-prefixed species fields, `profiles`, `dynamic_functions` | Internal | Solver matrices and state that may change between releases. |
+
+### Exporting to xarray and pandas
+
+Install xarray with `pip install "porousmedialab[export]"`. Then run
+`ds = column.to_xarray()` to copy the stored arrays with dimensions
+`('x', 'time')`. Each variable has a `kind` attribute (`species`,
+`diagnostic` or `rate`) and applicable declared `units`. Rates also have
+their registered `expression`. The dataset attributes hold constants and
+declared units. After reconstruction, `ds['O2'].diff('time') / column.dt`
+matches the reconstructed species rates and labels them by interval end.
+
+`column.to_dataframe('O2', x=[2.0, 5.0], time=1.0)` returns concentrations
+in columns `time, x, species, value`. Each requested depth or time selects
+the nearest grid node. Ties go to the lower coordinate, and the table shows
+the coordinates used. Values up to half an end step past the grid select
+the end node. Values farther away raise `ValueError`. Use `x` and `time`
+to limit the size of the table for large runs.
+
+For xarray export, give species, diagnostics and rates distinct names that
+differ from the model's coordinates. The names `units_length`, `units_time`
+and `units_concentration` are reserved for dataset attributes.
+Both exports require history. For a streaming column, use `column.state`.
+
 ## Plotting Methods
 
 Axes and colorbars show declared units where all required units are available.
@@ -619,6 +650,10 @@ zero at a zero-flux boundary. With kinetic reactions the difference is
 proportional to `dt/dx`, so reduce the time step together with `dx`.
 
 ## Saving and Loading Profiles
+
+After `column.save_results_in_hdf5()`, `to_xarray()` contains the same stored
+times, species concentrations and reconstructed rates as the HDF5 file for
+those variables.
 
 Save final profiles for restart:
 ```python
