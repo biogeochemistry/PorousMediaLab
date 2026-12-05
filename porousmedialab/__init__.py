@@ -7,18 +7,22 @@ try:
     __version__ = _version('porousmedialab')
 except _PackageNotFoundError:
     # Keep the source-tree fallback in sync with pyproject.toml.
-    __version__ = '4.20.0'
+    __version__ = '4.21.0'
 
-__all__ = ['Batch', 'Calibrator', 'Column', 'ExpressionError', 'Fixed', 'Flux', 'MassBalance',
+__all__ = ['Batch', 'CalibrationWarning', 'Calibrator', 'Column', 'ExpressionError', 'Fixed', 'Flux', 'MassBalance',
            'NegativeConcentrationError', 'NoFlux', 'NumericalCheck', 'NumericalInstabilityError',
-           'NumericalStabilityWarning', 'ReactionStepWarning', 'StepReport', 'StepState',
+           'NumericalStabilityWarning', 'ParameterSensitivity', 'ParameterUncertainty',
+           'ReactionStepWarning', 'StepReport', 'StepState',
            'TotalFlux', 'TransportStabilityWarning', 'UnusedNameWarning', '__version__']
 _EXPORT_MODULES = {
-    'Batch': '.batch', 'Calibrator': '.calibrator', 'Column': '.column',
+    'Batch': '.batch', 'CalibrationWarning': '.calibrator',
+    'Calibrator': '.calibrator', 'Column': '.column',
     'ExpressionError': '.expressions', 'Fixed': '.boundary', 'Flux': '.boundary',
     'MassBalance': '.diagnostics', 'NegativeConcentrationError': '.lab', 'NoFlux': '.boundary',
     'NumericalCheck': '.diagnostics', 'NumericalInstabilityError': '.lab',
-    'NumericalStabilityWarning': '.desolver', 'ReactionStepWarning': '.desolver',
+    'NumericalStabilityWarning': '.desolver',
+    'ParameterSensitivity': '.calibrator', 'ParameterUncertainty': '.calibrator',
+    'ReactionStepWarning': '.desolver',
     'StepReport': '.lab', 'StepState': '.lab', 'TotalFlux': '.boundary', 'TransportStabilityWarning': '.desolver',
     'UnusedNameWarning': '.expressions',
 }

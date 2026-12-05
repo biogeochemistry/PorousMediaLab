@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.21.0] - 2026-12-05
+
+### Added
+- `Calibrator.run(method='least_squares')` fits sigma-weighted residuals with
+  `scipy.optimize.least_squares` within the `add_parameter` bounds. (#101)
+- `add_measurement(..., sigma=...)` weights residuals by measurement
+  uncertainty. (#101)
+- `Calibrator.uncertainty()` returns standard errors, confidence intervals,
+  covariance and correlations as `ParameterUncertainty`. A
+  `CalibrationWarning` names parameters the data cannot identify or that sit
+  at a bound. (#101)
+- `Calibrator.sensitivity()` returns normalized local sensitivities
+  `d ln y / d ln p` per measured series as `ParameterSensitivity`, with a bar
+  plot. (#101)
+
 ## [4.20.0] - 2026-12-05
 
 ### Added

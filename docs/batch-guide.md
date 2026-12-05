@@ -65,7 +65,8 @@ adaptive step control is important. The default `scipy` solver controls step
 size across all cells, so its trajectories can differ from separate runs
 within solver tolerances. `rk4` and `butcher5` apply the same fixed-step method
 elementwise. Plotting methods accept the zero-based `idx` (default `0`).
-For calibration, `add_measurement(..., depth=2)` selects cell 2.
+For calibration, `add_measurement(..., depth=2)` selects cell 2. See the
+[Calibration Guide](calibration-guide.md) for fitting and diagnostics.
 
 ## Adding Species
 
