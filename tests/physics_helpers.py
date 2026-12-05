@@ -19,6 +19,17 @@ def column_inventory(col):
     return integrate_profiles(species['concentration'], cell_widths(col) * species['theta'])
 
 
+def assert_balance_matches_column_history(column, name, report):
+    row = report[name]
+    flux = column.boundary_flux(name, slice(1, report.steps + 1))
+    start = column.inventory(name, 0)
+    end = column.inventory(name, report.steps)
+    assert np.float64(row.start).tobytes() == np.float64(start).tobytes()
+    assert np.float64(row.end).tobytes() == np.float64(end).tobytes()
+    assert row.top_flux == flux.top_flux.sum()
+    assert row.bottom_flux == flux.bottom_flux.sum()
+
+
 def freshwater_pks(celsius):
     """Freshwater dissociation exponents from MLS Interface Contract 3.5."""
     t = np.asarray(celsius) + 273.15

@@ -3,7 +3,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from difflib import get_close_matches
 from itertools import product
-from math import isfinite
+from math import inf, isfinite
 import warnings
 
 import numpy as np
@@ -12,6 +12,7 @@ from pathlib import Path
 
 import porousmedialab.desolver as desolver
 from porousmedialab import boundary, phase as phase_rates
+from porousmedialab.diagnostics import CheckItem, _flux_totals
 from porousmedialab.dotdict import DotDict
 from porousmedialab.lab import (Lab, NumericalInstabilityError, _is_zero_dcdt,
                                  _reaction_warning_stacklevel, build_regular_grid)
@@ -969,9 +970,8 @@ class Column(ColumnPlottingMixin, Lab):
         self._refresh_phase_factors()
         species.update(self._build_operator(element, species, species['D'], self.dt), B=None)
 
-    def _build_operator(self, name, species, D, width):
-        capacity, w = self._capacity(species), species['w']
-        top, bottom = kinds = self._bc_kinds(species)
+    def _transport_stencil(self, species, D, width, capacity, kinds):
+        w = species['w']
         arguments = (capacity, D, w, species['bc_top_type'], species['bc_bot_type'], width, self.dx)
         exchange, number = self._operator_exchange(species, capacity, kinds, width)
         lam, advection = species.get('_transport_scheme', _DEFAULT_TRANSPORT_SCHEME)
@@ -979,8 +979,17 @@ class Column(ColumnPlottingMixin, Lab):
             *arguments, self.N, exchange=exchange, lam=lam, advection=advection)
         diagnostics = desolver.transport_diagnostics(
             AL, AR, *arguments, exchange_number=number, time_weight=lam, advection=advection)
+        return AL, AR, beta, exchange, diagnostics
+
+    def _build_operator(self, name, species, D, width):
+        capacity, w = self._capacity(species), species['w']
+        top, bottom = kinds = self._bc_kinds(species)
+        AL, AR, beta, exchange, diagnostics = self._transport_stencil(
+            species, D, width, capacity, kinds)
+        lam, advection = diagnostics.time_weight, diagnostics.advection
         desolver._warn_if_unstable(
-            diagnostics, species=name, stacklevel=_reaction_warning_stacklevel() + 1)
+            diagnostics, species=name, stacklevel=_reaction_warning_stacklevel() + 1,
+            advice=self._transport_dx_advice(diagnostics))
         lu = desolver.factorize_transport_matrix(AL)
         coefs = desolver._boundary_budget_coefficients(capacity, D, w, self.dx, exchange=exchange, beta=beta)
         window = desolver._prepare_boundary_budget(
@@ -988,6 +997,71 @@ class Column(ColumnPlottingMixin, Lab):
         return dict(AL=AL, AR=AR, AL_lu=lu, _matrix_bc_kinds=kinds, _exchange=exchange,
                     _budget_coefs=coefs, _budget_window=window,
                     _scheme=(lam, advection), _upwind_mask=beta)
+
+    def _transport_dx_advice(self, diagnostics):
+        peclet = max(diagnostics.peclet, *diagnostics.boundary_peclet)
+        if diagnostics.anti_diffusive or (
+                diagnostics.advection == 'central' and peclet > desolver._PECLET_LIMIT):
+            dx_max = self.dx * 2 / peclet
+            return f" Suggested dx <= {dx_max:.4g} (current dx = {self.dx:.6g}), or advection='auto'."
+        return None
+
+    def _transport_check_items(self, dt):
+        for name, species in self.species.items():
+            if not species.get('int_transport'):
+                continue
+            if species.get('_water_flow'):
+                yield self._water_flow_check_item(name, species)
+            else:
+                yield from self._species_transport_check(name, species, dt)
+
+    def _water_flow_check_item(self, name, species):
+        try:
+            note = desolver._water_flow_diagnostics(
+                self.water_flow, species['D'], self._bc_kinds(species, cache=False), species['_advection'])
+            return CheckItem(name, 'water_flow', np.nan, np.nan, 'stability',
+                             note is None, None, None, note=note or '')
+        except Exception as error:
+            return CheckItem(name, 'water_flow', np.nan, np.nan, 'stability',
+                             None, None, None, note=f'{type(error).__name__}: {error}')
+
+    def _species_transport_check(self, name, species, dt):
+        lam, advection = species.get('_transport_scheme', _DEFAULT_TRANSPORT_SCHEME)
+        pe_kind = 'stability' if advection == 'central' else 'accuracy'
+        diffusion_limit = inf if lam == 1 else 1 / (2 * (1 - lam))
+        exchange_limit = inf if lam == 1 else 1 / (1 - lam)
+        has_exchange = '_exchange_alpha' in species
+        try:
+            *_, diag = self._transport_stencil(
+                species, species['D'], dt, self._capacity(species), self._bc_kinds(species, cache=False))
+            peclet = max(diag.peclet, *diag.boundary_peclet)
+            pe_item = CheckItem(name, 'peclet', peclet, 2.0, pe_kind,
+                                peclet <= desolver._PECLET_LIMIT,
+                                self.dx * 2 / peclet if peclet > 0 else None, None)
+            number, note = diag.exchange_number, ''
+        except Exception as error:
+            number, note = np.nan, f'{type(error).__name__}: {error}'
+            pe_item = CheckItem(name, 'peclet', np.nan, 2.0, pe_kind, None, None, None, note=note)
+        yield pe_item
+        yield self._transport_accuracy_item(name, species, dt, 'courant', 1.0, self.dx)
+        yield self._transport_accuracy_item(
+            name, species, dt, 'diffusion_number', diffusion_limit, self.dx ** 2)
+        if has_exchange:
+            max_dt = exchange_limit * dt / number if number > 0 and lam < 1 else None
+            yield CheckItem(name, 'exchange_number', number, exchange_limit, 'stability',
+                            None if note else number <= exchange_limit, None, max_dt, note=note)
+
+    @staticmethod
+    def _transport_accuracy_item(name, species, dt, quantity, limit, spacing):
+        try:
+            coefficient = species['D'] if quantity == 'diffusion_number' else np.abs(species['w'])
+            maximum = float(np.max(coefficient))
+            value = maximum * dt / spacing
+            max_dt = spacing * limit / maximum if maximum > 0 and isfinite(limit) else None
+            return CheckItem(name, quantity, value, limit, 'accuracy', value <= limit, None, max_dt)
+        except Exception as error:
+            return CheckItem(name, quantity, np.nan, limit, 'accuracy',
+                             None, None, None, note=f'{type(error).__name__}: {error}')
 
     @staticmethod
     def _operator_exchange(species, capacity, kinds, width):
@@ -1162,14 +1236,15 @@ class Column(ColumnPlottingMixin, Lab):
             self._check_boundary_negative(name, 1, top.value, top_value, bottom.value, bottom_value)
             self._apply_transport_boundary_change(name, 1, species, first=first)
 
-    def _bc_kinds(self, species):
+    def _bc_kinds(self, species, *, cache=True):
         key = (species['bc_top_type'], species['bc_bot_type'])
         cached = species.get('_bc_kinds')
         if cached is None or cached[0] != key:
             parser = (desolver._water_flow_bc_kinds if species.get('_water_flow')
                       else desolver._validate_bc_combination)
             cached = (key, parser(*key))
-            species['_bc_kinds'] = cached
+            if cache:
+                species['_bc_kinds'] = cached
         return cached[1]
 
     def _boundary_update(self, element, species, rhs, *, pin_step=0):
@@ -1253,7 +1328,8 @@ class Column(ColumnPlottingMixin, Lab):
             return
         _, rhs = self._boundary_update(element, species, True)
         if self.streaming and not np.isfinite(rhs).all():
-            raise NumericalInstabilityError("Numerical instability in the transport right-hand side.")
+            raise NumericalInstabilityError(
+                "Numerical instability in the transport right-hand side.", species=element)
         species['B'] = rhs
 
     @contextmanager
@@ -1334,8 +1410,6 @@ class Column(ColumnPlottingMixin, Lab):
         if self.water_flow is not None and not self._water_flow_locked and i >= 1:
             self._lock_water_flow()
         self._integrate_one_timestep(i)
-        if i >= 1:
-            self._record_boundary_window(i)
 
     def _plan_boundary_inputs(self, i, t0, t1):
         plans, exchanges = [], []
@@ -1424,16 +1498,25 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _stream_fluxes(self, names):
         windows = [self.species[name]['_boundary_pending'] for name in names]
-        if not all(map(isfinite, (amount for window in windows for amount in window))):
-            raise NumericalInstabilityError("Numerical instability in the transport boundary budget.")
+        for name, window in zip(names, windows):
+            if not all(map(isfinite, window)):
+                raise NumericalInstabilityError(
+                    "Numerical instability in the transport boundary budget.", species=name)
         return windows
 
     def _commit_stream_transport(self):
         self._record_boundary_window(1)
 
-    def _step_weights(self, names):
+    def _step_weights(self, names, level=0):
         volumes = desolver._control_volume_weights(self.N, self.dx)
-        return np.asarray([volumes * self._capacity(self.species[name]) for name in names]).reshape(len(names), self.N)
+        weights = []
+        for name in names:
+            species = self.species[name]
+            if species.get('_water_flow'):
+                weights.append(self.water_flow.volume * self.water_flow.storage[:, level])
+            else:
+                weights.append(volumes * self._capacity(species))
+        return np.asarray(weights).reshape(len(names), self.N)
 
     def _check_stream_width(self, width):
         if self.splitting == 'strang' and width / 2 == 0 and self._has_reactions():
@@ -1447,7 +1530,10 @@ class Column(ColumnPlottingMixin, Lab):
     def _integrate_one_timestep(self, i):
         if i < 2:
             self.pre_run_methods()
-        self._operators(i, first=(i == 1))
+        with self._record_history_step(i):
+            self._operators(i, first=(i == 1))
+            if i >= 1:
+                self._record_boundary_window(i)
 
     def _operators(self, i, first):
         factors = self.__dict__.get('_phase_factors')
@@ -1656,7 +1742,15 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _strang_step(self, i, first):
         """Use two half reaction steps around one full transport step."""
+        ledger = self._step_ledger
+        weighted_flow = ledger is not None and self.water_flow is not None
+        if weighted_flow:
+            weights = ledger.weights
+            with np.errstate(all='ignore'):
+                ledger.weights = self._step_weights(ledger.names, i - 1)
         self._half_reaction_step(i, initial=first)
+        if weighted_flow:
+            ledger.weights = weights
         first_half = [rate.copy() for rate in self._reaction_rate_columns(i)]
         with self._deferred_transport_rhs():
             transport = self._transport_stage if self.streaming else self.transport_integrate
@@ -1697,6 +1791,18 @@ class Column(ColumnPlottingMixin, Lab):
     def _validate_gas_water_ratio(self, ratio):
         raise ValueError("gas_water_ratio applies to Batch; Column takes the "
                          "phase volume fractions from species theta")
+
+    _balance_units = 'amount per bulk area (concentration x length)'
+
+    def _balance_inventory(self, name, index):
+        if self.streaming:
+            return float(self._step_weights((name,))[0] @ self.profiles[name])
+        return float(self.inventory(name, index))
+
+    def _balance_fluxes(self, name, steps):
+        slots = slice(1, steps + 1)
+        flux = self.boundary_flux(name, slots)
+        return _flux_totals(flux.top_flux, flux.bottom_flux, self.nonlocal_exchange(name, slots))
 
     def inventory(self, elem, idx=slice(None)):
         """Return the areal amount at the selected stored times.

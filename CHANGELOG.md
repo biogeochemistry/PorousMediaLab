@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.16.0] - 2026-12-05
+
+### Added
+- `check()` reports transport guidelines and explicit reaction stability
+  limits for the initial or committed state. (#93)
+- `mass_balance()` reports inventories and discrete transport, reaction,
+  clamp and equilibrium exchanges for completed steps. (#93)
+
+### Changed
+- Column transport warnings suggest a grid spacing for excessive Peclet
+  numbers. History solves warn when the explicit reaction check fails. (#93)
+- `NumericalInstabilityError` exposes the failure location, time and estimated
+  stability limits when available. (#93)
+
 ## [4.15.0] - 2026-12-05
 
 ### Added

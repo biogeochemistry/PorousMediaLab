@@ -82,7 +82,15 @@ class BoundaryConditionType(enum.Enum):
     DANCKWERTS = 'danckwerts'
 
 
-class TransportStabilityWarning(UserWarning):
+class NumericalStabilityWarning(UserWarning):
+    """A discretization can leave its numerical stability region."""
+
+
+class ReactionStepWarning(NumericalStabilityWarning):
+    """An explicit reaction step exceeds the estimated stability region."""
+
+
+class TransportStabilityWarning(NumericalStabilityWarning):
     """Transport can lose implicit positivity or exhibit boundary growth."""
 
 
@@ -268,7 +276,7 @@ def _is_transport_m_matrix(AL, coupling_tol):
     return bool(np.isfinite(pivot) and pivot > 0)
 
 
-def _warn_if_unstable(diagnostics, species=None, stacklevel=3):
+def _warn_if_unstable(diagnostics, species=None, stacklevel=3, *, advice=None):
     message = diagnostics.message(species)
     lam, number = diagnostics.time_weight, diagnostics.exchange_number
     explicit = 1 - lam
@@ -279,7 +287,7 @@ def _warn_if_unstable(diagnostics, species=None, stacklevel=3):
             f"{scheme} changes the sign of C - C0; reduce dt or use time_weight=1.0")
         message = f"{message} {exchange_message}" if message else exchange_message
     if message is not None:
-        warnings.warn(message, TransportStabilityWarning, stacklevel=stacklevel)
+        warnings.warn(message + (advice or ""), TransportStabilityWarning, stacklevel=stacklevel)
 
 
 # Case-insensitive boundary-condition strings and their canonical kinds.

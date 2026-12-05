@@ -2,13 +2,13 @@
 """
 
 from collections import ChainMap
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from inspect import currentframe
 import keyword
-from math import isfinite, isnan
+from math import inf, isfinite, isnan
 from numbers import Real
 import time
 from types import MappingProxyType
@@ -19,6 +19,10 @@ import numpy as np
 import porousmedialab.desolver as desolver
 import porousmedialab.equilibriumsolver as equilibriumsolver
 import porousmedialab.phcalc as phcalc
+from porousmedialab.diagnostics import (
+    CheckItem, MassBalance, NumericalCheck, _REAL_AXIS_LIMIT, _STABILITY_TOL,
+    _flux_totals, _limits, _species_balance, first_exit, stability_function,
+)
 from porousmedialab.dotdict import DotDict
 import porousmedialab.saver as saver
 from porousmedialab import phase, reaction_backend, reaction_ir, rosenbrock
@@ -49,6 +53,16 @@ def _reaction_warning_stacklevel():
 
 class NumericalInstabilityError(RuntimeError):
     """Raised when a simulation hits a floating point instability."""
+
+    def __init__(self, message, *, species=None, node=None, x=None, value=None,
+                 time_index=None, time=None, dx_max=None, dt_max=None):
+        super().__init__(message)
+        self.species, self.node, self.x, self.value = species, node, x, value
+        self.time_index, self.time = time_index, time
+        self.dx_max, self.dt_max = dx_max, dt_max
+
+    def __reduce__(self):
+        return type(self), (str(self),), self.__dict__
 
 
 class NegativeConcentrationError(ValueError):
@@ -245,13 +259,18 @@ def _reported_amounts(names, values):
     return MappingProxyType(amounts)
 
 
+_BALANCE_SOURCES = ('reaction_amounts', 'clamp_amounts', 'henry_amounts', 'acid_base_amounts')
+_ZERO_FLUX_TOTALS = (0.0,) * 5
+
+
 class _StepLedger:
-    def __init__(self, names, profiles, N, weights):
+    def __init__(self, names, N, weights, profiles=None):
         self.names = names
         self.weights = weights
         self.rows = {name: row for row, name in enumerate(names)}
-        self.initial = self.inventory(profiles, N)
-        shape = self.initial.shape
+        shape = (len(names), N) if weights is None else (len(names),)
+        if profiles is not None:
+            self.initial = self.inventory(profiles, N)
         self.reaction_amounts = np.zeros(shape)
         self.clamp_amounts = np.zeros(shape)
         self.henry_amounts = np.zeros(shape)
@@ -259,9 +278,8 @@ class _StepLedger:
 
     def inventory(self, profiles, N):
         rows = np.asarray([profiles[name] for name in self.names]).reshape(len(self.names), N)
-        if self.weights is None:
-            return rows
-        return np.einsum('ij,ij->i', self.weights, rows)
+        with np.errstate(all='ignore'):
+            return self._reduce(rows)
 
     def reaction(self, names, initial, raw, result):
         # The generated states are appended after the registered species.
@@ -271,17 +289,19 @@ class _StepLedger:
             initial, raw, result = initial[order], raw[order], result[order]
         else:
             initial, raw, result = initial[:count], raw[:count], result[:count]
-        self.reaction_amounts += self._reduce(raw - initial)
-        self.clamp_amounts += self._reduce(result - raw)
+        with np.errstate(all='ignore'):
+            self.reaction_amounts += self._reduce(raw - initial)
+            self.clamp_amounts += self._reduce(result - raw)
 
     def equilibrium(self, label, model, i, projected):
         amounts = getattr(self, label)
-        for name, result in projected.items():
-            row = self.rows.get(name)
-            if row is not None:
-                current = model.species[name]['concentration'][:, i]
-                change = result - current
-                amounts[row] += change if self.weights is None else self.weights[row] @ change
+        with np.errstate(all='ignore'):
+            for name, result in projected.items():
+                row = self.rows.get(name)
+                if row is not None:
+                    current = model.species[name]['concentration'][:, i]
+                    change = result - current
+                    amounts[row] += change if self.weights is None else self.weights[row] @ change
 
     def _reduce(self, rows):
         if self.weights is None:
@@ -382,6 +402,7 @@ class Lab:
     _stream_initializing = False
     _step_active = False
     _step_ledger = None
+    _run_ledger = None
     _step_index = 0
     _last_step_width = 0.0
 
@@ -645,6 +666,7 @@ class Lab:
             self._import_profiles(state)
         else:
             raise TypeError("state must be a StepState or a mapping of species profiles")
+        self._run_ledger = None
 
     @contextmanager
     def _stream_transaction(self):
@@ -832,25 +854,35 @@ class Lab:
 
     def _run_stream_step(self, t0, t1, width):
         nominal = self.dt
-        with self._stream_transaction() as saved:
-            self._step_active = True
-            try:
-                self.time[:] = t0, t1
-                self.dt = width
-                self._reaction_solver_stats = self._clamp_tally = None
-                self._prepare_stream_inputs(t0, t1)
+        location = None
+        try:
+            with self._stream_transaction() as saved:
+                self._step_active = True
                 try:
-                    with np.errstate(invalid='raise'):
-                        report = self._advance_stream_step(t0, width)
-                    self._commit_stream_step(saved, report)
-                    return report
-                except FloatingPointError as error:
-                    raise NumericalInstabilityError(
-                        "Numerical instability. Adjust dt and dx manually.") from error
-            finally:
-                self.dt = nominal
-                self._step_active = False
-                self._step_ledger = None
+                    self.time[:] = t0, t1
+                    self.dt = width
+                    self._reaction_solver_stats = self._clamp_tally = None
+                    self._prepare_stream_inputs(t0, t1)
+                    try:
+                        with np.errstate(invalid='raise'):
+                            report = self._advance_stream_step(t0, width)
+                        self._commit_stream_step(saved, report)
+                        return report
+                    except FloatingPointError:
+                        location = self._instability_context()
+                        raise
+                finally:
+                    self.dt = nominal
+                    self._step_active = False
+                    self._step_ledger = None
+        except FloatingPointError as error:
+            if location is None:
+                raise
+            try:
+                check = self.check(dt=width)
+            except Exception:
+                check = None
+            raise self._instability_error(location, self.step_index + 1, t1, check) from error
 
     def _prepare_stream_inputs(self, t0, t1):
         pass
@@ -858,7 +890,7 @@ class Lab:
     def _advance_stream_step(self, t0, width):
         first = not self._stream_started
         names = self._physical_species()
-        self._step_ledger = _StepLedger(names, self.profiles, self.N, self._step_weights(names))
+        self._step_ledger = _StepLedger(names, self.N, self._step_weights(names), self.profiles)
         for name, profile in self.profiles.items():
             self.species[name]['concentration'][:, 0] = profile
         if first:
@@ -882,6 +914,28 @@ class Lab:
         tally = self._clamp_tally
         self._clamp_tally = _merge_clamp_counts(
             saved.clamp_counts, None if tally is None else tally.snapshot())
+        self._accumulate_stream_balance(report)
+
+    def _accumulate_stream_balance(self, report):
+        previous = self._run_ledger
+        totals = {} if previous is None else previous['species']
+        species = {}
+        with np.errstate(all='ignore'):
+            for name, start in report.inventory_start.items():
+                end = report.inventory_end[name]
+                flux = _flux_totals(report.top_flux[name], report.bottom_flux[name], report.nonlocal_[name])
+                sources = tuple(getattr(report, term)[name] for term in _BALANCE_SOURCES)
+                if name in totals:
+                    start, _, old_flux, old_sources = totals[name]
+                    flux = tuple(a + b for a, b in zip(old_flux, flux))
+                    sources = tuple(a + b for a, b in zip(old_sources, sources))
+                species[name] = start, end, flux, sources
+        self._run_ledger = {
+            'steps': 1 if previous is None else previous['steps'] + 1,
+            't_start': report.t0 if previous is None else previous['t_start'],
+            't_end': report.t1,
+            'species': species,
+        }
 
     def _check_stream_width(self, width):
         pass
@@ -892,7 +946,7 @@ class Lab:
     def _commit_stream_transport(self):
         pass
 
-    def _step_weights(self, names):
+    def _step_weights(self, names, level=0):
         return None
 
     def _stream_fluxes(self, names):
@@ -1236,6 +1290,253 @@ class Lab:
 
         saver.save_dict_to_hdf5(results, filename)
 
+    @contextmanager
+    def _record_history_step(self, i):
+        names = self._physical_species()
+        with np.errstate(all='ignore'):
+            ledger = _StepLedger(names, self.N, self._step_weights(names, i))
+        self._step_ledger = ledger
+        try:
+            yield
+        finally:
+            self._step_ledger = None
+
+        run = self._run_ledger
+        if run is None:
+            run = self._run_ledger = {'steps': 0, 'contiguous': True, 'sources': {}}
+        if i != run['steps'] + 1:
+            run['contiguous'] = False
+        if run['contiguous']:
+            self._accumulate_history_balance(run['sources'], ledger)
+            run['steps'] = i
+
+    @staticmethod
+    def _accumulate_history_balance(totals, ledger):
+        amounts = tuple(getattr(ledger, term) for term in _BALANCE_SOURCES)
+        with np.errstate(all='ignore'):
+            for name, *sources in zip(ledger.names, *amounts):
+                if name in totals:
+                    sources = tuple(a + b for a, b in zip(totals[name], sources))
+                totals[name] = sources
+
+    def mass_balance(self, species: str | Iterable[str] | None = None) -> MassBalance:
+        """Report inventory and discrete exchanges since the last reset or state import.
+
+        Boundary and nonlocal terms are outward-positive. Reaction, clamp and
+        equilibrium terms are positive when they add to a species inventory.
+        """
+        names = self._balance_names(species)
+        with np.errstate(all='ignore'):
+            if self.streaming:
+                t_start, t_end, steps, balances = self._stream_balances(names)
+            else:
+                t_start, t_end, steps, balances = self._history_balances(names)
+        return MassBalance(t_start, t_end, steps, self._balance_units, MappingProxyType(balances))
+
+    _balance_units = 'concentration'
+
+    def _balance_names(self, species):
+        physical = self._physical_species()
+        if species is None:
+            return physical
+        requested = {species} if isinstance(species, str) else set(species)
+        for name in requested:
+            if name in self._generated_stream_names():
+                raise ValueError(f"{name!r} is a generated species")
+            if name not in self.species:
+                raise KeyError(name)
+        return tuple(name for name in physical if name in requested)
+
+    def _stream_balances(self, names):
+        run = self._run_ledger
+        if run is not None:
+            balances = {name: _species_balance(name, *run['species'][name]) for name in names}
+            return run['t_start'], run['t_end'], run['steps'], balances
+        balances = {}
+        for name in names:
+            start = self._balance_inventory(name, 0)
+            balances[name] = _species_balance(
+                name, start, start, _ZERO_FLUX_TOTALS, (np.zeros_like(start),) * 4)
+        return self.current_time, self.current_time, 0, balances
+
+    def _history_balances(self, names):
+        run = self._run_ledger
+        if run is not None and not run['contiguous']:
+            raise RuntimeError("mass_balance() needs steps 1..k run in order since the last reset(); "
+                               "call reset() or solve()")
+        steps = run['steps'] if run is not None else 0
+        totals = run['sources'] if run is not None else {}
+        balances = {}
+        for name in names:
+            start = self._balance_inventory(name, 0)
+            end = self._balance_inventory(name, steps)
+            flux = self._balance_fluxes(name, steps)
+            sources = totals.get(name, (np.zeros_like(start),) * 4)
+            balances[name] = _species_balance(name, start, end, flux, sources)
+        return float(self.time[0]), float(self.time[steps]), steps, balances
+
+    def _balance_inventory(self, name, index):
+        if self.streaming:
+            return self.profiles[name]
+        return self.species[name]['concentration'][:, index]
+
+    def _balance_fluxes(self, name, steps):
+        return _ZERO_FLUX_TOTALS
+
+    def check(self, *, dt: float | None = None) -> NumericalCheck:
+        """Estimate transport and explicit reaction limits without changing the model.
+
+        History models use the initial concentrations. Streaming models use
+        the last committed state. The reaction estimate is local to that state.
+        """
+        try:
+            dt = _positive_finite(self.dt if dt is None else dt, 'dt')
+        except ValueError:
+            raise ValueError("dt must be a positive finite number") from None
+        with warnings.catch_warnings(record=True), np.errstate(all='ignore'):
+            warnings.simplefilter('always')
+            items = tuple(self._transport_check_items(dt))
+            reaction = self._reaction_check_item(dt)
+        if reaction is not None:
+            items += (reaction,)
+        return NumericalCheck(dt, getattr(self, 'dx', None), items,
+                              self._check_limit(items, 'dx_max'),
+                              self._check_limit(items, 'dt_max'))
+
+    @staticmethod
+    def _check_limit(items, attribute):
+        return min((value for item in items if item.kind == 'stability'
+                    if (value := getattr(item, attribute)) is not None), default=inf)
+
+    def _transport_check_items(self, dt):
+        return ()
+
+    def _reaction_check_item(self, dt):
+        method = self.ode_method
+        if method not in _REAL_AXIS_LIMIT:
+            return None
+        limit = _REAL_AXIS_LIMIT[method]
+        try:
+            if all(_is_zero_dcdt(expr) for expr in self.dcdt.values()):
+                return None
+            names, jacobian = self._check_jacobian()
+            eigenvalues, vectors = np.linalg.eig(jacobian)
+            factor = 2 if getattr(self, 'splitting', None) == 'strang' else 1
+            return self._reaction_eigenvalue_item(dt, factor, names, eigenvalues, vectors)
+        except Exception as error:
+            return CheckItem(None, 'reaction_step', np.nan, limit, 'stability',
+                             None, None, None, note=f'{type(error).__name__}: {error}')
+
+    def _check_jacobian(self):
+        snapshot = self._reaction_setup_snapshot()
+        dcdt = snapshot._reaction_dcdt()
+        constants = snapshot._expression_constants()
+        functions = desolver._ordered_functions(snapshot._expression_functions())
+        # Newly generated species exist only on the snapshot. For existing
+        # species, keep the same initial or committed slot used by the model.
+        if self.streaming:
+            profiles = {**snapshot.profiles, **self.profiles}
+        else:
+            profiles = {name: self.species.get(name, species)['concentration'][:, 0]
+                        for name, species in snapshot.species.items()}
+        names = [name for name in snapshot.species if name in dcdt]
+        size = len(names)
+
+        def evaluate(concentrations):
+            increments, _ = desolver._k_loop(concentrations, snapshot.rates, dcdt, constants,
+                                             1.0, snapshot.non_negative_rates, functions)
+            return np.column_stack([np.broadcast_to(increments[name], (self.N,)) for name in names])
+
+        base = evaluate(profiles)
+        jacobian = np.empty((self.N, size, size))
+        epsilon = np.sqrt(np.finfo(float).eps)
+        for column, name in enumerate(names):
+            old = profiles[name]
+            delta = epsilon * np.maximum(np.abs(old), self.atol)
+            perturbed = dict(profiles)
+            perturbed[name] = old + delta
+            jacobian[:, :, column] = (evaluate(perturbed) - base) / delta[:, None]
+        return names, jacobian
+
+    def _reaction_eigenvalue_item(self, dt, factor, names, eigenvalues, vectors):
+        method = self.ode_method
+        limit = _REAL_AXIS_LIMIT[method]
+        modes = np.where(eigenvalues.real <= 0, eigenvalues, 0)
+        magnitudes = np.abs(modes)
+        node, mode = np.unravel_index(magnitudes.argmax(), magnitudes.shape)
+        fastest = magnitudes[node, mode]
+        if fastest == 0:
+            return CheckItem(None, 'reaction_step', 0.0, limit, 'stability', True, None, None)
+
+        # Conjugate rays have the same stability boundary. Only scan each
+        # direction once, and use the analytic bound for negative real modes.
+        active = magnitudes > 0
+        directions = modes[active] / magnitudes[active]
+        directions = directions.real + 1j * np.abs(directions.imag)
+        unique, inverse = np.unique(directions, return_inverse=True)
+        radii = np.array([first_exit(method, ray) for ray in unique])
+        dt_max = factor * np.min(radii[inverse] / magnitudes[active])
+        h = dt / factor
+        amplification = np.abs(stability_function(method, h * modes[active]))
+        dominant = names[np.argmax(np.abs(vectors[node, :, mode]))]
+        return CheckItem(dominant, 'reaction_step', float(h * fastest), limit, 'stability',
+                         bool(np.all(amplification <= 1 + _STABILITY_TOL)),
+                         None, float(dt_max), int(node))
+
+    def _solve_check(self):
+        return self.check(dt=self.dt)
+
+    def _warn_reaction_step(self, report):
+        item = next((item for item in report.failed() if item.quantity == 'reaction_step'), None)
+        if item is None:
+            return
+        method = self.ode_method
+        criterion = (f'exceeds the {method} limit {item.limit:.4g}' if item.value > item.limit
+                     else f'lies outside the {method} stability region for the reaction modes')
+        warnings.warn(
+            f"Explicit {method!r} reaction step is unstable at node {item.node} "
+            f"(species {item.species!r}): h*|lambda| = {item.value:.4g} {criterion}. "
+            f"Use dt <= {item.dt_max:.4g} or ode_method='batched_stiff'.",
+            desolver.ReactionStepWarning, stacklevel=_reaction_warning_stacklevel())
+
+    def _instability_context(self):
+        largest = -1.0
+        location = {}
+        for name in self._physical_species():
+            values = self.profiles[name]
+            bad = np.flatnonzero(~np.isfinite(values))
+            if bad.size:
+                return dict(species=name, node=int(bad[0]), value=float(values[bad[0]]))
+            magnitude = np.abs(values)
+            node = int(magnitude.argmax())
+            if magnitude[node] > largest:
+                largest = magnitude[node]
+                location = dict(species=name, node=node, value=float(values[node]))
+        return location
+
+    def _instability_error(self, location, index, time, report):
+        node = location.get('node')
+        grid = getattr(self, 'x', None)
+        x = float(grid[node]) if grid is not None and node is not None else None
+        message = f"Numerical instability at time index {index} (t = {time:.4g})."
+        if node is not None:
+            where = f"node {node} (x = {x:.4g})" if x is not None else f"cell {node}"
+            value = location['value']
+            result = f"reached {value:.4g}" if isfinite(value) else "became non-finite"
+            message = (f"Numerical instability at time index {index} (t = {time:.4g}): "
+                       f"species {location['species']!r} {result} at {where}.")
+        dx_max, dt_max = (report.dx_max, report.dt_max) if report is not None else (None, None)
+        advice = _limits(dx_max, dt_max)
+        message += " Adjust dt and dx manually"
+        if advice:
+            message += f"; check() suggests {', '.join(advice)}."
+        elif report is not None:
+            message += "; check() finds no violated stability limit at the initial state, so reduce dt."
+        else:
+            message += "."
+        return NumericalInstabilityError(message, **location, x=x, time_index=index,
+                                         time=time, dx_max=dx_max, dt_max=dt_max)
+
     def solve(self, verbose=True):
         """ solves coupled PDEs
 
@@ -1246,6 +1547,8 @@ class Lab:
 
         self._require_history("solve")
         self.reset()
+        report = self._solve_check()
+        self._warn_reaction_step(report)
         self._history_input_errors = []
         try:
             with np.errstate(invalid='raise'):
@@ -1256,9 +1559,8 @@ class Lab:
         except FloatingPointError as inst:
             if any(inst is error for error in self._history_input_errors):
                 raise
-            raise NumericalInstabilityError(
-                "Numerical instability. Adjust dt and dx manually."
-            ) from inst
+            raise self._instability_error(
+                self._instability_context(), i, float(self.time[i]), report) from inst
         finally:
             del self._history_input_errors
             # TIME is internal to the solve. Batch.reconstruct_rates rebuilds it.
@@ -2150,6 +2452,7 @@ class Lab:
 
     def reset(self):
         """Restore the initial profiles and per-step rate arrays."""
+        self._run_ledger = None
         self._reaction_solver_stats = None
         self._clamp_tally = None
         self._acid_base_ready = False

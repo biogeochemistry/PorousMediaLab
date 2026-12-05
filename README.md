@@ -114,6 +114,12 @@ parent with no concurrent Numba compilation.
 - Run tests: ```poetry run pytest```
 - Activate the virtual environment: ```eval $(poetry env activate)``` (or run ```poetry env activate``` to print the activation command for your shell)
 
+## Checking a model before and after a run
+
+Use `model.check()` to inspect transport and explicit reaction limits before
+solving. After a run, `model.mass_balance()` shows whether the recorded
+exchanges account for the change in each species inventory.
+
 ## Development Commands (Makefile)
 
 The project includes a Makefile for common tasks:

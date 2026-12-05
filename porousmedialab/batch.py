@@ -111,7 +111,8 @@ class Batch(BatchPlottingMixin, Lab):
         if self.N > 1:
             for name, profile in self.profiles.items():
                 if not np.isfinite(profile).all():
-                    raise NumericalInstabilityError(f"{name!r} has a non-finite initial concentration.")
+                    raise NumericalInstabilityError(
+                        f"{name!r} has a non-finite initial concentration.", species=name)
         super().pre_run_methods()
 
     def integrate_one_timestep(self, i):
@@ -123,7 +124,8 @@ class Batch(BatchPlottingMixin, Lab):
         self._require_history("integrate_one_timestep")
         if i == 1:
             self.pre_run_methods()
-        self._operators(i, first=(i == 1))
+        with self._record_history_step(i):
+            self._operators(i, first=(i == 1))
 
     def _operators(self, i, first):
         if self.ode_method == 'scipy':

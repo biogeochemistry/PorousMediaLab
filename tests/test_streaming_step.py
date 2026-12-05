@@ -249,6 +249,7 @@ def test_step_failure_rolls_back_every_stage(monkeypatch, stage):
         model.step(H)
         control.step(H)
     snapshot = model.get_state()
+    balance = model.mass_balance()
     bindings = {name: id(a) for name, a in model._acid_base_bindings.items()}
     interrupted = stage == 'interrupt'
     owner = _StepLedger if stage in ('report', 'interrupt') else model
@@ -269,7 +270,11 @@ def test_step_failure_rolls_back_every_stage(monkeypatch, stage):
             model.step(H / 2)
     if not interrupted:
         assert isinstance(error.value.__cause__, FloatingPointError)
+        assert error.value.time_index == snapshot.step_index + 1
+        assert error.value.time == snapshot.current_time + H / 2
+        assert error.value.x == model.x[error.value.node]
     assert_bits(model.get_state(), snapshot)
+    assert_bits(model.mass_balance(), balance)
     assert model.dt == H
     assert model.A.B is None
     assert {name: id(a) for name, a in model._acid_base_bindings.items()} == bindings
