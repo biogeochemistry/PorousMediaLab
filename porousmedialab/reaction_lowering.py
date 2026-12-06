@@ -7,10 +7,10 @@ import operator
 
 import numpy as np
 
-from porousmedialab import reaction_ir as ir
+from porousmedialab import _ros3_sparse, reaction_ir as ir
 
 
-_SCHEMA = '1'
+_SCHEMA = '2'
 _PREDICATES = ir._PREDICATES
 _COMPARE = frozenset(ir._COMPARE.values())
 _BITWISE = _PREDICATES - _COMPARE
@@ -52,6 +52,7 @@ class Lowering:
     nodes: tuple
     float_required: frozenset
     bool_required: frozenset
+    stage_plan: _ros3_sparse.Symbolic | None = None
 
     def params(self, constants, size):
         """Pack all nodes' live values and guard flags in species-major order."""
@@ -393,4 +394,9 @@ def lower(program, species=None):
     source = emitter.kernel(rhs, None) + '\n\n' + emitter.kernel(rhs, entries) + '\n'
     key = sha256(f'{_SCHEMA}\n{source}'.encode()).hexdigest()
     float_required = _float_requirements(nodes, variant, reachable, frontier, integer_nodes)
-    return Lowering(key, source, frontier, hoist, names, nodes, float_required, bool_required)
+    stage_plan = _sparse_topology(len(rhs), entries)
+    return Lowering(key, source, frontier, hoist, names, nodes, float_required, bool_required, stage_plan)
+
+
+def _sparse_topology(size, entries):
+    return _ros3_sparse.symbolic(size, ((i, j) for i, j, _, _ in entries))

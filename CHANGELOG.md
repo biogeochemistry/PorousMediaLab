@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.22.1] - 2026-12-06
+
+### Changed
+- The compiled ROS3 backend uses guarded static sparse LU for supported
+  topologies. The Vansjø workload runs about 3.3 times as fast. If a check fails,
+  the backend recomputes the attempt with dense partial-pivoting LU. Work
+  counters include the repeated work, and compiled kernels use cache schema 2.
+  (#139)
+
 ## [4.22.0] - 2026-12-05
 
 ### Added

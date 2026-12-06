@@ -749,14 +749,29 @@ def _sediment(name):
     return model
 
 
-def test_t7_sediment_matches_numpy(native):
+@pytest.fixture
+def sparse_dispatches(monkeypatch):
+    dispatcher = backend._dispatcher
+    used = []
+
+    def record(*args):
+        run = dispatcher(*args)
+        used.append('_sparse_factor' in run.py_func.__globals__)
+        return run
+
+    monkeypatch.setattr(backend, '_dispatcher', record)
+    return used
+
+
+def test_t7_sediment_matches_numpy(native, sparse_dispatches):
     reference, compiled = _sediment('numpy'), _sediment('compiled')
+    assert sparse_dispatches and all(sparse_dispatches)
     _assert_engine(compiled.reaction_solver_stats)
     _parity({k: v.concentration for k, v in compiled.species.items()},
             {k: v.concentration for k, v in reference.species.items()})
 
 
-def test_t7_sediment_streaming_reaction_amounts_match_numpy(native):
+def test_t7_sediment_streaming_reaction_amounts_match_numpy(native, sparse_dispatches):
     models = [build_case('sediment', 1, 'batched_stiff',
                          column_class=partial(Column, streaming=True, reaction_backend=name))
               for name in ('compiled', 'numpy')]
@@ -766,6 +781,7 @@ def test_t7_sediment_streaming_reaction_amounts_match_numpy(native):
         _assert_engine(actual.reaction_solver_stats)
         _parity(compiled.state, reference.state)
         _amount_parity(actual.reaction_amounts, expected.reaction_amounts)
+    assert sparse_dispatches and all(sparse_dispatches)
 
 
 @pytest.mark.parametrize('name', ['vansjo', 'vansjo-fixed', 'mls'])
@@ -806,6 +822,11 @@ def _trajectory_digest(threads):
 
 def test_t8_determinism_in_fresh_processes_and_disk_cache(native, tmp_path):
     env = os.environ | {'NUMBA_CACHE_DIR': str(tmp_path), 'NUMBA_DEBUG_CACHE': '1'}
+    cache = tmp_path / 'porousmedialab'
+    old_schema = cache / '1'
+    old_schema.mkdir(parents=True)
+    legacy = old_schema / 'pml_ros3_legacy.py'
+    legacy.write_text("raise AssertionError('schema-1 module loaded')\n")
     results = []
     for threads in (1, 4, 1, 4):
         command = f'from tests.test_reaction_backend import _trajectory_digest; print(_trajectory_digest({threads}))'
@@ -818,7 +839,8 @@ def test_t8_determinism_in_fresh_processes_and_disk_cache(native, tmp_path):
         hits = [line for line in output.splitlines()
                 if '[cache] data loaded' in line and f'.integrate_{mode}-' in line]
         assert len(hits) == 2, output
-    assert len(list(tmp_path.glob('porousmedialab/*/pml_ros3_*.py'))) == 2
+    assert len(list((cache / '2').glob('pml_ros3_*.py'))) == 2
+    assert list(old_schema.iterdir()) == [legacy]
 
 
 def test_general_power_disk_cache_reloads_in_fresh_process(native, tmp_path):
@@ -1372,7 +1394,9 @@ def test_t10_rejection_cap_applies_to_a_barely_rejected_attempt(native):
         _raw_integration(model, np.ones((1, model.N)), native_route=True)
 
 
-def test_t11_closed_network_conserves_elements(native):
+@pytest.mark.parametrize('mode', ['auto', 'sparse'])
+def test_t11_closed_network_conserves_elements(native, monkeypatch, mode):
+    monkeypatch.setattr(backend, '_STAGE_LU', mode)
     model = _batch('-r1', rtol=1e-7, atol=1e-10)
     for name in ('B', 'C', 'D', 'E'):
         model.add_species(name, 1.0)

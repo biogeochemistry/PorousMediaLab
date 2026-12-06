@@ -62,6 +62,17 @@ emits a `ReactionBackendWarning`, a subclass of `ReactionFallbackWarning`.
 last ROS3 engine, and `last_backend_fallback` records why the compiled backend
 was bypassed, when applicable. See [Optional compiled backend](batch-guide.md#optional-compiled-backend).
 
+For supported reaction topologies the compiled backend solves the ROS3 stage
+systems with a static sparse LU. Every sparse solve is checked. If a check
+fails, that attempt is recomputed with dense partial-pivoting LU at the same
+step size. A recomputed attempt counts as one node attempt. `lu_node_factors`
+counts the factorizations performed by both passes, and `rhs_calls` and
+`rhs_node_evals` count their right-hand side evaluations. When every attempted
+stage matrix has a finite maximum absolute row sum,
+`lu_node_factors - node_attempts` is the number of recomputed attempts.
+The first compiled call per reaction topology can take tens of seconds, and
+the result is cached on disk.
+
 ## Declaring units and converting inputs
 
 The solver uses the numbers you supply. Declare units to label plots and

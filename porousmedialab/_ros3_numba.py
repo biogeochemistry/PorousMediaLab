@@ -218,6 +218,9 @@ def _node(y, p, pg, dt, rtol, atol, limit, counters, failure, clock):
     matrix = np.empty_like(jacobian)
     pivots = np.empty(size, dtype=np.int64)
     stages = np.empty((5, size))
+    original = np.empty(_SPARSE_ORIGINAL)
+    sparse_lu = np.empty(_SPARSE_FACTORS)
+    b = np.empty(size)
     t, h, tries, fresh = 0.0, dt, 0, True
     while t < dt:
         step = min(h, dt - t)
@@ -230,7 +233,8 @@ def _node(y, p, pg, dt, rtol, atol, limit, counters, failure, clock):
             if reason:
                 _record_failure(failure, clock, reason, tries, 1, t, step)
                 break
-        valid = _stages(y, p, pg, step, f, jacobian, matrix, pivots, stages, counters)
+        valid = _attempt(y, p, pg, step, f, jacobian, original, sparse_lu, b,
+                         matrix, pivots, stages, counters)
         norm = _error_norm(y, stages, rtol, atol) if valid else np.inf
         factor = _clip(0.9 * max(norm, 1e-16) ** (-1.0 / 3), 0.2, 5.0)
         tries += 1
@@ -258,4 +262,57 @@ def integrate_parallel(Y, dt, P, PG, rtol, atol, limit, counts, failures, clocks
     for n in prange(Y.shape[1]):
         _node(Y[:, n], P[:, n].copy(), PG[:, n].copy(), dt, rtol, atol, limit,
               counts[n], failures[n], clocks[n])
+"""
+
+
+SPARSE_SOURCE = r"""
+
+@jit
+def _try_sparse(y, p, pg, step, f, jacobian, original, lu, b, stages, counters):
+    k1, k2, k3, q2, trial = stages
+    gh = _GAMMA * step
+    matrix_norm, tiny = _sparse_form(jacobian, gh, original)
+    if not (np.isfinite(gh) & np.isfinite(matrix_norm)):
+        return False
+    counters[2] += 1
+    if not _sparse_factor(original, lu, matrix_norm):
+        return False
+    for i in range(len(y)):
+        b[i] = gh * f[i]
+    if not _sparse_solve(lu, original, b, k1, tiny):
+        return False
+    for i in range(len(y)):
+        trial[i] = y[i] + k1[i]
+    if _first_nonfinite(trial) != -1:
+        return False
+    _rhs(trial, p, pg, q2)
+    counters[0] += 1
+    for i in range(len(y)):
+        q2[i] = step * q2[i]
+        b[i] = _GAMMA * (q2[i] + _C21 * k1[i])
+    if not _sparse_solve(lu, original, b, k2, tiny):
+        return False
+    for i in range(len(y)):
+        b[i] = _GAMMA * ((q2[i] + _C31 * k1[i]) + _C32 * k2[i])
+    return _sparse_solve(lu, original, b, k3, tiny)
+
+
+@jit
+def _attempt(y, p, pg, step, f, jacobian, original, lu, b, matrix, pivots, stages, counters):
+    if _try_sparse(y, p, pg, step, f, jacobian, original, lu, b, stages, counters):
+        return True
+    return _stages(y, p, pg, step, f, jacobian, matrix, pivots, stages, counters)
+
+"""
+
+
+DENSE_ROUTE_SOURCE = r"""
+
+_SPARSE_ORIGINAL = 1
+_SPARSE_FACTORS = 1
+
+
+@jit
+def _attempt(y, p, pg, step, f, jacobian, original, lu, b, matrix, pivots, stages, counters):
+    return _stages(y, p, pg, step, f, jacobian, matrix, pivots, stages, counters)
 """
