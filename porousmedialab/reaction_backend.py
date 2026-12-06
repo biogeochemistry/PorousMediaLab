@@ -16,7 +16,7 @@ import sys
 
 import numpy as np
 
-from porousmedialab import _ros3_numba, reaction_ir, reaction_lowering, rosenbrock
+from porousmedialab import _ros3_numba, _ros3_sparse, reaction_ir, reaction_lowering, rosenbrock
 from porousmedialab.desolver import ODESolverError
 
 
@@ -181,8 +181,13 @@ def _power_digest():
     return sha256(source).hexdigest()
 
 
+@lru_cache(maxsize=_CACHE_SIZE)
+def _template_digest(template):
+    return sha256(template.encode()).hexdigest()
+
+
 def _cache_key(lowering, template, tableau, power_digest):
-    return sha256(repr((lowering.key, template, tableau, power_digest)).encode()).hexdigest()
+    return sha256(repr((lowering.key, _template_digest(template), tableau, power_digest)).encode()).hexdigest()
 
 
 def _cached_dispatcher(key, parallel):
@@ -250,8 +255,30 @@ def _compile_cached(numba, lowering, template, tableau, key, parallel, *, disk_c
     return run
 
 
+_STAGE_LU = 'auto'  # private: 'auto' | 'dense' | 'sparse' (tests, emergency escape)
+
+
+def _selected_source(lowering):
+    mode = _STAGE_LU
+    plan = lowering.stage_plan
+    enabled = plan is not None and (mode == 'sparse' or (mode == 'auto' and _ros3_sparse.select(plan)))
+    if not enabled:
+        return _compose_source(_ros3_numba.SOURCE, _ros3_numba.DENSE_ROUTE_SOURCE)
+    return _compose_source(_ros3_numba.SOURCE, _ros3_numba.SPARSE_SOURCE, _sparse_source(plan))
+
+
+@lru_cache(maxsize=_CACHE_SIZE)
+def _compose_source(*parts):
+    return ''.join(parts)
+
+
+@lru_cache(maxsize=8)
+def _sparse_source(plan):
+    return _ros3_sparse.source(plan)
+
+
 def _dispatcher(numba, lowering, parallel):
-    template = _ros3_numba.SOURCE
+    template = _selected_source(lowering)
     tableau = {name: getattr(rosenbrock, name) for name in _TABLEAU}
     power_digest = _power_digest()
     key = _cache_key(lowering, template, tableau, power_digest)
