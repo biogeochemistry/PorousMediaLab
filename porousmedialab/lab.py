@@ -765,8 +765,21 @@ class Lab:
             if species['int_transport']:
                 species['B'] = None
 
+    def _validate_checkpoint_schema(self, schema, expected):
+        if not isinstance(schema, tuple) or len(schema) < 2:
+            return
+        got, model_type = schema[:2]
+        want = expected[0]
+        if isinstance(got, int) and model_type is type(self) and got != want:
+            raise ValueError(
+                f"state was saved with streaming checkpoint schema {got} by another porousmedialab version; "
+                f"this {type(self).__name__} uses schema {want}. Checkpoints do not migrate between versions: "
+                "re-create the state by re-running the model (spin-up) with this version")
+
     def _restore_checkpoint(self, state):
-        if state.schema != self._stream_schema() or not self._valid_checkpoint_payload(state):
+        expected = self._stream_schema()
+        self._validate_checkpoint_schema(state.schema, expected)
+        if state.schema != expected or not self._valid_checkpoint_payload(state):
             raise ValueError("state does not match this streaming model")
         self._check_stream_structure()
         with self._stream_transaction():
@@ -1466,7 +1479,10 @@ class Lab:
                               self._check_limit(items, 'dx_max'),
                               self._check_limit(items, 'dt_max'),
                               unused.rates, unused.constants,
-                              declared.get('length'), declared.get('time'))
+                              declared.get('length'), declared.get('time'), self._check_spacing_range())
+
+    def _check_spacing_range(self):
+        return None
 
     @staticmethod
     def _check_limit(items, attribute):
@@ -1591,9 +1607,10 @@ class Lab:
             message = (f"Numerical instability at time index {index} (t = {time:.4g}): "
                        f"species {location['species']!r} {result} at {where}.")
         dx_max, dt_max = (report.dx_max, report.dt_max) if report is not None else (None, None)
+        spatial_label = 'spacing' if self._check_spacing_range() is not None else 'dx'
         advice = _limits(dx_max, dt_max, getattr(report, 'length_unit', None),
-                         getattr(report, 'time_unit', None))
-        message += " Adjust dt and dx manually"
+                         getattr(report, 'time_unit', None), spatial_label=spatial_label)
+        message += f" Adjust dt and {spatial_label} manually"
         if advice:
             message += f"; check() suggests {', '.join(advice)}."
         elif report is not None:

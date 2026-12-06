@@ -54,9 +54,9 @@ def _suffix(unit, template=' {}'):
     return '' if unit is None else template.format(unit)
 
 
-def _limits(dx_max, dt_max, length_unit=None, time_unit=None):
+def _limits(dx_max, dt_max, length_unit=None, time_unit=None, *, spatial_label='dx'):
     return [f'{name} <= {value:.4g}{_suffix(unit)}'
-            for name, value, unit in (('dx', dx_max, length_unit), ('dt', dt_max, time_unit))
+            for name, value, unit in ((spatial_label, dx_max, length_unit), ('dt', dt_max, time_unit))
             if value is not None and isfinite(value)]
 
 
@@ -120,6 +120,7 @@ class NumericalCheck:
     unused_constants: tuple[str, ...] = ()
     length_unit: str | None = None
     time_unit: str | None = None
+    spacing_range: tuple[float, float] | None = None
 
     @property
     def ok(self) -> bool:
@@ -135,18 +136,26 @@ class NumericalCheck:
             return 'All numerical limits satisfied.'
         count = len(failures)
         label = 'limit' if count == 1 else 'limits'
+        spatial_label = 'dx' if self.spacing_range is None else 'spacing'
         return f'{count} stability {label} violated: ' + '; '.join(
-            _failure(item, self.length_unit, self.time_unit) for item in failures)
+            _failure(item, self.length_unit, self.time_unit, spatial_label=spatial_label)
+            for item in failures)
 
     def __str__(self) -> str:
         grid = f', dx = {self.dx:.4g}{_suffix(self.length_unit)}' if self.dx is not None else ''
+        spatial_label = 'dx'
+        if self.spacing_range is not None:
+            lo, hi = self.spacing_range
+            grid = f', spacing = {lo:.4g} to {hi:.4g}{_suffix(self.length_unit)}'
+            spatial_label = 'spacing'
         header = ('species', 'quantity', 'value', 'limit', 'status',
                   'dx_max' + _suffix(self.length_unit, ' [{}]'), 'dt_max' + _suffix(self.time_unit, ' [{}]'))
         rows = [header, *(item._row() for item in self.items)]
         notes = [f'{item.species or "-"} {_quantity_label(item.quantity)}: {item.note}'
                  for item in self.items if item.note]
-        limits = ', '.join(_limits(self.dx_max, self.dt_max, self.length_unit, self.time_unit) + [
-            f'{name}: no limit' for name, value in (('dx', self.dx_max), ('dt', self.dt_max))
+        limits = ', '.join(_limits(self.dx_max, self.dt_max, self.length_unit, self.time_unit,
+                                   spatial_label=spatial_label) + [
+            f'{name}: no limit' for name, value in ((spatial_label, self.dx_max), ('dt', self.dt_max))
             if not isfinite(value)])
         unused = UnusedNames(self.unused_rates, self.unused_constants)
         return '\n'.join([f'Numerical check (dt = {self.dt:.4g}{_suffix(self.time_unit)}{grid})',
@@ -156,12 +165,12 @@ class NumericalCheck:
     __repr__ = __str__
 
 
-def _failure(item, length_unit=None, time_unit=None):
+def _failure(item, length_unit=None, time_unit=None, *, spatial_label='dx'):
     species = f'{item.species} ' if item.species is not None else ''
     label = f'{species}{_quantity_label(item.quantity)}'
     if item.note:
         return f'{label} ({item.note})'
-    limits = _limits(item.dx_max, item.dt_max, length_unit, time_unit)
+    limits = _limits(item.dx_max, item.dt_max, length_unit, time_unit, spatial_label=spatial_label)
     advice = f' ({", ".join(limits)})' if limits else ''
     if item.quantity == 'reaction_step':
         return f'{label} is unstable{advice}'

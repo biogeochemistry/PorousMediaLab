@@ -7,13 +7,13 @@ try:
     __version__ = _version('porousmedialab')
 except _PackageNotFoundError:
     # Keep the source-tree fallback in sync with pyproject.toml.
-    __version__ = '4.22.1'
+    __version__ = '4.23.0'
 
 __all__ = ['Batch', 'CalibrationWarning', 'Calibrator', 'Column', 'ExpressionError', 'Fixed', 'Flux', 'MassBalance',
            'NegativeConcentrationError', 'NoFlux', 'NumericalCheck', 'NumericalInstabilityError',
            'NumericalStabilityWarning', 'ParameterSensitivity', 'ParameterUncertainty',
            'ReactionStepWarning', 'ReactionTable', 'StepReport', 'StepState',
-           'TotalFlux', 'TransportStabilityWarning', 'UnusedNameWarning', '__version__']
+           'TotalFlux', 'TransportStabilityWarning', 'UnusedNameWarning', '__version__', 'stretched_grid']
 _EXPORT_MODULES = {
     'Batch': '.batch', 'CalibrationWarning': '.calibrator',
     'Calibrator': '.calibrator', 'Column': '.column',
@@ -24,7 +24,7 @@ _EXPORT_MODULES = {
     'ParameterSensitivity': '.calibrator', 'ParameterUncertainty': '.calibrator',
     'ReactionStepWarning': '.desolver',
     'ReactionTable': '.stoichiometry', 'StepReport': '.lab', 'StepState': '.lab', 'TotalFlux': '.boundary', 'TransportStabilityWarning': '.desolver',
-    'UnusedNameWarning': '.expressions',
+    'UnusedNameWarning': '.expressions', 'stretched_grid': '._column_grid',
 }
 
 
