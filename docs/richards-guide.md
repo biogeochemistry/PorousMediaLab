@@ -115,6 +115,10 @@ time, up to floating-point error and the nonlinear solver tolerance.
 
 ## Mapping water flow to a Column grid
 
+`to_column()` accepts history columns built with either `Column()` or
+`Column.from_grid()`. The map uses the midpoints of the actual column
+node intervals as control-volume faces.
+
 ```python
 flow = model.to_column(column)
 cell_balance = flow.balance_residual()

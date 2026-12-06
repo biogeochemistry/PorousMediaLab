@@ -2,6 +2,7 @@ from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
 from difflib import get_close_matches
+from inspect import signature
 from itertools import product
 from math import inf, isfinite
 import warnings
@@ -12,6 +13,8 @@ from pathlib import Path
 
 import porousmedialab.desolver as desolver
 from porousmedialab import boundary, phase as phase_rates
+from porousmedialab import _column_transport
+from porousmedialab._column_grid import ColumnGrid, inward_derivative_weights
 from porousmedialab.diagnostics import CheckItem, _flux_totals
 from porousmedialab.dotdict import DotDict
 from porousmedialab.lab import (Lab, NumericalInstabilityError, _is_zero_dcdt,
@@ -162,6 +165,7 @@ class Column(ColumnPlottingMixin, Lab):
     """Column module solves Advection-Diffusion-Reaction Equation
     in porous media"""
 
+    _grid = None
     _defer_transport_rhs = False
     water_flow = None
     _flow_level = 0
@@ -232,6 +236,41 @@ class Column(ColumnPlottingMixin, Lab):
                 dict(length='cm', time='yr', concentration='mmol/L').
                 Used in plot labels, check(), mass_balance() and saved files.
         """
+        self._init_column(length, dx, tend, dt, w, ode_method, numexpr_threads,
+                          tstart=tstart, splitting=splitting, rtol=rtol, atol=atol,
+                          scipy_method=scipy_method, non_negative_rates=non_negative_rates,
+                          ode_max_substeps=ode_max_substeps, negative_policy=negative_policy,
+                          negative_tol=negative_tol, streaming=streaming, time_weight=time_weight,
+                          advection=advection, reaction_backend=reaction_backend,
+                          reaction_threads=reaction_threads, porosity=porosity, units=units)
+
+    @classmethod
+    def from_grid(cls, x, tend, dt, **kwargs) -> 'Column':
+        """Build a Column on explicit node depths starting at zero.
+
+        Nodes must be strictly increasing and include both ends. Keyword
+        arguments have the same defaults as in Column(). This constructor
+        does not call subclass overrides of __init__.
+        """
+        if 'length' in kwargs or 'dx' in kwargs:
+            raise TypeError("from_grid derives length from x and does not accept length or dx")
+        grid = ColumnGrid.from_nodes(x)
+        allowed = signature(Column._init_column).parameters.keys() - {'self', '_grid'}
+        for name in kwargs:
+            if name not in allowed:
+                raise TypeError(f"{cls.__name__}.from_grid() got an unexpected keyword argument {name!r}")
+        model = cls.__new__(cls)
+        model._init_column(grid.length, None, tend, dt, _grid=grid, **kwargs)
+        return model
+
+    def _init_column(self, length, dx, tend, dt, w=0, ode_method='scipy',
+                     numexpr_threads=None, *, tstart=0, splitting='lie',
+                     rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
+                     scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096,
+                     negative_policy='clip', negative_tol=None, streaming=False,
+                     time_weight=0.5, advection='central',
+                     reaction_backend='numpy', reaction_threads=1, porosity=None, units=None,
+                     _grid=None):
         self._transport_defaults = (desolver._time_weight(time_weight), desolver._advection(advection))
         self.splitting = splitting
         if numexpr_threads is not None:
@@ -247,7 +286,11 @@ class Column(ColumnPlottingMixin, Lab):
                          negative_policy=negative_policy, negative_tol=negative_tol,
                          streaming=streaming, reaction_backend=reaction_backend,
                          reaction_threads=reaction_threads, units=units)
-        self.x = build_regular_grid(0, length, dx, "space")
+        if _grid is None:
+            self.x = build_regular_grid(0, length, dx, "space")
+        else:
+            self.x = _grid.x
+        self._grid = _grid
         self.N = self.x.size
         self._porosity = _column_porosity(porosity, self.x)
         self.length = length
@@ -257,12 +300,22 @@ class Column(ColumnPlottingMixin, Lab):
         if ode_method == 'scipy_sequential':
             self._check_sequential_method()
 
+    def _stream_schema(self):
+        prior = super()._stream_schema()
+        if self._grid is None:
+            key = ('uniform', self.x.dtype.str, self.x.shape, self.x.tobytes(), self.dx)
+        else:
+            key = ('explicit', *self._grid.key, self.dx)
+        return (3, *prior[1:], key)
+
     def __setstate__(self, state):
         attributes, slots = state if isinstance(state, tuple) else (state, {})
         if attributes is not None:
             self.__dict__.update(attributes)
         for name, value in slots.items():
             setattr(self, name, value)
+        if self._grid is not None:
+            self.x = self._grid.x
         if self.porosity is not None:
             self.porosity.flags.writeable = False
         # Revalidate cached factors when loading a saved column.
@@ -283,6 +336,24 @@ class Column(ColumnPlottingMixin, Lab):
                 array.flags.writeable = False
         if 'AL' in species and 'AL_lu' not in species:
             species['AL_lu'] = desolver.factorize_transport_matrix(species['AL'])
+
+    @property
+    def spacings(self):
+        """Read-only operator spacings between nodes, in model length units."""
+        if self._grid is not None:
+            return self._grid.h
+        h = np.full(self.N - 1, float(self.dx))
+        h.flags.writeable = False
+        return h
+
+    @property
+    def control_volumes(self):
+        """Read-only control-volume widths, in model length units."""
+        if self._grid is not None:
+            return self._grid.volumes
+        volumes = desolver._control_volume_weights(self.N, self.dx)
+        volumes.flags.writeable = False
+        return volumes
 
     @property
     def porosity(self):
@@ -590,9 +661,10 @@ class Column(ColumnPlottingMixin, Lab):
         state = super().__getstate__()
         has_sources = any('_bc_inputs' in species or '_exchange_alpha' in species
                           for species in self.species.values())
-        if self.streaming or has_sources:
+        restore_transport = self._grid is not None or self.streaming or has_sources
+        if restore_transport:
             state['dynamic_functions'] = self._pickle_dynamic_functions()
-        if self.streaming or has_sources or state.get('_phase_bindings'):
+        if restore_transport or state.get('_phase_bindings'):
             # SuperLU cannot be serialized. Preserve the active matrices and
             # let the rolling window repopulate its width-specific cache.
             state['species'] = DotDict({name: self._transport_pickle_state(species)
@@ -666,14 +738,24 @@ class Column(ColumnPlottingMixin, Lab):
                 self._validate_stream_boundary_values(species['bc_top_value'], species['bc_bot_value'])
                 species.update(_lu_cache=OrderedDict(), B=None)
                 self._pin_setup_profile(species)
-            else:
+            elif self._grid is None:
                 self._template_AL_AR(name, species)
+            else:
+                species.update(self._build_operator(name, species, species['D'], self.dt), B=None)
         self.species[name] = species
         self.profiles[name] = species['concentration'][:, 0]
         if self.streaming:
             species['concentration'][:, 1] = self.profiles[name]
         elif transported:
-            self.update_matrices_due_to_bc(name, 0)
+            try:
+                self.update_matrices_due_to_bc(name, 0)
+                if self._grid is not None:
+                    # Publish refreshed phase factors only after validating the initial RHS.
+                    self._refresh_phase_factors()
+            except BaseException:
+                self.species.pop(name, None)
+                self.profiles.pop(name, None)
+                raise
         self.dcdt[name] = _ZERO_DCDT
         self._remember_seed(name)
 
@@ -1068,10 +1150,16 @@ class Column(ColumnPlottingMixin, Lab):
         if profile is None:
             profile = species['concentration'][:, 0]
         top, bottom = self._bc_kinds(species)
-        desolver._apply_boundary_values(
-            None, profile, top, species['bc_top_value'],
-            bottom, species['bc_bot_value'],
-            self._capacity(species), species['D'], self.dt, self.dx, rhs=False)
+        if self._grid is None:
+            desolver._apply_boundary_values(
+                None, profile, top, species['bc_top_value'],
+                bottom, species['bc_bot_value'],
+                self._capacity(species), species['D'], self.dt, self.dx, rhs=False)
+        else:
+            _column_transport.apply_boundary_values(
+                self._grid, None, profile, (top, bottom),
+                (species['bc_top_value'], species['bc_bot_value']),
+                self._capacity(species), self.dt, rhs=False)
 
     def _check_boundary_negative(self, name, i, top_type, top, bottom_type, bottom):
         if self._negative_policies()[name] == 'raise':
@@ -1184,17 +1272,36 @@ class Column(ColumnPlottingMixin, Lab):
             AL, AR, *arguments, exchange_number=number, time_weight=lam, advection=advection)
         return AL, AR, beta, exchange, diagnostics
 
+    def _explicit_transport_stencil(self, species, D, width, capacity, kinds):
+        grid = self._grid
+        exchange, number = self._operator_exchange(species, capacity, kinds, width)
+        lam, advection = species.get('_transport_scheme', _DEFAULT_TRANSPORT_SCHEME)
+        rates = _column_transport.face_rates(grid, capacity, D, species['w'], kinds, width)
+        AL, AR, beta, L, R = _column_transport.assemble(
+            grid, capacity, rates, kinds, width, exchange, lam, advection)
+        diag = _column_transport.diagnostics(
+            grid, AL, AR, capacity, rates, kinds, width, beta, number, lam, advection)
+        return AL, AR, beta, exchange, L, R, diag, rates
+
     def _build_operator(self, name, species, D, width):
         capacity, w = self._capacity(species), species['w']
         top, bottom = kinds = self._bc_kinds(species)
-        AL, AR, beta, exchange, diagnostics = self._transport_stencil(
-            species, D, width, capacity, kinds)
+        if self._grid is None:
+            AL, AR, beta, exchange, diagnostics = self._transport_stencil(
+                species, D, width, capacity, kinds)
+            advice = self._transport_dx_advice(diagnostics)
+        else:
+            AL, AR, beta, exchange, L, R, diagnostics, rates = self._explicit_transport_stencil(
+                species, D, width, capacity, kinds)
+            advice = self._explicit_dx_advice(diagnostics, rates)
         lam, advection = diagnostics.time_weight, diagnostics.advection
         desolver._warn_if_unstable(
-            diagnostics, species=name, stacklevel=_reaction_warning_stacklevel() + 1,
-            advice=self._transport_dx_advice(diagnostics))
+            diagnostics, species=name, stacklevel=_reaction_warning_stacklevel() + 1, advice=advice)
         lu = desolver.factorize_transport_matrix(AL)
-        coefs = desolver._boundary_budget_coefficients(capacity, D, w, self.dx, exchange=exchange, beta=beta)
+        if self._grid is None:
+            coefs = desolver._boundary_budget_coefficients(capacity, D, w, self.dx, exchange=exchange, beta=beta)
+        else:
+            coefs = _column_transport.budget_coefficients(self._grid, capacity, rates.q, L, R, exchange)
         window = desolver._prepare_boundary_budget(
             coefs, top is _DIRICHLET, bottom is _DIRICHLET, float(width), self.N == 2, lam)
         return dict(AL=AL, AR=AR, AL_lu=lu, _matrix_bc_kinds=kinds, _exchange=exchange,
@@ -1209,14 +1316,32 @@ class Column(ColumnPlottingMixin, Lab):
             return f" Suggested dx <= {dx_max:.4g} (current dx = {self.dx:.6g}), or advection='auto'."
         return None
 
+    def _explicit_dx_advice(self, diagnostics, rates):
+        peclet = max(diagnostics.peclet, *diagnostics.boundary_peclet)
+        if diagnostics.anti_diffusive or (
+                diagnostics.advection == 'central' and peclet > desolver._PECLET_LIMIT):
+            return _column_transport.spacing_advice(self._grid, rates)
+        return None
+
+    def _check_spacing_range(self):
+        if self._grid is not None:
+            h = self._grid.h
+            return float(h.min()), float(h.max())
+        return None
+
     def _transport_check_items(self, dt):
+        if self._grid is not None:
+            ratio = self._grid.stretch_ratio()
+            yield CheckItem(None, 'stretch_ratio', ratio, 2.0, 'accuracy', ratio <= 2, None, None)
         for name, species in self.species.items():
             if not species.get('int_transport'):
                 continue
             if species.get('_water_flow'):
                 yield self._water_flow_check_item(name, species)
-            else:
+            elif self._grid is None:
                 yield from self._species_transport_check(name, species, dt)
+            else:
+                yield from self._explicit_species_transport_check(name, species, dt)
 
     def _water_flow_check_item(self, name, species):
         try:
@@ -1227,6 +1352,41 @@ class Column(ColumnPlottingMixin, Lab):
         except Exception as error:
             return CheckItem(name, 'water_flow', np.nan, np.nan, 'stability',
                              None, None, None, note=f'{type(error).__name__}: {error}')
+
+    def _explicit_check_values(self, species, dt):
+        capacity = self._capacity(species)
+        kinds = self._bc_kinds(species, cache=False)
+        *_, diag, rates = self._explicit_transport_stencil(species, species['D'], dt, capacity, kinds)
+        peclet = max(diag.peclet, *diag.boundary_peclet)
+        cap = float(_column_transport.spacing_caps(rates).min())
+        diffusion = _column_transport.diffusion_number(self._grid, capacity, rates.diffusion, dt)
+        return peclet, cap, diag.courant, diffusion, diag.exchange_number
+
+    def _explicit_species_transport_check(self, name, species, dt):
+        lam, advection = species.get('_transport_scheme', _DEFAULT_TRANSPORT_SCHEME)
+        pe_kind = 'stability' if advection == 'central' else 'accuracy'
+        diffusion_limit = inf if lam == 1 else 1 / (2 * (1 - lam))
+        exchange_limit = inf if lam == 1 else 1 / (1 - lam)
+        note = ''
+        try:
+            peclet, cap, courant, diffusion, exchange = self._explicit_check_values(species, dt)
+        except Exception as error:
+            note = f'{type(error).__name__}: {error}'
+            peclet = courant = diffusion = exchange = np.nan
+            cap = inf
+        yield CheckItem(name, 'peclet', peclet, 2.0, pe_kind,
+                        None if note else peclet <= desolver._PECLET_LIMIT,
+                        cap if isfinite(cap) else None, None, note=note)
+        yield self._explicit_step_limit(name, dt, 'courant', courant, 1.0, 'accuracy', note)
+        yield self._explicit_step_limit(name, dt, 'diffusion_number', diffusion, diffusion_limit, 'accuracy', note)
+        if '_exchange_alpha' in species:
+            yield self._explicit_step_limit(name, dt, 'exchange_number', exchange, exchange_limit, 'stability', note)
+
+    @staticmethod
+    def _explicit_step_limit(name, dt, quantity, value, limit, kind, note):
+        maximum = dt * limit / value if value > 0 and isfinite(limit) else None
+        return CheckItem(name, quantity, value, limit, kind,
+                         None if note else value <= limit, None, maximum, note=note)
 
     def _species_transport_check(self, name, species, dt):
         lam, advection = species.get('_transport_scheme', _DEFAULT_TRANSPORT_SCHEME)
@@ -1390,7 +1550,8 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _select_operator(self, name, species, width):
         signature = (self._material_bytes(self._capacity(species)), self._material_bytes(species['w']),
-                     self._material_bytes(species['D']), self.dx)
+                     self._material_bytes(species['D']),
+                     self.dx if self._grid is None else self._grid.key)
         if '_exchange_alpha' in species:
             signature += (self._material_bytes(species['_exchange_alpha']),)
         cache = species['_lu_cache']
@@ -1479,17 +1640,28 @@ class Column(ColumnPlottingMixin, Lab):
         exchange = species.get('_exchange')
         lam, _ = species.get('_scheme', _DEFAULT_TRANSPORT_SCHEME)
         c0bar = self._exchange_mean(species, end, lam) if exchange is not None else 0.0
-        profile, B = desolver._apply_boundary_values(
-            species.get('AR'), profile, top, species['bc_top_value'],
-            bottom, species['bc_bot_value'], self._capacity(species), species['D'],
-            self.dt, self.dx, rhs=rhs, out=out, end=end, lam=lam,
-            exchange=exchange, c0bar=c0bar)
+        if self._grid is None:
+            profile, B = desolver._apply_boundary_values(
+                species.get('AR'), profile, top, species['bc_top_value'],
+                bottom, species['bc_bot_value'], self._capacity(species), species['D'],
+                self.dt, self.dx, rhs=rhs, out=out, end=end, lam=lam,
+                exchange=exchange, c0bar=c0bar)
+        else:
+            profile, B = _column_transport.apply_boundary_values(
+                self._grid, species.get('AR'), profile, (top, bottom),
+                (species['bc_top_value'], species['bc_bot_value']), self._capacity(species), self.dt,
+                rhs=rhs, out=out, end=end, lam=lam, exchange=exchange, c0bar=c0bar)
         if pin_step >= 1 and species['int_transport']:
-            if top is _DIRICHLET and (delta := profile.item(0) - old_top):
-                species['_boundary_pending'][0] -= species['_budget_coefs'][6] * delta
-            if bottom is _DIRICHLET and (delta := profile.item(-1) - old_bottom):
-                species['_boundary_pending'][2] -= species['_budget_coefs'][7] * delta
+            self._book_dirichlet_repin(species, profile, (top, bottom), old_top, old_bottom)
         return profile, B
+
+    @staticmethod
+    def _book_dirichlet_repin(species, profile, kinds, old_top, old_bottom):
+        top, bottom = kinds
+        if top is _DIRICHLET and (delta := profile.item(0) - old_top):
+            species['_boundary_pending'][0] -= species['_budget_coefs'][6] * delta
+        if bottom is _DIRICHLET and (delta := profile.item(-1) - old_bottom):
+            species['_boundary_pending'][2] -= species['_budget_coefs'][7] * delta
 
     def _pin_water_flow_boundary(self, species, profile, top, bottom, pin_step, old_top, old_bottom):
         flow, level = self.water_flow, self._flow_level
@@ -1714,7 +1886,8 @@ class Column(ColumnPlottingMixin, Lab):
         self._record_boundary_window(1)
 
     def _step_weights(self, names, level=0):
-        volumes = desolver._control_volume_weights(self.N, self.dx)
+        volumes = (desolver._control_volume_weights(self.N, self.dx)
+                   if self._grid is None else self.control_volumes)
         weights = []
         for name in names:
             species = self.species[name]
@@ -2017,9 +2190,9 @@ class Column(ColumnPlottingMixin, Lab):
     def inventory(self, elem, idx=slice(None)):
         """Return the areal amount at the selected stored times.
 
-        Weight concentration by species capacity, or by flow.storage at each
-        selected time for a bound species. Control volumes use dx at interior
-        nodes and dx/2 at the ends. Units are substance amount per bulk area.
+        Weight concentration by species capacity and control_volumes, or
+        by water storage and flow volumes for a bound species. Units are
+        substance amount per bulk area.
         An integer idx returns a NumPy scalar.
         Raises KeyError for an unknown species.
         """
@@ -2027,7 +2200,8 @@ class Column(ColumnPlottingMixin, Lab):
         if species.get('_water_flow'):
             flow = self.water_flow
             return flow.volume @ (flow.storage[:, idx] * species['concentration'][:, idx])
-        weights = desolver._control_volume_weights(self.N, self.dx)
+        weights = (desolver._control_volume_weights(self.N, self.dx)
+                   if self._grid is None else self.control_volumes)
         return (weights * self._capacity(species)) @ species['concentration'][:, idx]
 
     def boundary_flux(self, elem, idx=slice(None), *, rate=False) -> desolver.BoundaryFlux:
@@ -2108,15 +2282,25 @@ class Column(ColumnPlottingMixin, Lab):
                 f"order={order} needs at least {order + 1} grid nodes, "
                 f"the column has {self.N}")
         C, capacity = species['concentration'], self._capacity(species)
-        coeffs, divisor = _FLUX_STENCILS[order]
         node, step, advective_sign = (0, 1, -1) if at_top else (-1, -1, 1)
-        gradient = sum(coeff * C[node + step * k, idx]
-                       for k, coeff in enumerate(coeffs)) / (divisor * self.dx)
+        if self._grid is None:
+            coeffs, divisor = _FLUX_STENCILS[order]
+            gradient = sum(coeff * C[node + step * k, idx]
+                           for k, coeff in enumerate(coeffs)) / (divisor * self.dx)
+        else:
+            gradient = self._explicit_flux_gradient(C, idx, order, at_top)
         # w is a scalar or a per-node array, as in the transport matrices.
         w_node = np.broadcast_to(species['w'], capacity.shape)[node]
         D = species['D'] if np.ndim(species['D']) == 0 else np.asarray(species['D'])[node]
         return (capacity[node] * D * gradient
                 + advective_sign * capacity[node] * w_node * C[node, idx])
+
+    def _explicit_flux_gradient(self, C, idx, order, at_top):
+        node, step = (0, 1) if at_top else (-1, -1)
+        weights = inward_derivative_weights(self._grid, order, at_top)
+        anchor = C[node, idx]
+        return sum(weight * (C[node + step * k, idx] - anchor)
+                   for k, weight in enumerate(weights, start=1))
 
     def estimate_flux_at_top(self, elem, idx=slice(None, None, None), order=4):
         """Estimate the flux leaving the column through the top boundary.

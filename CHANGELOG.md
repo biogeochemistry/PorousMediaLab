@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.23.0] - 2026-12-06
+
+### Added
+- `Column.from_grid()` accepts explicit node depths. `stretched_grid()`
+  builds a grid refined near the top, with an optional constant-spacing
+  layer. Columns expose read-only `spacings` and `control_volumes`. (#141)
+- `NumericalCheck.spacing_range` and the `stretch_ratio` accuracy item
+  describe the spacing of explicit grids. (#141)
+
+### Changed
+- Column streaming checkpoints use grid-locked schema 3. Restoring a 4.22
+  checkpoint raises a version-specific error that directs callers to re-run
+  spin-up with the current version. (#141)
+- Species named `from_grid`, `spacings`, or `control_volumes` trigger the
+  model attribute shadow warning. Access them through `column.species[name]`.
+  (#141)
+
 ## [4.22.1] - 2026-12-06
 
 ### Changed

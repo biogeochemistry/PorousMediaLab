@@ -262,7 +262,8 @@ def _is_transport_m_matrix(AL, coupling_tol):
     """A tridiagonal Z-matrix is a nonsingular M-matrix iff its Thomas pivots are positive."""
     lower = AL.diagonal(-1)
     upper = AL.diagonal(1)
-    if np.any(lower > coupling_tol) or np.any(upper > coupling_tol):
+    lower_tol, upper_tol = coupling_tol if isinstance(coupling_tol, tuple) else (coupling_tol, coupling_tol)
+    if np.any(lower > lower_tol) or np.any(upper > upper_tol):
         return False
     # Treat roundoff at Pe = 2 as zero before checking the pivots.
     lower = np.minimum(lower, 0)

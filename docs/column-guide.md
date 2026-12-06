@@ -73,6 +73,63 @@ stage matrix has a finite maximum absolute row sum,
 The first compiled call per reaction topology can take tens of seconds, and
 the result is cached on disk.
 
+## Non-uniform grids
+
+Use `Column.from_grid(x, tend, dt, **kwargs)` to specify the depth of every
+node. Supply at least two finite, strictly increasing depths, starting at
+zero at the sediment-water interface. The last node sets the column length.
+Use the same model options as for `Column()`, supplied as keywords.
+
+```python
+from porousmedialab import Column, stretched_grid
+
+# Storefjorden example in cm and years, with a fine layer near the interface.
+x = stretched_grid(30.0, 0.05, 1.0, 1.15, uniform_depth=2.0)
+column = Column.from_grid(x, tend=1.0, dt=1 / 365,
+                          time_weight=1.0, advection="auto",
+                          units={"length": "cm", "time": "yr"})
+```
+
+`stretched_grid` keeps the spacing near `dx_min` down to approximately
+`uniform_depth`, then increases it geometrically up to `dx_max`. The helper
+scales all intervals together to end at exactly the requested length. Start
+with `growth <= 1.1` and check grid convergence for your profiles and boundary
+amounts. The Storefjorden recipe above uses 85 nodes and keeps approximately
+0.049 cm spacing in the upper 2 cm. For refinement at the bottom or at both
+ends, supply your own nodes.
+
+`column.dx is None` identifies an explicit grid. Its `x` and `spacings`
+arrays are read-only. `control_volumes` gives the read-only trapezoid
+weights, with half an interval at either end and half the sum of neighbouring
+intervals at each interior node. The solver uses these widths for inventory
+and boundary accounting, along with the species capacity. All three arrays
+use the declared length unit. The legacy `Column(length, dx, ...)` constructor
+keeps its existing transport arithmetic. Even evenly spaced nodes supplied
+through `from_grid` use the explicit finite-volume operator and can differ
+from the legacy result by roundoff or by the stencil chosen near an auto
+upwind cutoff.
+
+`check()` reports the spacing range, local Courant and Peclet limits, and
+the largest adjacent-spacing ratio. A stretch ratio above 2 is an accuracy
+advisory. For rising gas with a closed bottom, use `TotalFlux(0)`. Low gas
+diffusivity can push local Peclet numbers above 2 on coarse faces. With
+`advection="auto"` those faces use first-order donor upwinding. Use the
+Peclet item's `dx_max` to choose a finer maximum spacing. In the Storefjorden
+example, molecular diffusion plus bioturbation gives a gas Peclet number
+below 0.16 and a Courant advisory near 1.83. With bioturbation alone,
+reducing `dx_max` from 1.0 to 0.3 cm keeps the gas Peclet number below 2.
+
+The boundary flux estimators use the local node distances for their
+one-sided polynomial derivative. Use `boundary_flux()` for the amounts
+realised by the transport step.
+
+Streaming checkpoints require the same grid and constructor route.
+Upgrading from 4.22 changes the Column checkpoint schema. Re-run the model's
+spin-up to create a compatible checkpoint. To transfer profiles between
+grids, interpolate them in the caller and pass one vector per physical
+species to `set_state(mapping)`. This leaves the receiving column's clock
+unchanged.
+
 ## Declaring units and converting inputs
 
 The solver uses the numbers you supply. Declare units to label plots and
@@ -931,9 +988,9 @@ takes a read-only copy of the input. To detach, first change any
    negative explicit diagonal. `TransportStabilityWarning` reports loss of
    implicit positivity, anti-diffusive central boundary rows, or an explicit
    exchange weight that reverses the sign of the bath concentration difference.
-2. **Grid resolution.** `Column` uses a uniform grid. Choose `dx` small
-   enough to put several nodes across the steepest front, such as the
-   oxygen penetration depth.
+2. **Grid resolution.** Put several nodes across steep fronts, such as the
+   oxygen penetration depth. Use a smaller uniform `dx` or pass node depths
+   to `Column.from_grid()`. `stretched_grid()` can refine the grid near the top.
 3. **Solver selection.** `'scipy'` is the default and can be faster on fine grids
    with few species, as in the stiff-chain benchmark. Try `'batched_stiff'` for
    pointwise stiff kinetics with many interacting species.
