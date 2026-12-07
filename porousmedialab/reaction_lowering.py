@@ -7,7 +7,7 @@ import operator
 
 import numpy as np
 
-from porousmedialab import _ros3_sparse, reaction_ir as ir
+from porousmedialab import _implicit_ph, _ros3_sparse, reaction_ir as ir
 
 
 _SCHEMA = '2'
@@ -20,6 +20,7 @@ _INTEGER_BOUNDS = {'add': operator.add, 'sub': operator.add, 'mul': operator.mul
                    'where': max, 'neg': abs, 'pos': abs, 'abs': abs, 'relu': abs, 'sign': abs}
 _OPS = {
     **ir._SOURCE,
+    **dict.fromkeys(_implicit_ph.OPS),
     **{op: f'_flag({ir._SOURCE[op]})' for op in _COMPARE},
     'and': '_flag(({0} != 0.0) & ({1} != 0.0))',
     'or': '_flag(({0} != 0.0) | ({1} != 0.0))',
@@ -255,14 +256,14 @@ def _integer_binding_dependencies(nodes, frontier, integer_nodes):
     }
 
 
-def _float_requirements(nodes, variant, reachable, frontier, integer_nodes):
+def _float_requirements(nodes, variant, reachable, frontier, integer_nodes, ph_params=()):
     maybe_integer = _integer_binding_dependencies(nodes, frontier, integer_nodes)
-    required, floating = set(), set()
+    required = set(ph_params).intersection(frontier)
+    floating = set(ph_params)
     for index in reachable:
         op, args, _ = nodes[index]
         operands = args[1:] if op == 'where' else args
-        if op == 'pow' and variant[index]:
-            required.update(maybe_integer.get(args[0], ()))
+        required.update(_power_base_requirements(op, args, variant[index], maybe_integer))
         if _float_result(nodes, index, operands, variant[index], floating):
             floating.add(index)
         elif variant[index] and op not in _PREDICATES:
@@ -271,6 +272,10 @@ def _float_requirements(nodes, variant, reachable, frontier, integer_nodes):
             if _needs_float_binding(op, index in integer_nodes):
                 required.update(dependencies)
     return frozenset(required)
+
+
+def _power_base_requirements(op, args, variant, maybe_integer):
+    return maybe_integer.get(args[0], ()) if op == 'pow' and variant else ()
 
 
 def _literal_kind(nodes, index):
@@ -282,7 +287,9 @@ def _literal_kind(nodes, index):
 
 def _float_result(nodes, index, operands, variant, floating):
     op, _, _ = nodes[index]
-    if op in ('species', 'clip') or _literal_kind(nodes, index) == 'float':
+    if op in ('species', 'clip') or op in _implicit_ph.OPS:
+        return True
+    if _literal_kind(nodes, index) == 'float':
         return True
     return variant and op not in _PREDICATES and (
         op == 'div' or any(arg in floating for arg in operands))
@@ -310,7 +317,23 @@ class _Source:
             return f'_clip({refs[0]}, {float(payload[0])!r}, {float(payload[1])!r})'
         if op == 'pow':
             return self.power(args[1], refs)
+        if op in _implicit_ph.OPS:
+            return self.ph_expression(op, args, payload, refs)
         return _OPS[op].format(*refs)
+
+    def ph_expression(self, op, args, payload, refs):
+        if op == 'ph':
+            n = len(payload.components)
+            rows = ', '.join(refs[:n])
+            params = ', '.join(refs[n:])
+            return f'_ph_root(({rows},), ({params},))'
+        root = f'b{args[0]}'
+        if op == 'ph_alpha':
+            component, state, _ = payload
+            return f'{root}[3][{component}][{state}]'
+        if op == 'ph_charge':
+            return f'{root}[2][{payload}]'
+        return f'{root}[1]'
 
     def power(self, exponent, refs):
         op, args, _ = self.nodes[exponent]
@@ -347,6 +370,9 @@ class _Source:
             if self.variant[index]:
                 op, args, payload = self.nodes[index]
                 expression = self.expression(op, args, payload)
+                if op == 'ph':
+                    yield f'    b{index} = {expression}'
+                    expression = f'b{index}[0]'
                 if index in self.integer_nodes:
                     # Integer zero has no sign, even after negation or multiplication.
                     expression = f'({expression}) + 0.0'
@@ -360,20 +386,34 @@ class _Source:
         ref = self.ref(index)
         return f'_guard({ref}, {self.guards[index]})' if index in self.guards else ref
 
-    def kernel(self, roots, entries=()):
+    def kernel(self, roots, entries=(), ph_root=None):
         with_jacobian = entries is not None
         name = '_rhs_jac(y, p, pg, f, J)' if with_jacobian else '_rhs(y, p, pg, f)'
         jac_roots = [i for _, _, mask, partial in entries for i in (mask, partial)] if entries else []
-        reachable = ir._reachable(self.nodes, (*roots, *jac_roots))
+        extra = () if ph_root is None else (ph_root,)
+        reachable = ir._reachable(self.nodes, (*roots, *jac_roots, *extra))
         lines = [f'def {name}:', *self.body(reachable)]
         lines.extend(f'    f[{i}] = {self.root(root)}' for i, root in enumerate(roots))
         if with_jacobian:
-            lines.append('    J[:, :] = 0.0')
-            for row, column, mask, partial in entries:
-                lines.append(f'    J[{row}, {column}] = _where({self.ref(mask)}, {self.root(partial)}, 0.0)')
+            lines.extend(self.jacobian(entries))
+        if ph_root is not None:
+            lines.extend(_poison_lines(ph_root, with_jacobian))
         if len(lines) == 1:
             lines.append('    pass')
         return '\n'.join(lines)
+
+
+    def jacobian(self, entries):
+        yield '    J[:, :] = 0.0'
+        for row, column, mask, partial in entries:
+            yield f'    J[{row}, {column}] = _where({self.ref(mask)}, {self.root(partial)}, 0.0)'
+
+
+def _poison_lines(ph_root, with_jacobian):
+    lines = [f'    if np.isnan(v{ph_root}):', '        f[:] = np.nan']
+    if with_jacobian:
+        lines.append('        J[:, :] = np.nan')
+    return lines
 
 
 def lower(program, species=None):
@@ -382,6 +422,8 @@ def lower(program, species=None):
     nodes, rhs = graph.nodes, graph.dcdt
     variant, entries = _variant_nodes(nodes), _jacobian_entries(graph)
     located = [*enumerate(rhs), *((row, i) for row, _, mask, partial in entries for i in (mask, partial))]
+    if graph.ph_root is not None:
+        located.append((0, graph.ph_root))
     roots = [root for _, root in located]
     reachable = ir._reachable(nodes, roots)
     # Large scalar integers inside a hoisted expression keep Python semantics.
@@ -391,11 +433,28 @@ def lower(program, species=None):
     frontier, bool_required = _frontier(nodes, variant, roots, reachable)
     hoist, guards = _hoist(graph, frontier, names)
     emitter = _Source(nodes, variant, frontier, guards, integer_nodes)
-    source = emitter.kernel(rhs, None) + '\n\n' + emitter.kernel(rhs, entries) + '\n'
+    source = _kernel_source(graph, emitter, entries)
     key = sha256(f'{_SCHEMA}\n{source}'.encode()).hexdigest()
-    float_required = _float_requirements(nodes, variant, reachable, frontier, integer_nodes)
+    ph_params = _ph_params(graph)
+    float_required = _float_requirements(nodes, variant, reachable, frontier, integer_nodes, ph_params)
     stage_plan = _sparse_topology(len(rhs), entries)
     return Lowering(key, source, frontier, hoist, names, nodes, float_required, bool_required, stage_plan)
+
+
+def _ph_params(graph):
+    if graph.ph_root is None:
+        return ()
+    _, args, topology = graph.nodes[graph.ph_root]
+    return args[len(topology.components):]
+
+
+def _kernel_source(graph, emitter, entries):
+    ph_root = graph.ph_root
+    source = (emitter.kernel(graph.dcdt, None, ph_root) + '\n\n'
+              + emitter.kernel(graph.dcdt, entries, ph_root) + '\n')
+    if ph_root is not None:
+        source += '\n' + _implicit_ph.scalar_source(graph.nodes[ph_root][2]) + '\n'
+    return source
 
 
 def _sparse_topology(size, entries):

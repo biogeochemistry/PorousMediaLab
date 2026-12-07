@@ -182,7 +182,8 @@ class Column(ColumnPlottingMixin, Lab):
                  scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096,
                  negative_policy='clip', negative_tol=None, streaming=False,
                  time_weight=0.5, advection='central',
-                 reaction_backend='numpy', reaction_threads=1, porosity=None, units=None):
+                 reaction_backend='numpy', reaction_threads=1, porosity=None, units=None,
+                 ph_coupling='operator_split'):
         """ initializing the domain of the column model
 
         Arguments:
@@ -227,6 +228,9 @@ class Column(ColumnPlottingMixin, Lab):
                 the compiled engine. Engine fallback emits ReactionBackendWarning,
                 a subclass of ReactionFallbackWarning.
             reaction_threads {int} -- compiled reaction threads (default: 1).
+            ph_coupling {str} -- 'operator_split' (default) or 'implicit'
+                charge balance during batched stiff reactions. Implicit mode
+                requires total-form acids or read-only ions.
             porosity {float, array-like, callable or None} -- pore volume fraction
                 in (0, 1], a scalar, a length-N array, or f(x) returning either.
                 The callable receives a copy of the depth grid and runs once.
@@ -242,14 +246,16 @@ class Column(ColumnPlottingMixin, Lab):
                           ode_max_substeps=ode_max_substeps, negative_policy=negative_policy,
                           negative_tol=negative_tol, streaming=streaming, time_weight=time_weight,
                           advection=advection, reaction_backend=reaction_backend,
-                          reaction_threads=reaction_threads, porosity=porosity, units=units)
+                          reaction_threads=reaction_threads, porosity=porosity, units=units,
+                          ph_coupling=ph_coupling)
 
     @classmethod
     def from_grid(cls, x, tend, dt, **kwargs) -> 'Column':
         """Build a Column on explicit node depths starting at zero.
 
         Nodes must be strictly increasing and include both ends. Keyword
-        arguments have the same defaults as in Column(). This constructor
+        arguments, including ph_coupling, have the same defaults as in Column().
+        This constructor
         does not call subclass overrides of __init__.
         """
         if 'length' in kwargs or 'dx' in kwargs:
@@ -270,7 +276,7 @@ class Column(ColumnPlottingMixin, Lab):
                      negative_policy='clip', negative_tol=None, streaming=False,
                      time_weight=0.5, advection='central',
                      reaction_backend='numpy', reaction_threads=1, porosity=None, units=None,
-                     _grid=None):
+                     ph_coupling='operator_split', _grid=None):
         self._transport_defaults = (desolver._time_weight(time_weight), desolver._advection(advection))
         self.splitting = splitting
         if numexpr_threads is not None:
@@ -285,7 +291,7 @@ class Column(ColumnPlottingMixin, Lab):
                          ode_max_substeps=ode_max_substeps,
                          negative_policy=negative_policy, negative_tol=negative_tol,
                          streaming=streaming, reaction_backend=reaction_backend,
-                         reaction_threads=reaction_threads, units=units)
+                         reaction_threads=reaction_threads, units=units, ph_coupling=ph_coupling)
         if _grid is None:
             self.x = build_regular_grid(0, length, dx, "space")
         else:
@@ -311,7 +317,7 @@ class Column(ColumnPlottingMixin, Lab):
     def __setstate__(self, state):
         attributes, slots = state if isinstance(state, tuple) else (state, {})
         if attributes is not None:
-            self.__dict__.update(attributes)
+            super().__setstate__(attributes)
         for name, value in slots.items():
             setattr(self, name, value)
         if self._grid is not None:
@@ -1783,6 +1789,7 @@ class Column(ColumnPlottingMixin, Lab):
     def integrate_one_timestep(self, i):
         """Advance one step and record its boundary exchange and equilibrium."""
         self._require_history("integrate_one_timestep")
+        self._validate_ph_coupling()
         if i >= 1:
             self._prepare_history_inputs(i)
         if self.water_flow is not None and not self._water_flow_locked and i >= 1:
@@ -1907,6 +1914,7 @@ class Column(ColumnPlottingMixin, Lab):
         self._water_flow_locked = True
 
     def _integrate_one_timestep(self, i):
+        self._validate_ph_coupling()
         if i < 2:
             self.pre_run_methods()
         with self._record_history_step(i):

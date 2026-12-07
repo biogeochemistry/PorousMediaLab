@@ -17,7 +17,8 @@ class Batch(BatchPlottingMixin, Lab):
                  rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
                  scipy_method='LSODA', non_negative_rates=True, ode_max_substeps=4096,
                  negative_policy='clip', negative_tol=None, streaming=False,
-                 reaction_backend='numpy', reaction_threads=1, units=None):
+                 reaction_backend='numpy', reaction_threads=1, units=None,
+                 ph_coupling='operator_split'):
         """Initialize a closed reactor without spatial transport.
 
         Args:
@@ -47,6 +48,9 @@ class Batch(BatchPlottingMixin, Lab):
                 the compiled engine. Engine fallback emits ReactionBackendWarning,
                 a subclass of ReactionFallbackWarning.
             reaction_threads (int): compiled reaction threads (default: 1).
+            ph_coupling (str): 'operator_split' (default) or 'implicit'
+                charge balance during batched stiff reactions. Implicit mode
+                requires total-form acids or read-only ions.
             units (mapping or None): declared 'time' and 'concentration'
                 units, for example dict(time='d', concentration='umol/L').
                 Used in plot labels, check(), mass_balance() and saved files.
@@ -57,7 +61,7 @@ class Batch(BatchPlottingMixin, Lab):
                          ode_max_substeps=ode_max_substeps,
                          negative_policy=negative_policy, negative_tol=negative_tol,
                          streaming=streaming, reaction_backend=reaction_backend,
-                         reaction_threads=reaction_threads, units=units)
+                         reaction_threads=reaction_threads, units=units, ph_coupling=ph_coupling)
         self.N = _positive_int(N, 'N')
         self.ode_method = ode_method
         if ode_method == 'scipy_sequential':
@@ -129,6 +133,7 @@ class Batch(BatchPlottingMixin, Lab):
             i (TYPE): Description
         """
         self._require_history("integrate_one_timestep")
+        self._validate_ph_coupling()
         if i == 1:
             self.pre_run_methods()
         with self._record_history_step(i):
