@@ -136,6 +136,31 @@ parent with no concurrent Numba compilation.
 - Run tests: ```poetry run pytest```
 - Activate the virtual environment: ```eval $(poetry env activate)``` (or run ```poetry env activate``` to print the activation command for your shell)
 
+### Implicit pH coupling
+
+Pass `ph_coupling='implicit'` with `ode_method='batched_stiff'` on a
+`Batch`, `Column`, or `Column.from_grid()` when pH-dependent reactions
+turn over enough protons in one step to change the buffer appreciably.
+The NumPy and compiled engines solve charge balance at every reaction
+evaluation and differentiate through that equilibrium. Each evaluation
+costs more. The default `ph_coupling='operator_split'` holds pH and
+speciation fixed during each reaction stage.
+
+Implicit coupling requires at least one charged component, a total-form acid
+(`total=`) or read-only ion (`read_only=True`, including a background charge
+tracer). Use only non-redistributing acid-base components and keep the net
+reaction term for `pH` zero. Rates can read `pH`, registered water diagnostics
+and generated speciated concentrations. Temperature-dependent pKa and pKw can
+still be updated with `set_constants()`.
+
+Implicit pH coupling operates within the reaction stage. Transport and
+reactions still advance in separate stages, so the outer step size and
+diffusivity refresh schedule can affect the position of a shallow mineral
+front. In the Storefjorden sediment case, implicit coupling removed the
+daily pH oscillation, while siderite precipitation with limited iron
+buffering could still produce a shallow high-pH plateau. The acceptance
+checks use cycle detection and conservation.
+
 ## Checking a model before and after a run
 
 Use `model.check()` to inspect transport and explicit reaction limits before

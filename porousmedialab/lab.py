@@ -25,7 +25,7 @@ from porousmedialab.diagnostics import (
 )
 from porousmedialab.dotdict import DotDict
 import porousmedialab.saver as saver
-from porousmedialab import expressions, phase, reaction_backend, reaction_ir, rosenbrock
+from porousmedialab import _implicit_ph, expressions, phase, reaction_backend, reaction_ir, rosenbrock
 from porousmedialab import stoichiometry
 from porousmedialab import units as _units_module
 
@@ -413,7 +413,8 @@ class Lab:
                  atol=desolver._SCIPY_ATOL, scipy_method='LSODA',
                  non_negative_rates=True, ode_max_substeps=4096,
                  negative_policy='clip', negative_tol=None, streaming=False,
-                 reaction_backend='numpy', reaction_threads=1, units=None):
+                 reaction_backend='numpy', reaction_threads=1, units=None,
+                 ph_coupling='operator_split'):
         """ init function
 
         initialize the lab class
@@ -439,11 +440,18 @@ class Lab:
                 for species with no explicit policy or signed alias.
             negative_tol {float or None} -- absolute tolerance in concentration
                 units. None uses the solver tolerances and the species scale.
+            ph_coupling {str} -- 'operator_split' (default) or 'implicit'
+                charge balance during batched stiff reactions. Implicit mode
+                requires total-form acids or read-only ions.
             units {mapping or None} -- declared units, for example
                 dict(time='yr', concentration='mmol/L'). Used in plot labels,
                 numerical reports and saved files.
         """
         declared = _units_module.declare(units, self._UNIT_KEYS, type(self).__name__)
+        if not isinstance(ph_coupling, str) or ph_coupling not in ('operator_split', 'implicit'):
+            raise ValueError(f"ph_coupling must be 'operator_split' or 'implicit', got {ph_coupling!r}")
+        if ph_coupling == 'implicit':
+            self._ph_coupling = ph_coupling
         self._init_time(tstart, tend, dt, streaming)
         self.species = DotDict({})
         self.dynamic_functions = DotDict({})
@@ -688,6 +696,7 @@ class Lab:
         self._require_streaming('set_state')
         if isinstance(state, StepState):
             self._restore_checkpoint(state)
+            self._refresh_implicit_ph_bindings()
         elif isinstance(state, Mapping):
             self._import_profiles(state)
         else:
@@ -816,6 +825,7 @@ class Lab:
         snapshot.time = self.time[:2]
         snapshot.dynamic_functions = DotDict()
         snapshot._phase_bindings = deepcopy(self.__dict__.get('_phase_bindings', {}))
+        snapshot.__dict__.pop('_implicit_ph_bindings', None)
         if not (self.streaming and self._stream_started):
             snapshot._validate_acid_base_names()
             with snapshot._stream_initialization():
@@ -881,6 +891,7 @@ class Lab:
     def step(self, dt) -> StepReport:
         """Advance by a positive finite width and report all discrete exchanges."""
         self._require_streaming('step')
+        self._validate_ph_coupling()
         if self._step_active:
             raise RuntimeError("step() is already in progress")
         width = _positive_finite(dt, 'dt')
@@ -1074,6 +1085,26 @@ class Lab:
         self._ode_max_substeps = _positive_int(value, 'ode_max_substeps')
 
     @property
+    def ph_coupling(self):
+        """Read-only pH coupling mode for the reaction stage."""
+        return self.__dict__.get('_ph_coupling', 'operator_split')
+
+    def _validate_ph_coupling(self):
+        if self.ph_coupling != 'implicit':
+            return
+        if self.ode_method != 'batched_stiff':
+            raise ValueError("ph_coupling='implicit' requires ode_method='batched_stiff'")
+        if self.__dict__.get('_implicit_ph_legacy'):
+            raise ValueError("ph_coupling='implicit' requires add_acid(total=...) "
+                             "and add_ion(read_only=True); legacy redistribution is unsupported")
+        if not self.__dict__.get('_implicit_ph_has_charge'):
+            raise ValueError("ph_coupling='implicit' requires a total-form acid or read-only ion "
+                             "with nonzero charge")
+        if (self.__dict__.get('_implicit_ph_has_reaction_term')
+                or not _is_zero_dcdt(self.dcdt.get('pH', 0))):
+            raise ValueError("ph_coupling='implicit' requires dcdt['pH'] to be zero")
+
+    @property
     def reaction_backend(self):
         """Engine for the batched stiff reaction stage."""
         return self.__dict__.get('_reaction_backend', 'numpy')
@@ -1208,10 +1239,16 @@ class Lab:
         # Generated Python functions and SciPy solver objects cannot be pickled.
         # Rebuild their namespaces from the restored state on the next step.
         state = self.__dict__.copy()
+        state.pop('_implicit_ph_bindings', None)
         if (state.get('_acid_base_bindings') or state.get('_phase_bindings')
-                or state.get('_reaction_backend') == 'compiled'):
+                or state.get('_reaction_backend') == 'compiled'
+                or state.get('_ph_coupling') == 'implicit'):
             state['dynamic_functions'] = self._pickle_dynamic_functions()
         return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._refresh_implicit_ph_bindings()
 
     def _pickle_dynamic_functions(self):
         excluded = (*_ODE_FUNCTION_KEYS, 'rates_vectorized', 'rates_vectorized_str')
@@ -1467,9 +1504,13 @@ class Lab:
             dt = _positive_finite(self.dt if dt is None else dt, 'dt')
         except ValueError:
             raise ValueError("dt must be a positive finite number") from None
+        self._validate_ph_coupling()
         with warnings.catch_warnings(record=True), np.errstate(all='ignore'):
             warnings.simplefilter('always')
-            unused = self._reaction_setup_snapshot()._expression_check()
+            snapshot = self._reaction_setup_snapshot()
+            unused = snapshot._expression_check()
+            if self.ph_coupling == 'implicit':
+                snapshot._compile_reaction_program(snapshot._reaction_dcdt())
             items = tuple(self._transport_check_items(dt))
             reaction = self._reaction_check_item(dt)
         if reaction is not None:
@@ -1832,6 +1873,8 @@ class Lab:
             raise ValueError("Henry partitioning requires species, not acid-base diagnostics.")
 
     def _validate_total(self, name):
+        if self.ph_coupling == 'implicit' and name == 'pH':
+            raise ValueError("The 'pH' diagnostic cannot be an implicit charge input.")
         if name not in self.species:
             raise ValueError(f"Acid-base total or read-only ion {name!r} must be a registered species.")
         for component in self.acid_base_components:
@@ -1846,8 +1889,12 @@ class Lab:
         if read_only:
             self._validate_total(name)
             component.update(species=(), total=name, diagnostics=())
+            if self.ph_coupling == 'implicit' and float(ion.charge) != 0.0:
+                self._implicit_ph_has_charge = True
         else:
             self._validate_legacy_acid_base_names([name])
+            if self.ph_coupling == 'implicit':
+                self._implicit_ph_legacy = True
         self.acid_base_components.append(component)
 
     def _validate_legacy_acid_base_names(self, names):
@@ -1880,6 +1927,8 @@ class Lab:
         if total is None:
             self._validate_legacy_acid_base_names(species)
             component = {'species': species, 'pH_object': acid}
+            if self.ph_coupling == 'implicit':
+                self._implicit_ph_legacy = True
         else:
             self._validate_total(total)
             self._validate_new_diagnostics(species)
@@ -1887,6 +1936,8 @@ class Lab:
                 self._add_diagnostic(name, total=total)
             component = {'species': (), 'total': total, 'diagnostics': tuple(species),
                          'pH_object': acid}
+            if self.ph_coupling == 'implicit' and np.any(acid.charge):
+                self._implicit_ph_has_charge = True
         self.acid_base_components.append(component)
 
     def add_background_charge(self, name):
@@ -2084,6 +2135,8 @@ class Lab:
             system.conc_to_molar = scale
             if self._acid_base_ready:
                 self._refresh_acid_base_constants()
+            else:
+                self._refresh_implicit_ph_bindings()
         except Exception:
             self._acid_base_pKw, self._conc_to_molar = previous
             for obj, state in (*component_states, (system, system_state)):
@@ -2105,6 +2158,35 @@ class Lab:
                 bindings[name][:] = values
             raise
         self.profiles['pH'] = pH
+        self._refresh_implicit_ph_bindings()
+
+    def _refresh_implicit_ph_bindings(self):
+        if self.ph_coupling != 'implicit':
+            return
+        bindings = self.__dict__.setdefault('_implicit_ph_bindings', {})
+        for key, value in zip(_implicit_ph.WATER_KEYS, (self._acid_base_pKw, self._conc_to_molar)):
+            self._write_implicit_ph_binding(bindings, key, value)
+        for a, component in enumerate(self.acid_base_components):
+            names = component.get('diagnostics', ())
+            keys = _implicit_ph.acid_keys(a, names)
+            if keys:
+                beta = component['pH_object']._log_beta
+                for k, key in enumerate(keys, 1):
+                    self._write_implicit_ph_binding(bindings, key, beta[..., k])
+
+    def _write_implicit_ph_binding(self, bindings, key, value):
+        if key not in bindings:
+            bindings[key] = np.empty(self.N)
+        bindings[key][:] = value
+
+    def _implicit_ph_structure(self):
+        rows = {name: j for j, name in enumerate(self.species)}
+        parts = []
+        for component in self.acid_base_components:
+            names = tuple('_pml_alpha_' + name for name in component['diagnostics'])
+            z = float(np.ravel(component['pH_object'].charge)[0])
+            parts.append((rows[component['total']], z, names))
+        return _implicit_ph.Structure(tuple(parts), self._water_diagnostic_names, self._background_charge)
 
     def background_charge_for_ph(self, pH, concentrations=None, *, i=0):
         """Calculate the background tracer concentration for a prescribed pH."""
@@ -2119,7 +2201,9 @@ class Lab:
         return -charge / system.conc_to_molar
 
     def _validate_acid_base_names(self):
-        diagnostics = self.__dict__.get('diagnostics')
+        diagnostics = self.__dict__.get('diagnostics') or ()
+        if self.ph_coupling == 'implicit':
+            diagnostics = {'pH', *diagnostics}
         if diagnostics:
             self._validate_diagnostic_expressions(diagnostics)
         for component in self.acid_base_components:
@@ -2257,13 +2341,16 @@ class Lab:
         species = {name: self.species[name] for name in self._physical_species() if name != 'TIME'}
         sides = parse(equation, species, self.constants, self.diagnostics)
         reaction = stoichiometry.Reaction(name, *sides, per)
-        if not reaction.net():
+        net = reaction.net()
+        if not net:
             raise ValueError(f"Reaction {name!r} changes no species: every species has the "
                              "same coefficient on both sides")
         self._validate_reaction_per(reaction)
         self._check_reaction_carriers(reaction)
         self.rates[name] = rate
         self.__dict__.setdefault('_reactions', {})[name] = reaction
+        if self.ph_coupling == 'implicit' and 'pH' in net:
+            self._implicit_ph_has_reaction_term = True
 
     def _validate_reaction_per(self, reaction):
         if reaction.per is not None:
@@ -2378,6 +2465,12 @@ class Lab:
         if phases:
             return ChainMap(self.constants, acid or {}, phases)
         return ChainMap(self.constants, acid) if acid else self.constants
+
+    def _reaction_constants(self):
+        if self.ph_coupling == 'implicit':
+            return ChainMap(self._implicit_ph_bindings, self.constants,
+                            self.__dict__.get('_phase_bindings', {}))
+        return self._expression_constants()
 
     def _expression_check(self) -> UnusedNames:
         """Raise ExpressionError for an invalid expression and return unused names."""
@@ -2553,19 +2646,27 @@ class Lab:
     def _batched_program_key(self):
         dcdt = self._reaction_dcdt()
         signed = self._allow_negative_species()
-        return (
+        key = (
             tuple((name, name in signed) for name in self.species),
             tuple((name, str(expr)) for name, expr in self._expression_functions().items()),
             tuple((name, str(expr)) for name, expr in self.rates.items()),
             tuple(sorted((name, str(expr)) for name, expr in dcdt.items())),
             frozenset(self._expression_constants()), self.non_negative_rates, self.N,
         )
+        if self.ph_coupling == 'implicit':
+            return (*key, ('implicit', self._implicit_ph_structure()))
+        return key
 
     def _compile_reaction_program(self, dcdt):
+        implicit = None
+        if self.ph_coupling == 'implicit':
+            self._validate_acid_base_names()
+            self._refresh_implicit_ph_bindings()
+            implicit = self._implicit_ph_structure()
         return reaction_ir.compile_reactions(
-            self.species, self._expression_functions(), self._expression_constants(), self.rates, dcdt,
+            self.species, self._expression_functions(), self._reaction_constants(), self.rates, dcdt,
             N=self.N, non_negative_rates=self.non_negative_rates,
-            allow_negative=self._allow_negative_species())
+            allow_negative=self._allow_negative_species(), implicit_ph=implicit)
 
     def _compile_batched(self):
         dcdt = self._reaction_dcdt()
@@ -2574,6 +2675,8 @@ class Lab:
             program = self._compile_reaction_program(dcdt)
             classification = None
         except reaction_ir.UnsupportedReaction as exc:
+            if self.ph_coupling == 'implicit':
+                raise
             program, classification = None, (exc.reason, exc.location, str(exc))
         self.dynamic_functions['batched_stiff'] = key, program, classification
 
@@ -2611,10 +2714,10 @@ class Lab:
 
         A mid-run method switch compiles only the entries missing from the cache.
         """
-        acid = self.__dict__.get('_acid_base_bindings')
-        phases = self.__dict__.get('_phase_bindings')
-        if acid or phases or self._expression_binding_ids:
-            ids = tuple(map(id, (acid or {}).values())) + tuple(map(id, (phases or {}).values()))
+        ids = tuple(id(value) for name in ('_acid_base_bindings', '_phase_bindings',
+                                           '_implicit_ph_bindings')
+                    for value in (self.__dict__.get(name) or {}).values())
+        if ids or self._expression_binding_ids:
             if ids != self._expression_binding_ids:
                 self._drop_compiled()
                 self._expression_binding_ids = ids
@@ -2645,6 +2748,8 @@ class Lab:
         """
         self._assert_setup()
         self._require_step_stage('pre_run_methods')
+        self._validate_ph_coupling()
+        self._refresh_implicit_ph_bindings()
         self._check_initial_negative()
         self._constants_changed_in_run = False
         self._validate_acid_base_names()
@@ -2811,7 +2916,7 @@ class Lab:
             self.profiles[name] = result[idx, :]
             self._refresh_transport_after_reaction(name, i)
 
-    def _batched_fallback(self, initial, key, classification, work):
+    def _batched_fallback(self, initial, key, classification, work, program=None):
         reason, location, message = classification
         classifications = self.__dict__.setdefault('_reaction_fallback_warnings', set())
         notice = (key, reason, location)
@@ -2820,8 +2925,7 @@ class Lab:
                 f"batched_stiff: {message}. Using scipy/{self.scipy_method}.",
                 desolver.ReactionFallbackWarning, stacklevel=_reaction_warning_stacklevel())
             classifications.add(notice)
-        code = self._batched_fallback_code()
-        dydt = self._exec_ode_function(code, 'f_vectorized', live_constants=True)
+        dydt = self._batched_fallback_rhs(program)
 
         def counted_rhs(t, y):
             work.rhs_calls += 1
@@ -2833,6 +2937,23 @@ class Lab:
             method=self.scipy_method, rtol=self.rtol, atol=self.atol,
             **self._reaction_jacobian_options())
         return result.reshape(self.N, -1).T
+
+    def _batched_fallback_rhs(self, program):
+        if self.ph_coupling != 'implicit':
+            code = self._batched_fallback_code()
+            return self._exec_ode_function(code, 'f_vectorized', live_constants=True)
+        constants = self._reaction_constants()
+        nodes = np.arange(self.N)
+
+        def dydt(t, y):
+            rhs = program.rhs(y.reshape(self.N, -1).T, constants, nodes)
+            if not np.isfinite(rhs).all():
+                node = int(np.flatnonzero(~np.isfinite(rhs).all(axis=0))[0])
+                raise desolver.ODESolverError(
+                    f'batched_stiff: nonfinite implicit SciPy RHS at node {node}, t={t:.17g}')
+            return rhs.T.ravel()
+
+        return dydt
 
     def _record_reaction_stats(self, work, route, reason, raw, clipped):
         previous = self._reaction_solver_stats or rosenbrock.ReactionSolverStats()
@@ -2884,7 +3005,7 @@ class Lab:
         work = rosenbrock._Work()
         if classification is None:
             try:
-                constants = self._expression_constants()
+                constants = self._reaction_constants()
                 reaction_ir.validate_constants(constants, self.N)
                 if self.reaction_backend == 'compiled':
                     done, work.last_backend_fallback = self._try_compiled_reactions(
@@ -2898,6 +3019,8 @@ class Lab:
                     atol=self.atol, max_attempts=self.ode_max_substeps, counts=work)
                 return result, work, 'ros3', None
             except reaction_ir.UnsupportedReaction as exc:
+                if self.ph_coupling == 'implicit':
+                    raise
                 classification = exc.reason, exc.location, str(exc)
             except rosenbrock.SingularTangent as exc:
                 work.last_backend = None
@@ -2905,7 +3028,7 @@ class Lab:
                 location = f'dcdt[{name!r}]'
                 reason = 'singular_analytical_jacobian'
                 classification = reason, location, f'{reason} at {location} ({exc})'
-        result = self._batched_fallback(initial, key, classification, work)
+        result = self._batched_fallback(initial, key, classification, work, program)
         reason, location, _ = classification
         return result, work, f'scipy/{self.scipy_method}', f'{reason} at {location}'
 
@@ -2917,7 +3040,13 @@ class Lab:
         initial = initial.reshape(len(names), self.N)
         raw, work, route, reason = self._solve_batched_reactions(initial, *self._batched_program())
         result = self._clip_reaction_concentrations(names, raw)
-        self._commit_negative_policy(i, names, raw)
+        if self.ph_coupling == 'implicit':
+            ph_row = names.index('pH')
+            result[ph_row] = raw[ph_row]
+            physical = np.arange(len(names)) != ph_row
+            self._commit_negative_policy(i, names[:ph_row] + names[ph_row + 1:], raw[physical])
+        else:
+            self._commit_negative_policy(i, names, raw)
         self._record_reaction_stats(work, route, reason, raw, result)
         if self._step_ledger is not None:
             self._step_ledger.reaction(names, initial, raw, result)
@@ -3024,10 +3153,14 @@ class Lab:
     def _reconstruct_rates_scipy(self):
         """Reconstruct the adaptive solvers' rates over all N points per timestep."""
         # Use vectorized rate function - processes all N spatial points at once
+        allow_negative = self._allow_negative_species()
+        if self.ph_coupling == 'implicit':
+            self._validate_acid_base_names()
+            allow_negative.add('pH')
         rates_vec_str = desolver.create_vectorized_rate_function(
             self.species, self._expression_functions(), self._expression_constants(), self.rates,
             self.N, non_negative_rates=self.non_negative_rates,
-            allow_negative=self._allow_negative_species(), _runtime_scalars=True)
+            allow_negative=allow_negative, _runtime_scalars=True)
         self.dynamic_functions['rates_vectorized_str'] = rates_vec_str
         self.dynamic_functions['rates_vectorized'] = self._exec_ode_function(
             rates_vec_str, 'rates_vectorized')

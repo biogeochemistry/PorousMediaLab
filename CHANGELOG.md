@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.24.0] - 2026-12-07
+
+### Added
+- `ph_coupling='implicit'` solves the charge balance inside every
+  `batched_stiff` reaction evaluation with exact implicit-function
+  derivatives in the NumPy and compiled ROS3 backends (#143).
+
 ## [4.23.0] - 2026-12-06
 
 ### Added

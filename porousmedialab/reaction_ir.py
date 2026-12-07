@@ -7,7 +7,7 @@ from types import MappingProxyType
 
 import numpy as np
 
-from porousmedialab import desolver
+from porousmedialab import _implicit_ph, desolver
 
 
 _CLIP_MIN = desolver.CONCENTRATION_CLIP_MIN
@@ -51,6 +51,7 @@ class ReactionIR:
     rates: tuple
     dcdt: tuple
     jac: MappingProxyType
+    ph_root: int | None = None
 
 
 class _Graph:
@@ -245,7 +246,18 @@ class _Tangents:
             for j in sorted(left.keys() | right.keys())
         }
 
+    def _ph_alpha(self, index, args, payload):
+        component, k, z = payload
+        mean = self.add('ph_charge', *args, payload=component)
+        delta = self.add('sub', self.graph.lit(z - k), mean)
+        return {-1: self.add('mul', self.graph.lit(-_implicit_ph.LN10),
+                            self.add('mul', index, delta))}
+
     def _derive(self, index, op, args, previous):
+        if op == 'ph':
+            return {-1: self.one}
+        if op == 'ph_alpha':
+            return self._ph_alpha(index, args, self.graph.nodes[index][2])
         if op in _PREDICATES or not args:
             return {}
         if op == 'where':
@@ -258,7 +270,7 @@ class _Tangents:
             return self._unary(op, args[0], directions[0], index)
         return self._binary(op, args, *directions, index)
 
-    def jacobian(self, seeds, outputs):
+    def jacobian(self, seeds, outputs, ph_root=None):
         previous = []
         masks = {}
         for index, (op, args, payload) in enumerate(tuple(self.graph.nodes)):
@@ -271,6 +283,8 @@ class _Tangents:
                                     self.add('le', raw, self.graph.lit(hi)))
             else:
                 previous.append(self._derive(index, op, args, previous))
+        if ph_root is not None:
+            return self._implicit_jacobian(outputs, previous, masks, ph_root)
         # Clip tangents factor out by column. Selecting zero after differentiation
         # also masks an undefined tangent of a species held outside its bounds.
         return {
@@ -278,6 +292,50 @@ class _Tangents:
             for i, index in enumerate(outputs)
             for j, derivative in sorted(previous[index].items())
         }
+
+
+    def _ph_partials(self, ph_root):
+        _, args, structure = self.graph.nodes[ph_root]
+        count = len(structure.components)
+        m = args[count + 1]
+        slope = self.add('ph_slope', ph_root)
+        for a, (row, z, names) in enumerate(structure.components):
+            if z == 0 and len(names) <= 1:
+                continue
+            raw = args[a]
+            mean = self.add('ph_charge', ph_root, payload=a) if names else self.graph.lit(z)
+            derivative = self.add('div', self.add('neg', self.add('mul', m, mean)), slope)
+            active = self.add('gt', raw, self.zero) if names else None
+            yield row, (derivative, active)
+
+    def _implicit_entry(self, column, fixed, ph_tangent, masks, partials):
+        direct = fixed.get(column)
+        if direct is not None:
+            direct = self.add('where', masks[column], direct, self.zero)
+        if ph_tangent is None or column not in partials:
+            return direct
+        partial, active = partials[column]
+        if ph_tangent != self.one:
+            # A zero tangent can select an inactive branch even if dp/dy overflows.
+            inactive = self.add('eq', ph_tangent, self.zero)
+            partial = self.add('where', inactive, self.zero, partial)
+        feedback = self._multiply(ph_tangent, partial)
+        if active is not None:
+            feedback = self.add('where', active, feedback, self.zero)
+        return feedback if direct is None else self.add('add', direct, feedback)
+
+    def _implicit_jacobian(self, outputs, previous, masks, ph_root):
+        partials = dict(self._ph_partials(ph_root))
+        always = self.graph.lit(True)
+        entries = {}
+        for i, index in enumerate(outputs):
+            fixed = dict(previous[index])
+            ph_tangent = fixed.pop(-1, None)
+            columns = fixed.keys() | partials.keys() if ph_tangent is not None else fixed
+            for j in sorted(columns):
+                entry = self._implicit_entry(j, fixed, ph_tangent, masks, partials)
+                entries[i, j] = self.add('where', always, entry, self.zero)
+        return entries
 
 
 def _binding_error(name, detail):
@@ -324,7 +382,24 @@ def _emit_node(op, args, payload, constant_slots):
         return f'Y[{payload}]'
     if op == 'clip':
         return f'np.clip(v{args[0]}, {payload[0]!r}, {payload[1]!r})'
+    if op in _implicit_ph.OPS:
+        return _emit_ph(op, args, payload)
     return _SOURCE[op].format(*(f'v{arg}' for arg in args))
+
+
+def _emit_ph(op, args, payload):
+    if op == 'ph':
+        count = len(payload.components)
+        rows = ', '.join(f'v{i}' for i in args[:count])
+        params = ', '.join(f'v{i}' for i in args[count:])
+        return f'_ph.roots(PH, ({rows},), ({params},), Y.shape[1])'
+    root = f'b{args[0]}'
+    if op == 'ph_alpha':
+        a, k, _ = payload
+        return f'_ph.alpha({root}, {a}, {k})'
+    if op == 'ph_charge':
+        return f'_ph.charge({root}, {payload})'
+    return f'_ph.slope({root})'
 
 
 _FINITE_LEAVES = frozenset(('species', 'clip', 'const', 'lit')) | _PREDICATES
@@ -358,6 +433,9 @@ def _emit_nodes(ir, roots, keys):
         expression = _emit_node(op, args, payload, slots)
         if op in ('species', 'clip', 'where') or any(arg in array_ops for arg in args):
             array_ops.add(index)
+        if op == 'ph':
+            lines.append(f'    b{index} = {expression}')
+            expression = f'_ph.ph(b{index})'
         _emit_assignment(lines, index, op, expression, index in array_ops)
         checks = _selected_checks(ir.nodes, op, args, guards)
         if checks:
@@ -387,9 +465,13 @@ def _emit_assignment(lines, index, op, expression, is_array):
 
 
 def _emit_kernel(ir, name, keys, roots, tail):
+    if ir.ph_root is not None:
+        roots = (*roots, ir.ph_root)
     body, guards = _emit_nodes(ir, roots, keys)
     for index in sorted(guards.keys() & set(roots)):
         body.append(f'    v{index} = np.where({guards[index]}, v{index}, np.nan)')
+    if ir.ph_root is not None:
+        body.append(f'    invalid_ph = np.isnan(v{ir.ph_root})')
     return '\n'.join([f'def {name}(Y, K):', *body, *tail])
 
 
@@ -401,7 +483,7 @@ def _jacobian_storage(ir):
         partials.append(partial)
         masks[j] = condition
         lines.append(f'    J[:, {i}, {j}] = v{partial}')
-    if masks:
+    if masks and ir.ph_root is None:
         lines.append('    outside = np.zeros(Y.T.shape, dtype=bool)')
         for j, condition in sorted(masks.items()):
             lines.append(f'    outside[:, {j}] = ~v{condition}')
@@ -418,6 +500,10 @@ def _compile_kernels(ir, keys):
     jac_roots, storage = _jacobian_storage(ir)
     jac_tail.extend(storage)
     rate_items = ', '.join(f'np.broadcast_to(v{i}, (Y.shape[1],))' for i in ir.rates)
+    if ir.ph_root is not None:
+        rhs_tail.append('    F[:, invalid_ph] = np.nan')
+        jac_tail.append('    J[invalid_ph] = np.nan')
+        rate_items = ', '.join(f'np.where(invalid_ph, np.nan, v{i})' for i in ir.rates)
     source = '\n\n'.join((
         _emit_kernel(ir, 'rhs', keys, rhs, [*rhs_tail, '    return F']),
         _emit_kernel(ir, 'rhs_jac', keys, (*rhs, *jac_roots),
@@ -425,6 +511,8 @@ def _compile_kernels(ir, keys):
         _emit_kernel(ir, 'rates', keys, ir.rates, [f'    return [{rate_items}]']),
     ))
     scope = {'np': np}
+    if ir.ph_root is not None:
+        scope.update(_ph=_implicit_ph, PH=ir.nodes[ir.ph_root][2])
     exec(compile(source, '<pml-reactions>', 'exec'), scope)
     return source, scope['rhs'], scope['rhs_jac'], scope['rates']
 
@@ -478,18 +566,46 @@ def _ordered_functions(functions):
         raise
 
 
-def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative):
-    graph = _Graph()
-    bindings, seeds = {}, {}
-    assigned = set(species) | set(keys) | functions.keys() | rates.keys()
+def _bind_implicit_ph(graph, bindings, structure, raw):
+    params = tuple(bindings[name] for name in structure.keys)
+    root = graph.add('ph', *(raw[row] for row, _, _ in structure.components),
+                     *params, payload=structure)
+    bindings['pH'] = root
+    pkw, m = params[:2]
+    base = graph.lit(10.0)
+    hydrogen, hydroxide = structure.water
+    if hydrogen is not None:
+        bindings[hydrogen] = graph.add('div', graph.add('pow', base, graph.add('neg', root)), m)
+    if hydroxide is not None:
+        bindings[hydroxide] = graph.add('div', graph.add('pow', base, graph.add('sub', root, pkw)), m)
+    for a, (_, z, names) in enumerate(structure.components):
+        acid_params = (bindings[key] for key in _implicit_ph.acid_keys(a, names))
+        args = (root, *acid_params)
+        for k, name in enumerate(names):
+            bindings[name] = graph.add('ph_alpha', *args, payload=(a, k, z))
+    return root
+
+
+def _species_bindings(graph, species, allow_negative):
+    bindings, seeds, raw = {}, {}, []
     for i, name in enumerate(species):
-        raw = graph.add('species', payload=i)
+        node = graph.add('species', payload=i)
+        raw.append(node)
         lo = -_CLIP_MAX if name in allow_negative else _CLIP_MIN
-        index = graph.add('clip', raw, payload=(lo, _CLIP_MAX))
+        index = graph.add('clip', node, payload=(lo, _CLIP_MAX))
         bindings[name] = index
         seeds[index] = i
+    return bindings, seeds, raw
+
+
+def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative,
+              implicit_ph=None):
+    graph = _Graph()
+    bindings, seeds, raw = _species_bindings(graph, species, allow_negative)
     for name in keys:
         bindings[name] = graph.add('const', payload=name)
+    ph_root = None if implicit_ph is None else _bind_implicit_ph(graph, bindings, implicit_ph, raw)
+    assigned = bindings.keys() | functions.keys() | rates.keys()
     for name, expr in _ordered_functions(functions):
         bindings[name] = _lower(graph, bindings, assigned, 'functions', name, expr)
     rate_ids = []
@@ -498,14 +614,14 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
         bindings[name] = graph.add('relu', value) if non_negative_rates else value
         rate_ids.append(bindings[name])
     outputs = tuple(_lower(graph, bindings, assigned, 'dcdt', name, dcdt[name]) for name in species)
-    jacobian = _Tangents(graph).jacobian(seeds, outputs)
-    return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs, MappingProxyType(jacobian))
+    jacobian = _Tangents(graph).jacobian(seeds, outputs, ph_root)
+    return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs, MappingProxyType(jacobian), ph_root)
 
 
 def compile_reactions(species, functions, constants, rates, dcdt, *, N,
-                      non_negative_rates=True, allow_negative=()):
+                      non_negative_rates=True, allow_negative=(), implicit_ph=None):
     """Compile the model structure. Constant values are checked at integration time."""
     desolver._validate_dcdt_species(species, dcdt)
     keys = tuple(sorted(constants))
-    ir = _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative)
+    ir = _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative, implicit_ph)
     return ReactionProgram(ir, keys, N, *_compile_kernels(ir, keys))

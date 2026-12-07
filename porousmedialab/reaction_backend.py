@@ -304,16 +304,17 @@ def _lowering(model, program):
 
 def prepare(model) -> None:
     """Warm the configured ROS3 dispatcher without advancing the model."""
+    model._validate_ph_coupling()
     try:
-        numba = _import_numba()
+        numba = None if model.ph_coupling == 'implicit' else _import_numba()
         snapshot = model._reaction_setup_snapshot()
         snapshot._expression_check()
         program = snapshot._compile_reaction_program(snapshot._reaction_dcdt())
-        constants = snapshot._expression_constants()
+        constants = snapshot._reaction_constants()
         reaction_ir.validate_constants(constants, snapshot.N)
         lowering = reaction_lowering.lower(program, tuple(snapshot.species))
         lowering.params(constants, snapshot.N)
-        _dispatcher(numba, lowering, snapshot.reaction_threads > 1)
+        _dispatcher(numba or _import_numba(), lowering, snapshot.reaction_threads > 1)
     except _Unavailable as exc:
         raise RuntimeError(str(exc)) from None
 
