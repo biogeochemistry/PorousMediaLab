@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import math
 from math import inf, isfinite
 
 import numpy as np
@@ -240,11 +241,57 @@ def _amount(value):
     return _number(value)
 
 
+def _zero_sum_tables():
+    # NumPy fixes the sign of an all-zero sum. Record it once from NumPy itself.
+    signs = (0.0, -0.0)
+    single = tuple(float(np.sum(value)) for value in signs)
+    sides = {}
+    for top in (0.0, -0.0, 1.0, -1.0):
+        for bottom in (0.0, -0.0, 1.0, -1.0):
+            pair = np.asarray([top, bottom])
+            # Keys use the classes of the values that enter max(., 0); only non-positive pairs reach it.
+            if -top <= 0 and -bottom <= 0:
+                sides[_zero_class(-top), _zero_class(-bottom), 'in'] = float(np.maximum(-pair, 0).sum())
+            if top <= 0 and bottom <= 0:
+                sides[_zero_class(top), _zero_class(bottom), 'out'] = float(np.maximum(pair, 0).sum())
+    return single, sides
+
+
+def _zero_class(value):
+    if value:
+        return 'x'
+    return 'n' if math.copysign(1.0, value) < 0 else 'p'
+
+
+def _side_total(a, b, key):
+    # Sum of max(a, 0) and max(b, 0) for finite a and b, bitwise equal to the NumPy reduction.
+    if a > 0:
+        return a + b if b > 0 else a
+    if b > 0:
+        return b
+    return _ZERO_SIDES[_zero_class(a), _zero_class(b), key]
+
+
+def _scalar_total(value):
+    return value if value else _ZERO_SINGLE[math.copysign(1.0, value) < 0]
+
+
 def _flux_totals(top, bottom, exchange):
+    if (type(top) is float and type(bottom) is float and type(exchange) is float
+            and math.isfinite(top) and math.isfinite(bottom) and math.isfinite(exchange)):
+        return (_scalar_total(top), _scalar_total(bottom), _side_total(-top, -bottom, 'in'),
+                _side_total(top, bottom, 'out'), _scalar_total(exchange))
+    return _flux_totals_numpy(top, bottom, exchange)
+
+
+def _flux_totals_numpy(top, bottom, exchange):
     sides = np.asarray([top, bottom])
     return (float(np.sum(top)), float(np.sum(bottom)),
             float(np.maximum(-sides, 0).sum()), float(np.maximum(sides, 0).sum()),
             float(np.sum(exchange)))
+
+
+_ZERO_SINGLE, _ZERO_SIDES = _zero_sum_tables()
 
 
 def _species_balance(name, start, end, fluxes, sources):
