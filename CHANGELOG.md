@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.24.1] - 2026-12-08
+
+### Changed
+- Streaming and batched steps spend less time outside the reaction kernel:
+  packed reaction parameters are reused while constants are unchanged, flux
+  totals and boundary pins avoid redundant NumPy calls, and imported states
+  compute acid fractions once. Results are bitwise identical to 4.24.0 (#145).
+
 ## [4.24.0] - 2026-12-07
 
 ### Added

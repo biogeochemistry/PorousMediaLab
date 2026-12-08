@@ -913,3 +913,56 @@ def test_step_uses_local_telemetry_maxima_across_strang_halves(monkeypatch):
     assert first.reaction_solver_stats.max_clip_correction == pytest.approx(3.)
     assert second.reaction_solver_stats.max_clip_correction == pytest.approx(.2)
     assert model.reaction_solver_stats.max_clip_correction == pytest.approx(3.)
+
+
+def test_failed_step_then_retry_is_bitwise_with_live_param_memo():
+    from porousmedialab import reaction_backend
+
+    compiled = reaction_backend.available()
+    bname = 'compiled' if compiled else 'numpy'
+
+    def make():
+        model = Column(1.0, 0.25, 1.0, 0.04, ode_method='batched_stiff',
+                       reaction_backend=bname, streaming=True, negative_policy='raise')
+        model.add_species(0.7, 'A', 0.02, np.linspace(1.0, 0.6, model.N),
+                          0.0, 'flux', 0.0, 'flux')
+        model.constants['k'] = 1.0
+        model.dcdt['A'] = '-k'
+        return model
+
+    model = make()
+    model.step(0.04)
+    if not compiled:
+        _, program, _ = model._batched_program()
+        lowering = reaction_backend._lowering(model, program)
+        reaction_backend._live_params(model, lowering, model._reaction_constants(), model.N)
+    assert 'reaction_params' in model.dynamic_functions
+    pre_fail_entry = model.dynamic_functions['reaction_params']
+    checkpoint = model.get_state()
+
+    # Force a NegativeConcentrationError; transaction rollback restores pre-step memo entry.
+    model.set_constants(k=100.0)
+    with pytest.raises(NegativeConcentrationError):
+        model.step(0.04)
+    assert model.dynamic_functions.get('reaction_params') is pre_fail_entry
+    assert pickle.dumps(model.get_state()) == pickle.dumps(checkpoint)
+
+    # Change constant and retry: must match a fresh model bitwise.
+    model.set_constants(k=2.0)
+    report = model.step(0.04)
+    fresh = make()
+    fresh.step(0.04)
+    fresh.set_constants(k=2.0)
+    fresh.dynamic_functions.pop('reaction_params', None)
+    fresh_report = fresh.step(0.04)
+    assert_bits(report, fresh_report)
+    assert_bits(model.state, fresh.state)
+    if not compiled:
+        _, program, _ = model._batched_program()
+        lowering = reaction_backend._lowering(model, program)
+        p_live, g_live = reaction_backend._live_params(
+            model, lowering, model._reaction_constants(), model.N)
+        p_ref, g_ref = lowering.params(model._reaction_constants(), model.N)
+        assert_bits(p_live, p_ref)
+        assert_bits(g_live, g_ref)
+

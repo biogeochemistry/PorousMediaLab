@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 from types import ModuleType
 from weakref import WeakValueDictionary
+from math import copysign
 import os
 import re
 import sys
@@ -357,6 +358,49 @@ def _accumulate(work, counts):
     work.max_node_attempts = int(counts[:, 3].max(initial=0))
 
 
+def _same_value(value, stored):
+    # Bitwise identity of one bound value: Python type, dtype, shape and bytes.
+    kind = type(value)
+    if kind is not type(stored):
+        return False
+    if kind is float:
+        return value == stored and (value != 0.0 or copysign(1.0, value) == copysign(1.0, stored))
+    if kind is int or kind is bool:
+        return value == stored
+    return (value.dtype == stored.dtype and value.shape == stored.shape
+            and value.tobytes() == stored.tobytes())
+
+
+def _stored_value(value):
+    kind = type(value)
+    if kind is float or kind is int or kind is bool:
+        return value
+    if (kind is np.ndarray or isinstance(value, np.generic)) and not value.dtype.hasobject:
+        return value.copy()
+    return None
+
+
+def _live_params(model, lowering, constants, size):
+    """Reuse packed parameters while every bound value is bitwise unchanged.
+
+    Validity relies on ``Lowering.pack`` reading only ``bound``, ``size``, and
+    immutable fields of the frozen ``Lowering``.
+    """
+    bound = lowering.bind(constants, size)
+    functions = model.dynamic_functions
+    cached = functions.get('reaction_params')
+    if (bound is not None and cached is not None and cached[0] is lowering and cached[1] == size
+            and len(bound) == len(cached[2]) and all(map(_same_value, bound, cached[2]))):
+        return cached[3], cached[4]
+    params, guards = lowering.pack(bound, size)
+    stored = None if bound is None else tuple(map(_stored_value, bound))
+    if stored is None or any(value is None for value in stored):
+        functions.pop('reaction_params', None)
+    else:
+        functions['reaction_params'] = lowering, size, stored, params, guards
+    return params, guards
+
+
 def integrate(model, program, Y0, constants, counts):
     """Advance the raw states using the model's compiled backend configuration."""
     numba = _import_numba()
@@ -373,7 +417,7 @@ def integrate(model, program, Y0, constants, counts):
         raise ODESolverError(
             f'batched_stiff: nonfinite_initial_state at node {invalid[0]}, t=0, h={dt:.17g}, dt={dt:.17g}')
     size = Y.shape[1]
-    params, guards = lowering.params(constants, size)
+    params, guards = _live_params(model, lowering, constants, size)
     threads = model.reaction_threads
     run = _dispatcher(numba, lowering, threads > 1)
     work = np.zeros((size, 6), dtype=np.int64)

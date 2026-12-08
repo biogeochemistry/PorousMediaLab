@@ -389,3 +389,154 @@ def test_daily_vector_forcing_matches_independent_cells():
                                 initial=batch.X.concentration[cell, 0])
         simulate(single, temperature[cell])
         assert_relative_error(batch.X.concentration[cell], single.X.concentration[0], 1e-13)
+
+
+def test_constant_and_profile_fast_paths_match_slow_path():
+    class _ArraySubclass(np.ndarray):
+        pass
+
+    class _FloatSubclass(float):
+        pass
+
+    batch = simple_reactor('batched_stiff', N=3)
+
+    def slow_constant_value(name, value):
+        expected = f"constant {name!r} requires a finite real scalar or shape ({batch.N},) for N={batch.N}"
+        try:
+            array = np.asarray(value)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"{expected}, got {type(value).__name__} with no regular shape") from error
+        if array.dtype.kind in 'iuf' and array.shape in ((), (batch.N,)):
+            with np.errstate(over='ignore'):
+                normalized = np.asarray(array, dtype=np.float64)
+            if np.isfinite(normalized).all():
+                return float(normalized) if normalized.ndim == 0 else normalized
+        raise ValueError(f"{expected}, got shape {array.shape} and dtype {array.dtype}")
+
+    def slow_input_profile(name, value):
+        message = f"state profile for {name!r} must be a finite real array of shape ({batch.N},)"
+        try:
+            row = np.asarray(value)
+            if row.dtype.kind not in 'iuf' or row.shape != (batch.N,):
+                raise ValueError(message)
+            with np.errstate(over='ignore', under='ignore'):
+                row = row.astype(float, copy=True)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(message) from None
+        if not np.all(np.isfinite(row)):
+            raise ValueError(message)
+        return row
+
+    non_contig = np.arange(6, dtype=np.float64)[::2]
+    assert not non_contig.flags.c_contiguous
+    f64_vec = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    f64_sub = np.array([1.0, 2.0, 3.0], dtype=np.float64).view(_ArraySubclass)
+    f32_vec = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    i64_vec = np.array([1, 2, 3], dtype=np.int64)
+
+    cases = [
+        1.5, -0.0, _FloatSubclass(2.5), np.float64(1.5), np.array(1.5, dtype=np.float64),
+        f64_vec, non_contig, f64_sub,
+        2, i64_vec, np.float32(1.5), f32_vec,
+        True, np.bool_(False), np.array([True, False, True]),
+        float('nan'), float('inf'), float('-inf'),
+        np.array([1.0, np.nan, 3.0]), np.array([1.0, np.inf, 3.0]), np.array(np.nan),
+        np.array([1.0, 2.0], dtype=np.float64), np.ones((3, 1), dtype=np.float64),
+    ]
+
+    for value in cases:
+        try:
+            expected_c = slow_constant_value('k', value)
+        except ValueError as slow_err:
+            with pytest.raises(ValueError) as fast_err:
+                batch._constant_value('k', value)
+            assert str(fast_err.value) == str(slow_err)
+        else:
+            actual_c = batch._constant_value('k', value)
+            assert type(actual_c) is type(expected_c), (value, type(actual_c), type(expected_c))
+            if isinstance(expected_c, np.ndarray):
+                assert actual_c.dtype == np.float64 and actual_c.shape == expected_c.shape
+                assert actual_c.tobytes() == expected_c.tobytes()
+                if type(value) is np.ndarray and value.dtype == np.float64 and value.shape == (batch.N,):
+                    assert actual_c is value
+                else:
+                    assert actual_c is not value
+            else:
+                assert np.float64(actual_c).tobytes() == np.float64(expected_c).tobytes()
+
+        try:
+            expected_p = slow_input_profile('X', value)
+        except ValueError as slow_err:
+            with pytest.raises(ValueError) as fast_err:
+                batch._input_profile('X', value)
+            assert str(fast_err.value) == str(slow_err)
+        else:
+            actual_p = batch._input_profile('X', value)
+            assert type(actual_p) is np.ndarray and actual_p.dtype == np.float64
+            assert actual_p.shape == expected_p.shape
+            assert actual_p.tobytes() == expected_p.tobytes()
+            assert actual_p is not value
+
+
+def test_acid_base_constants_respeciate_eagerly(monkeypatch):
+    def make_batch():
+        model = Batch(1.0, 0.01, 'batched_stiff', N=4, streaming=True)
+        model.add_species('DIC', [2.0, 2.1, 2.2, 2.3])
+        model.add_species('Bg', [-1.0, -1.0, -1.0, -1.0], allow_negative=True)
+        model.add_acid(['CO2aq', 'HCO3', 'CO3'], [6.3, 10.3], total='DIC')
+        model.add_background_charge('Bg')
+        model.add_water_diagnostics()
+        model.set_acid_base_constants(conc_to_molar=1e-3)
+        model.dcdt['DIC'] = '0.0'
+        model.dcdt['Bg'] = '0.0'
+        model.step(0.01)
+        return model
+
+    model = make_batch()
+    ph_before = model.profiles['pH'].copy()
+    model.set_constants(pKa={'DIC': [6.0, 10.0]})
+
+    # Before any read surface or step, profiles['pH'] and bindings are already respeciated.
+    assert model.profiles['pH'].tobytes() != ph_before.tobytes()
+    oracle = make_batch()
+    oracle.set_constants(pKa={'DIC': [6.0, 10.0]})
+    oracle_ph = oracle._solve_acid_base_profile(None, ph_before, save_solution=True)
+    oracle._update_acid_base_diagnostics(None, oracle_ph)
+    assert model.profiles['pH'].tobytes() == oracle_ph.tobytes()
+    assert model._acid_base_bindings.keys() == oracle._acid_base_bindings.keys()
+    for name in oracle._acid_base_bindings:
+        assert model._acid_base_bindings[name].tobytes() == oracle._acid_base_bindings[name].tobytes()
+
+    # set_state(mapping) must compute diagnostics in one pass and populate slot 1 eagerly.
+    ph_before_import = model.profiles['pH'].copy()
+    diag_slots = []
+    orig_update = model._update_acid_base_diagnostics
+
+    def spy_update(slot, pH):
+        diag_slots.append(slot)
+        return orig_update(slot, pH)
+
+    monkeypatch.setattr(model, '_update_acid_base_diagnostics', spy_update)
+    new_state = {
+        'DIC': np.array([2.6, 2.4, 2.0, 1.8]),
+        'Bg': np.array([-1.3, -1.1, -0.9, -0.7]),
+    }
+    model.set_state(new_state)
+    assert diag_slots == [1]
+
+    oracle_import = deepcopy(oracle)
+    for name, row in new_state.items():
+        oracle_import.species[name]['concentration'][:, 1] = row
+        oracle_import.profiles[name] = oracle_import.species[name]['concentration'][:, 1]
+    oracle_ph2 = oracle_import._solve_acid_base_profile(None, ph_before_import, save_solution=True)
+    oracle_import._update_acid_base_diagnostics(1, oracle_ph2)
+
+    assert model.profiles['pH'].tobytes() == oracle_ph2.tobytes()
+    assert model.species['pH']['concentration'][:, 1].tobytes() == oracle_ph2.tobytes()
+    for diag in ('CO2aq', 'HCO3', 'CO3', 'H', 'OH'):
+        assert (model.diagnostics[diag]['concentration'][:, 1].tobytes()
+                == oracle_import.diagnostics[diag]['concentration'][:, 1].tobytes()), diag
+    for name in oracle_import._acid_base_bindings:
+        assert (model._acid_base_bindings[name].tobytes()
+                == oracle_import._acid_base_bindings[name].tobytes()), name
+

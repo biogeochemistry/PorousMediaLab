@@ -1484,3 +1484,103 @@ class TestColumnDirectDcdt:
 
         # A reaction step would apply the concentration floor.
         np.testing.assert_array_equal(col.species['A']['concentration'], 0.0)
+
+
+@pytest.mark.parametrize('grid_kind', ['uniform', 'from_grid'])
+@pytest.mark.parametrize('top_kind', ['dirichlet', 'flux', 'total_flux'])
+@pytest.mark.parametrize('bot_kind', ['dirichlet', 'flux', 'total_flux'])
+@pytest.mark.parametrize('pin_step', [0, 1])
+def test_boundary_update_without_rhs_matches_boundary_functions(
+        monkeypatch, grid_kind, top_kind, bot_kind, pin_step):
+    from porousmedialab import _column_transport
+
+    def make_col(with_exchange=False):
+        if grid_kind == 'uniform':
+            col = Column(1.0, 0.2, 0.1, 0.01, w=0.05, streaming=True)
+        else:
+            col = Column.from_grid([0.0, 0.05, 0.15, 0.35, 0.65, 1.0], 0.1, 0.01, w=0.05, streaming=True)
+        col.add_species(0.7, 'A', 0.02, np.linspace(1.0, 2.0, col.N),
+                        2.5, top_kind, 0.3, bot_kind)
+        if with_exchange:
+            col.add_nonlocal_exchange('A', 0.5)
+        col.step(0.01)
+        return col
+
+    col = make_col(with_exchange=False)
+    oracle_col = make_col(with_exchange=False)
+    profile = np.linspace(0.8, 1.9, col.N)
+    old_top, old_bottom = 0.5, 1.1
+
+    sp = col.species['A']
+    oracle_sp = oracle_col.species['A']
+    sp['_boundary_pending'] = np.array([1.2, 0.0, -0.7, 0.0], dtype=float)
+    oracle_sp['_boundary_pending'] = sp['_boundary_pending'].copy()
+
+    # Fast path must not call desolver._apply_boundary_values / _column_transport.apply_boundary_values.
+    called = []
+    orig_uniform = desolver._apply_boundary_values
+    orig_grid = _column_transport.apply_boundary_values
+
+    def spy_uniform(*args, **kwargs):
+        called.append('uniform')
+        return orig_uniform(*args, **kwargs)
+
+    def spy_grid(*args, **kwargs):
+        called.append('grid')
+        return orig_grid(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desolver, '_apply_boundary_values', spy_uniform)
+        patch.setattr(_column_transport, 'apply_boundary_values', spy_grid)
+        actual_prof, actual_rhs = col._apply_legacy_boundary_update(
+            sp, profile.copy(), False, pin_step, old_top, old_bottom)
+    assert called == []
+    assert actual_rhs is None
+
+    # Oracle: direct call to the underlying boundary function + Dirichlet re-pin booking.
+    top, bottom = oracle_col._bc_kinds(oracle_sp)
+    end = oracle_sp.get('_bc_end')
+    lam, _ = oracle_sp.get('_scheme', (0.5, 0.5))
+    if grid_kind == 'uniform':
+        oracle_prof, oracle_rhs = orig_uniform(
+            oracle_sp.get('AR'), profile.copy(), top, oracle_sp['bc_top_value'],
+            bottom, oracle_sp['bc_bot_value'], oracle_col._capacity(oracle_sp),
+            oracle_sp['D'], oracle_col.dt, oracle_col.dx, rhs=False, out=None,
+            end=end, lam=lam, exchange=None, c0bar=0.0)
+    else:
+        oracle_prof, oracle_rhs = orig_grid(
+            oracle_col._grid, oracle_sp.get('AR'), profile.copy(), (top, bottom),
+            (oracle_sp['bc_top_value'], oracle_sp['bc_bot_value']),
+            oracle_col._capacity(oracle_sp), oracle_col.dt, rhs=False, out=None,
+            end=end, lam=lam, exchange=None, c0bar=0.0)
+    if pin_step >= 1 and oracle_sp['int_transport']:
+        oracle_col._book_dirichlet_repin(oracle_sp, oracle_prof, (top, bottom), old_top, old_bottom)
+
+    assert oracle_rhs is None
+    assert actual_prof.tobytes() == oracle_prof.tobytes()
+    assert sp['_boundary_pending'].tobytes() == oracle_sp['_boundary_pending'].tobytes()
+
+    # Exchange species must still take the old path even when rhs=False.
+    if top_kind == 'dirichlet' and bot_kind == 'flux':
+        ex_col = make_col(with_exchange=True)
+        ex_sp = ex_col.species['A']
+        ex_sp['_boundary_pending'] = np.zeros(4, dtype=float)
+        ex_called = []
+
+        def spy_ex_uniform(*args, **kwargs):
+            ex_called.append('uniform')
+            return orig_uniform(*args, **kwargs)
+
+        def spy_ex_grid(*args, **kwargs):
+            ex_called.append('grid')
+            return orig_grid(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(desolver, '_apply_boundary_values', spy_ex_uniform)
+            patch.setattr(_column_transport, 'apply_boundary_values', spy_ex_grid)
+            ex_prof, ex_rhs = ex_col._apply_legacy_boundary_update(
+                ex_sp, profile.copy(), False, pin_step, old_top, old_bottom)
+        assert ex_called == ['uniform' if grid_kind == 'uniform' else 'grid']
+        assert ex_rhs is None
+        assert ex_prof[0] == ex_sp['bc_top_value']
+

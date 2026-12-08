@@ -1639,6 +1639,15 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _apply_legacy_boundary_update(self, species, profile, rhs, pin_step, old_top, old_bottom):
         top, bottom = self._bc_kinds(species)
+        if not rhs and species.get('_exchange') is None:
+            # Without a right-hand side both grid kinds only pin the Dirichlet values.
+            if top is _DIRICHLET:
+                profile[0] = species['bc_top_value']
+            if bottom is _DIRICHLET:
+                profile[-1] = species['bc_bot_value']
+            if pin_step >= 1 and species['int_transport']:
+                self._book_dirichlet_repin(species, profile, (top, bottom), old_top, old_bottom)
+            return profile, None
         out = species.get('_rhs_buffer')
         if rhs and out is None:
             out = species['_rhs_buffer'] = np.empty(self.N)

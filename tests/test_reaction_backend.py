@@ -1483,3 +1483,413 @@ def test_t12_native_endpoint_uses_existing_negative_commit_policy(native, policy
     assert_allclose(report.reaction_amounts['A'], -.5, rtol=0, atol=1e-14)
     assert report.clamp_count == int(policy == 'clip')
     assert_allclose(model.state['A'], 1e-16 if policy == 'clip' else -.25, rtol=0, atol=1e-14)
+
+
+def _assert_live_params_match_oracle(model):
+    _, program, _ = model._batched_program()
+    lowering = backend._lowering(model, program)
+    constants = model._reaction_constants()
+    actual_p, actual_g = backend._live_params(model, lowering, constants, model.N)
+    oracle_p, oracle_g = lowering.params(constants, model.N)
+    assert actual_p.dtype == oracle_p.dtype and actual_p.shape == oracle_p.shape
+    assert actual_p.tobytes() == oracle_p.tobytes()
+    assert actual_g.dtype == oracle_g.dtype and actual_g.shape == oracle_g.shape
+    assert actual_g.tobytes() == oracle_g.tobytes()
+
+
+def _build_live_param_model(kind, coupling, *, backend_name='compiled', with_acid=True):
+    dt = 0.01
+    if kind == 'batch':
+        model = Batch(1.0, dt, 'batched_stiff', N=1, streaming=True,
+                      reaction_backend=backend_name, ph_coupling=coupling)
+        model.add_species('A', 1.2)
+        if with_acid:
+            model.add_species('DIC', 2.0)
+            model.add_species('Bg', -1.0, allow_negative=True)
+        a_init = np.array([0.3])
+    else:
+        model = Column(1.0, 0.25, 1.0, dt, ode_method='batched_stiff', streaming=True,
+                       reaction_backend=backend_name, ph_coupling=coupling)
+        model.add_species(0.7, 'A', 0.02, np.linspace(1.0, 1.4, model.N),
+                          1.0, 'dirichlet', 0.0, 'flux')
+        if with_acid:
+            model.add_species(0.7, 'DIC', 0.02, np.full(model.N, 2.0),
+                              2.0, 'dirichlet', 0.0, 'flux')
+            model.add_species(0.7, 'Bg', 0.02, np.full(model.N, -1.0),
+                              -1.0, 'dirichlet', 0.0, 'flux', allow_negative=True)
+        a_init = np.linspace(0.2, 0.6, model.N)
+    if with_acid:
+        model.add_acid(['CO2aq', 'HCO3', 'CO3'], [6.3, 10.3], total='DIC')
+        model.add_background_charge('Bg')
+        model.add_water_diagnostics()
+        model.set_acid_base_constants(conc_to_molar=1e-3)
+    model.constants['k'] = 0.5
+    model.constants['a'] = a_init.copy()
+    if with_acid:
+        model.rates['decay'] = 'a * A + 1e-3 * HCO3'
+        model.dcdt['A'] = '-decay - k * A'
+        model.dcdt['DIC'] = '0.1 * decay'
+        model.dcdt['Bg'] = '0.0'
+    else:
+        model.dcdt['A'] = 'k * A - a * A'
+    return model
+
+
+def _apply_live_param_mutation(model, mutation):
+    n = model.N
+    if mutation == 'rebind_scalar':
+        model.constants['k'] = 2.0
+    elif mutation == 'negative_zero':
+        model.constants['k'] = -0.0
+    elif mutation == 'inplace_element':
+        model.constants['a'][-1] += 1e-12
+    elif mutation == 'inplace_copyto':
+        np.copyto(model.constants['a'], np.linspace(0.4, 0.8, n))
+    elif mutation == 'inplace_slice':
+        model.constants['a'][:] = np.linspace(0.5, 0.9, n)
+    elif mutation == 'inplace_fill':
+        model.constants['a'].fill(0.45)
+    elif mutation == 'set_constants_scalar':
+        model.set_constants(k=1.75)
+    elif mutation == 'set_constants_array':
+        model.set_constants(a=np.linspace(0.15, 0.55, n))
+    elif mutation == 'set_acid_base_constants':
+        model.set_constants(pKa={'DIC': [6.1, 10.1]}, pKw=13.8, conc_to_molar=2e-3)
+    elif mutation == 'set_acid_base_method':
+        model.set_acid_base_constants(pKa={'DIC': [6.2, 10.2]}, pKw=13.9, conc_to_molar=1.5e-3)
+    elif mutation == 'speciation_refresh':
+        mapping = {name: model.profiles[name].copy() for name in model._physical_species()}
+        mapping['DIC'] = mapping['DIC'] + 0.3
+        mapping['Bg'] = mapping['Bg'] - 0.15
+        model.set_state(mapping)
+    elif mutation == 'structural_rate_dcdt':
+        model.rates['decay'] = '(1.2 * k + a) * A + 1e-3 * HCO3'
+        model.dcdt['A'] = '-1.1 * decay'
+    elif mutation == 'structural_policy':
+        model.non_negative_rates = True
+        model.negative_policy = 'allow'
+    elif mutation == 'structural_species_function':
+        model.functions['scale'] = '2.0 * k'
+        if isinstance(model, Column):
+            model.add_species(0.7, 'B', 0.02, np.full(n, 0.5), 0.5, 'dirichlet', 0.0, 'flux')
+        else:
+            model.add_species('B', 0.5)
+        model.dcdt['B'] = '0.05 * scale * A'
+    elif mutation == 'structural_add_reaction':
+        model.add_reaction('mineralization', 'A -> DIC', '0.02 * A')
+    elif mutation == 'backend_switch':
+        model.reaction_backend = 'numpy'
+        assert 'reaction_params' not in model.dynamic_functions
+        model.reaction_backend = 'compiled'
+    elif mutation == 'ode_method_and_reset':
+        model.ode_method = 'scipy'
+        model.ode_method = 'batched_stiff'
+        model.reset()
+        model.constants['k'] = 1.25
+    elif mutation == 'transport_update':
+        model.species['A']['bc_top_value'] = 1.6
+        model.species['A']['D'] = 0.03
+        model.species['A']['theta'] = np.full(n, 0.65)
+        model.update_diffusion('A', 0.035)
+    elif mutation == 'phase_bindings':
+        model.species['S']['theta'] = np.full(n, 0.35)
+        model.species['S']['density'] = 2.4
+        model._refresh_phase_factors()
+    else:
+        raise AssertionError(f'Unknown mutation {mutation!r}')
+
+
+@pytest.mark.parametrize('kind', ['batch', 'column'])
+@pytest.mark.parametrize('coupling', ['operator_split', 'implicit'])
+@pytest.mark.parametrize('mutation', [
+    'rebind_scalar',
+    'negative_zero',
+    'inplace_element',
+    'inplace_copyto',
+    'inplace_slice',
+    'inplace_fill',
+    'set_constants_scalar',
+    'set_constants_array',
+    'set_acid_base_constants',
+    'set_acid_base_method',
+    'speciation_refresh',
+    'structural_rate_dcdt',
+    'structural_policy',
+    'structural_species_function',
+    'structural_add_reaction',
+    'backend_switch',
+    'ode_method_and_reset',
+    'transport_update',
+    'phase_bindings',
+])
+def test_live_params_matches_uncached_after_every_mutation(kind, coupling, mutation):
+    if mutation in ('transport_update', 'phase_bindings') and kind != 'column':
+        pytest.skip('Column-only mutation')
+    if mutation == 'phase_bindings' and coupling != 'operator_split':
+        pytest.skip('Phase binding mutation covered on operator_split Column')
+
+    compiled = backend.available()
+    bname = 'compiled' if compiled else 'numpy'
+
+    def make():
+        if mutation == 'phase_bindings':
+            m = Column(1.0, 0.25, 1.0, 0.01, ode_method='batched_stiff', streaming=True,
+                       reaction_backend=bname)
+            m.add_species(0.7, 'A', 0.02, np.full(m.N, 1.0), 1.0, 'dirichlet', 0.0, 'flux')
+            m.add_species(0.3, 'S', 0.0, np.full(m.N, 2.0), 0.0, 'flux', 0.0, 'flux',
+                          phase='solid', density=2.6, int_transport=False)
+            m.constants['k'] = 0.2
+            m.add_reaction('dissolve', 'S -> A', 'k * S', per='solid')
+            return m
+        m = _build_live_param_model(kind, coupling, backend_name=bname, with_acid=True)
+        if mutation == 'negative_zero':
+            m.constants['k'] = 0.0
+        return m
+
+    model = make()
+    if mutation in ('structural_rate_dcdt', 'structural_species_function', 'structural_add_reaction'):
+        # Structural edits are only legal before streaming starts.
+        _assert_live_params_match_oracle(model)
+        assert 'reaction_params' in model.dynamic_functions
+        _apply_live_param_mutation(model, mutation)
+        _assert_live_params_match_oracle(model)
+        fresh = make()
+        _apply_live_param_mutation(fresh, mutation)
+        if compiled:
+            r_model = model.step(0.01)
+            r_fresh = fresh.step(0.01)
+            _assert_bytes(model.state, fresh.state)
+            _assert_bytes(r_model.reaction_amounts, r_fresh.reaction_amounts)
+        return
+
+    model.step(0.01)
+    if not compiled:
+        _assert_live_params_match_oracle(model)
+    assert 'reaction_params' in model.dynamic_functions
+
+    if mutation == 'set_constants_array':
+        # Pre-own the constant array so the second set_constants writes in place.
+        model.set_constants(a=np.linspace(0.25, 0.65, model.N))
+        model.step(0.01)
+        if not compiled:
+            _assert_live_params_match_oracle(model)
+
+    if mutation == 'negative_zero':
+        # Confirm +0.0 is cached before flipping to -0.0.
+        _assert_live_params_match_oracle(model)
+        _, prog, _ = model._batched_program()
+        k_idx = backend._lowering(model, prog).constant_names.index('k')
+        stored_before = model.dynamic_functions['reaction_params'][2][k_idx]
+        assert stored_before == 0.0 and math.copysign(1.0, stored_before) > 0
+
+    _apply_live_param_mutation(model, mutation)
+    _assert_live_params_match_oracle(model)
+    if mutation == 'negative_zero':
+        _, prog, _ = model._batched_program()
+        k_idx = backend._lowering(model, prog).constant_names.index('k')
+        stored_k = model.dynamic_functions['reaction_params'][2][k_idx]
+        assert stored_k == 0.0 and math.copysign(1.0, stored_k) < 0
+
+    if compiled:
+        fresh = make()
+        if mutation != 'ode_method_and_reset':
+            fresh.step(0.01)
+            if mutation == 'set_constants_array':
+                fresh.set_constants(a=np.linspace(0.25, 0.65, fresh.N))
+                fresh.step(0.01)
+        _apply_live_param_mutation(fresh, mutation)
+        # Clear fresh memo so it packs uncached from scratch.
+        fresh.dynamic_functions.pop('reaction_params', None)
+        r_model = model.step(0.01)
+        r_fresh = fresh.step(0.01)
+        _assert_bytes(model.state, fresh.state)
+        _assert_bytes(r_model.reaction_amounts, r_fresh.reaction_amounts)
+        assert r_model.reaction_solver_stats == r_fresh.reaction_solver_stats
+
+
+def test_live_params_distinguishes_int_float_and_bool_types(monkeypatch):
+    from porousmedialab import reaction_lowering
+
+    # Float vs int in float_required: 1.0 compiles, 1 must miss the memo and fail eligibility.
+    float_model = _batch('where(K + (A > 0) < 0, 1.0, 0.0)', backend_name='numpy')
+    float_model.constants['K'] = 1.0
+    _, prog_f, _ = float_model._batched_program()
+    low_f = backend._lowering(float_model, prog_f)
+    p1, g1 = backend._live_params(float_model, low_f, float_model._reaction_constants(), float_model.N)
+    op1, og1 = low_f.params(float_model._reaction_constants(), float_model.N)
+    assert p1.tobytes() == op1.tobytes() and g1.tobytes() == og1.tobytes()
+    assert 'reaction_params' in float_model.dynamic_functions
+    float_model.constants['K'] = 1
+    with pytest.raises(reaction_ir.UnsupportedReaction, match='cannot convert dtype int64'):
+        backend._live_params(float_model, low_f, float_model._reaction_constants(), float_model.N)
+
+    # Python bool vs int vs float: exact type must match even though True == 1 == 1.0.
+    type_model = _batch('-K * A', backend_name='numpy')
+    type_model.constants['K'] = 1.0
+    _, prog_t, _ = type_model._batched_program()
+    low_t = backend._lowering(type_model, prog_t)
+    pack_calls = []
+    orig_pack = reaction_lowering.Lowering.pack
+
+    def spy_pack(self, bound, size):
+        pack_calls.append(bound)
+        return orig_pack(self, bound, size)
+
+    monkeypatch.setattr(reaction_lowering.Lowering, 'pack', spy_pack)
+    for value, expected_calls in ((1.0, 1), (1.0, 1), (1, 2), (1, 2), (True, 3), (True, 3)):
+        type_model.constants['K'] = value
+        p, g = backend._live_params(type_model, low_t, type_model._reaction_constants(), type_model.N)
+        op, og = orig_pack(low_t, low_t.bind(type_model._reaction_constants(), type_model.N), type_model.N)
+        assert p.tobytes() == op.tobytes() and g.tobytes() == og.tobytes()
+        assert len(pack_calls) == expected_calls
+
+
+def test_live_params_reuses_pack_only_for_identical_values(monkeypatch):
+    from porousmedialab import reaction_lowering
+
+    class _ArraySubclass(np.ndarray):
+        pass
+
+    class _FloatSubclass(float):
+        pass
+
+    compiled = backend.available()
+    model = Batch(1.0, 0.01, 'batched_stiff', N=3, streaming=True,
+                  reaction_backend='compiled' if compiled else 'numpy')
+    model.add_species('A', [1.0, 1.2, 1.4])
+    model.constants['k'] = 0.5
+    model.constants['a'] = np.array([0.1, 0.2, 0.3])
+    model.dcdt['A'] = '-(k + a) * A'
+
+    _, program, _ = model._batched_program()
+    lowering = backend._lowering(model, program)
+
+    calls = []
+    orig_pack = reaction_lowering.Lowering.pack
+
+    def spy_pack(self, bound, size):
+        calls.append((bound, size))
+        return orig_pack(self, bound, size)
+
+    monkeypatch.setattr(reaction_lowering.Lowering, 'pack', spy_pack)
+
+    def advance_or_eval():
+        if compiled:
+            model.step(0.01)
+        else:
+            backend._live_params(model, lowering, model._reaction_constants(), model.N)
+
+    # 3 unchanged steps -> pack called once.
+    advance_or_eval()
+    advance_or_eval()
+    advance_or_eval()
+    assert len(calls) == 1
+    assert 'reaction_params' in model.dynamic_functions
+
+    # Scalar change -> repacks once, then hits again.
+    model.set_constants(k=0.6)
+    advance_or_eval()
+    assert len(calls) == 2
+    advance_or_eval()
+    assert len(calls) == 2
+
+    # In-place array change -> repacks once.
+    model.constants['a'][1] += 1e-12
+    advance_or_eval()
+    assert len(calls) == 3
+
+    # ndarray subclass -> never stored, repacks every call.
+    model.constants['a'] = np.array([0.1, 0.2, 0.3]).view(_ArraySubclass)
+    advance_or_eval()
+    assert len(calls) == 4
+    assert 'reaction_params' not in model.dynamic_functions
+    advance_or_eval()
+    assert len(calls) == 5
+    assert 'reaction_params' not in model.dynamic_functions
+
+    # float subclass -> never stored, repacks every call.
+    sub_consts = {**model._reaction_constants(), 'a': np.array([0.1, 0.2, 0.3]), 'k': _FloatSubclass(0.6)}
+    backend._live_params(model, lowering, sub_consts, model.N)
+    assert len(calls) == 6
+    assert 'reaction_params' not in model.dynamic_functions
+    backend._live_params(model, lowering, sub_consts, model.N)
+    assert len(calls) == 7
+    assert 'reaction_params' not in model.dynamic_functions
+
+    # Object-dtype array -> never stored, repacks every call.
+    obj_lowering = reaction_lowering.Lowering(
+        key='obj-test',
+        source='',
+        frontier=(0,),
+        hoist=lambda Y, K: ((np.asarray(K[0], dtype=np.float64),), (True,)),
+        constant_names=('k',),
+        nodes=(('const', (), 'k'),),
+        float_required=frozenset(),
+        bool_required=frozenset(),
+    )
+    obj_consts = {'k': np.array([0.5, 0.5, 0.5], dtype=object)}
+    assert backend._stored_value(obj_consts['k']) is None
+    before = len(calls)
+    backend._live_params(model, obj_lowering, obj_consts, 3)
+    assert len(calls) == before + 1
+    assert 'reaction_params' not in model.dynamic_functions
+    backend._live_params(model, obj_lowering, obj_consts, 3)
+    assert len(calls) == before + 2
+    assert 'reaction_params' not in model.dynamic_functions
+
+
+def test_pickle_and_deepcopy_with_live_param_memo():
+    from copy import deepcopy
+
+    compiled = backend.available()
+    model = Column(1.0, 0.25, 1.0, 0.01, ode_method='batched_stiff', streaming=True,
+                   reaction_backend='compiled' if compiled else 'numpy')
+    model.add_species(0.7, 'A', 0.02, np.linspace(1.0, 1.4, model.N),
+                      1.0, 'dirichlet', 0.0, 'flux')
+    model.constants['k'] = 0.4
+    model.dcdt['A'] = '-k * A'
+
+    if compiled:
+        model.step(0.01)
+        model.step(0.01)
+    else:
+        model.step(0.01)
+        _, program, _ = model._batched_program()
+        lowering = backend._lowering(model, program)
+        backend._live_params(model, lowering, model._reaction_constants(), model.N)
+
+    assert 'reaction_params' in model.dynamic_functions
+    if compiled:
+        assert 'reaction_params' not in model.__getstate__()['dynamic_functions']
+
+    unpickled = pickle.loads(pickle.dumps(model))
+    cloned = deepcopy(model)
+    assert 'reaction_params' not in unpickled.dynamic_functions
+    assert 'reaction_params' not in cloned.dynamic_functions
+
+    r_orig = model.step(0.01)
+    r_pick = unpickled.step(0.01)
+    r_copy = cloned.step(0.01)
+    _assert_bytes(unpickled.state, model.state)
+    _assert_bytes(cloned.state, model.state)
+    _assert_bytes(r_pick.reaction_amounts, r_orig.reaction_amounts)
+    _assert_bytes(r_copy.reaction_amounts, r_orig.reaction_amounts)
+    assert r_pick.reaction_solver_stats == r_orig.reaction_solver_stats
+    assert r_copy.reaction_solver_stats == r_orig.reaction_solver_stats
+
+    # Switching back to numpy must drop the entry so pickling succeeds without compiled keys.
+    assert 'reaction_params' in model.dynamic_functions or not compiled
+    if not compiled:
+        _, program, _ = model._batched_program()
+        lowering = backend._lowering(model, program)
+        backend._live_params(model, lowering, model._reaction_constants(), model.N)
+        assert 'reaction_params' in model.dynamic_functions
+    model.reaction_backend = 'numpy'
+    assert 'reaction_params' not in model.dynamic_functions
+    restored_numpy = pickle.loads(pickle.dumps(model))
+    assert 'reaction_params' not in restored_numpy.dynamic_functions
+    r_orig2 = model.step(0.01)
+    r_np2 = restored_numpy.step(0.01)
+    _assert_bytes(restored_numpy.state, model.state)
+    _assert_bytes(r_np2.reaction_amounts, r_orig2.reaction_amounts)
+

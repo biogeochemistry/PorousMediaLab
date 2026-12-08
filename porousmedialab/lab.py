@@ -37,7 +37,7 @@ _RESERVED_SPECIES_NAMES = frozenset((*expressions.GENERATED_LOCALS, 'TIME')).uni
 # Lab.dynamic_functions entries owned by create_dynamic_functions.
 _LEGACY_ODE_FUNCTION_KEYS = ('dydt_str', 'dydt', 'solver', 'depth_constants',
                              'dydt_vectorized_str', 'dydt_vectorized')
-_BATCHED_FUNCTION_KEYS = ('batched_stiff', 'batched_stiff_fallback', 'reaction_lowering')
+_BATCHED_FUNCTION_KEYS = ('batched_stiff', 'batched_stiff_fallback', 'reaction_lowering', 'reaction_params')
 _ODE_FUNCTION_KEYS = _LEGACY_ODE_FUNCTION_KEYS + _BATCHED_FUNCTION_KEYS
 _ACID_BASE_CONSTANT_KEYS = frozenset(('pKa', 'pKw', 'conc_to_molar'))
 _NEGATIVE_POLICIES = ('clip', 'raise', 'allow')
@@ -833,6 +833,10 @@ class Lab:
         return snapshot
 
     def _input_profile(self, name, value):
+        if type(value) is np.ndarray and value.dtype == np.float64 and value.shape == (self.N,):
+            row = value.copy()
+            if np.isfinite(row).all():
+                return row
         message = f"state profile for {name!r} must be a finite real array of shape ({self.N},)"
         try:
             row = np.asarray(value)
@@ -870,10 +874,9 @@ class Lab:
                 self._refresh_imported_chemistry()
 
     def _refresh_imported_chemistry(self):
-        self._refresh_acid_base_constants()
+        self._refresh_acid_base_constants(slot=1)
         pH = self.profiles['pH']
         self.species['pH']['concentration'][:, 1] = pH
-        self._update_acid_base_diagnostics(1, pH)
         for component in self.acid_base_components:
             self._refresh_legacy_alpha(component, pH)
 
@@ -1114,7 +1117,7 @@ class Lab:
         if not isinstance(value, str) or value not in ('numpy', 'compiled'):
             raise ValueError(f"reaction_backend must be 'numpy' or 'compiled', got {value!r}")
         self._reaction_backend = value
-        self._drop_compiled(('reaction_lowering',))
+        self._drop_compiled(('reaction_lowering', 'reaction_params'))
 
     @property
     def reaction_threads(self):
@@ -2033,6 +2036,12 @@ class Lab:
                 and not isinstance(value, (bool, np.timedelta64)))
 
     def _constant_value(self, name, value):
+        if type(value) is float:
+            if isfinite(value):
+                return value
+        elif (type(value) is np.ndarray and value.dtype == np.float64
+              and value.shape in ((), (self.N,)) and np.isfinite(value).all()):
+            return float(value) if value.ndim == 0 else value
         expected = f"constant {name!r} requires a finite real scalar or shape ({self.N},) for N={self.N}"
         try:
             array = np.asarray(value)
@@ -2144,14 +2153,15 @@ class Lab:
                 vars(obj).update(state)
             raise
 
-    def _refresh_acid_base_constants(self):
+    def _refresh_acid_base_constants(self, slot=None):
         current_ph = self.profiles['pH']
         saved_ph = current_ph.copy()
         bindings = self._acid_base_bindings
         saved_bindings = {name: values.copy() for name, values in bindings.items()}
         try:
             pH = self._solve_acid_base_profile(None, current_ph, save_solution=True)
-            self._update_acid_base_diagnostics(None, pH)
+            # slot=1 also writes the imported step's diagnostics from the same fractions.
+            self._update_acid_base_diagnostics(slot, pH)
         except Exception:
             current_ph[:] = saved_ph
             for name, values in saved_bindings.items():
@@ -2643,9 +2653,11 @@ class Lab:
         self.dynamic_functions['dydt_vectorized'] = self._exec_ode_function(
             vec_func_str, 'f_vectorized')
 
-    def _batched_program_key(self):
+    def _batched_program_key(self, policies=None):
         dcdt = self._reaction_dcdt()
-        signed = self._allow_negative_species()
+        if policies is None:
+            policies = self._negative_policies()
+        signed = {name for name, policy in policies.items() if policy == 'allow'}
         key = (
             tuple((name, name in signed) for name in self.species),
             tuple((name, str(expr)) for name, expr in self._expression_functions().items()),
@@ -2680,9 +2692,9 @@ class Lab:
             program, classification = None, (exc.reason, exc.location, str(exc))
         self.dynamic_functions['batched_stiff'] = key, program, classification
 
-    def _batched_program(self):
+    def _batched_program(self, policies=None):
         entry = self._compiled('batched_stiff', self._compile_batched)
-        if entry[0] != self._batched_program_key():
+        if entry[0] != self._batched_program_key(policies):
             self._drop_compiled(_BATCHED_FUNCTION_KEYS)
             entry = self._compiled('batched_stiff', self._compile_batched)
         return entry
@@ -3038,15 +3050,17 @@ class Lab:
         names = tuple(self.species)
         initial = np.asarray([self.profiles[name] for name in names], dtype=float)
         initial = initial.reshape(len(names), self.N)
-        raw, work, route, reason = self._solve_batched_reactions(initial, *self._batched_program())
+        policies = self._negative_policies()
+        raw, work, route, reason = self._solve_batched_reactions(initial, *self._batched_program(policies))
         result = self._clip_reaction_concentrations(names, raw)
         if self.ph_coupling == 'implicit':
             ph_row = names.index('pH')
             result[ph_row] = raw[ph_row]
             physical = np.arange(len(names)) != ph_row
-            self._commit_negative_policy(i, names[:ph_row] + names[ph_row + 1:], raw[physical])
+            self._commit_negative_policy(i, names[:ph_row] + names[ph_row + 1:], raw[physical],
+                                         policies=policies)
         else:
-            self._commit_negative_policy(i, names, raw)
+            self._commit_negative_policy(i, names, raw, policies=policies)
         self._record_reaction_stats(work, route, reason, raw, result)
         if self._step_ledger is not None:
             self._step_ledger.reaction(names, initial, raw, result)

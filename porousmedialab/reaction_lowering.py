@@ -57,12 +57,25 @@ class Lowering:
 
     def params(self, constants, size):
         """Pack all nodes' live values and guard flags in species-major order."""
+        return self.pack(self.bind(constants, size), size)
+
+    def bind(self, constants, size):
+        """Gather the live values that the hoisted program reads, without evaluating it."""
+        if self.hoist is None:
+            return None
+        indices = np.arange(size)
+        return tuple(ir._constant_at(constants[key], indices, size) for key in self.constant_names)
+
+    def pack(self, bound, size):
+        """Evaluate the hoisted program on bound values from bind().
+
+        Must depend only on ``bound``, ``size``, and immutable fields of this
+        frozen Lowering so callers can memoize the packed arrays by bound value.
+        """
         values = np.empty((len(self.frontier), size))
         guards = np.empty(values.shape, dtype=np.uint8)
-        if self.hoist is None:
+        if bound is None:
             return values, guards
-        indices = np.arange(size)
-        bound = tuple(ir._constant_at(constants[key], indices, size) for key in self.constant_names)
         with np.errstate(all='ignore'):
             hoisted, selected = self.hoist(None, bound)
         for row, (index, value) in enumerate(zip(self.frontier, hoisted)):

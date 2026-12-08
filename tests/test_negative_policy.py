@@ -517,3 +517,58 @@ def test_t14_batch_one_of_four_cells_goes_negative(policy):
         assert_allclose(model.A.concentration[:, 1], [1, 0.9, 1e-16, 0.7])
         assert model.clamp_count.by_species == {'A': 1}
         _assert_reconciled(model)
+
+
+def test_policy_change_between_batched_steps_takes_effect():
+    def build_column(model_policy, a_policy, c_allow, initial=None):
+        col = Column(1.0, 0.25, 0.5, 0.05, ode_method='batched_stiff',
+                     streaming=True, negative_policy=model_policy)
+        vals = {'A': 0.5, 'B': 0.5, 'C': 0.5} if initial is None else initial
+        col.add_species(0.7, 'A', 0.0, vals['A'], 0.0, 'flux', 0.0, 'flux',
+                        int_transport=False, negative_policy=a_policy)
+        col.add_species(0.7, 'B', 0.0, vals['B'], 0.0, 'flux', 0.0, 'flux',
+                        int_transport=False)
+        col.add_species(0.7, 'C', 0.0, vals['C'], 0.0, 'flux', 0.0, 'flux',
+                        int_transport=False, allow_negative=c_allow)
+        col.dcdt['A'] = '-30.0'
+        col.dcdt['B'] = '-30.0'
+        col.dcdt['C'] = '-30.0'
+        return col
+
+    col = build_column('clip', 'clip', True)
+    r1 = col.step(0.05)
+    assert dict(col._batched_program_key()[0]) == {'A': False, 'B': False, 'C': True}
+    assert_allclose(col.state['A'], 1e-16, atol=1e-16)
+    assert_allclose(col.state['B'], 1e-16, atol=1e-16)
+    assert np.all(col.state['C'] < -0.5)
+    assert r1.clamp_counts.by_species == {'A': col.N, 'B': col.N}
+
+    # Switch model negative_policy and toggle C's allow_negative between steps.
+    post_step1 = {name: col.state[name].copy() for name in ('A', 'B', 'C')}
+    col.negative_policy = 'allow'
+    col.species['C']['allow_negative'] = False
+    col.species['C']['negative_policy'] = 'clip'
+    assert dict(col._batched_program_key()[0]) == {'A': False, 'B': True, 'C': False}
+
+    r2 = col.step(0.05)
+    fresh = build_column('allow', 'clip', False, initial=post_step1)
+    fresh.species['C']['negative_policy'] = 'clip'
+    r_fresh = fresh.step(0.05)
+
+    assert dict(col._batched_program_key()[0]) == {'A': False, 'B': True, 'C': False}
+    assert_allclose(col.state['A'], 1e-16, atol=1e-16)
+    assert np.all(col.state['B'] < -0.5)
+    assert_allclose(col.state['C'], 1e-16, atol=1e-16)
+    assert r2.clamp_counts.by_species == r_fresh.clamp_counts.by_species == {'A': col.N, 'C': col.N}
+    for name in ('A', 'B', 'C'):
+        assert col.state[name].tobytes() == fresh.state[name].tobytes()
+        assert np.asarray(r2.reaction_amounts[name]).tobytes() == np.asarray(r_fresh.reaction_amounts[name]).tobytes()
+        assert np.asarray(r2.clamp_amounts[name]).tobytes() == np.asarray(r_fresh.clamp_amounts[name]).tobytes()
+
+    # Switching model negative_policy to 'raise' must take effect on B (inherits model policy).
+    col.negative_policy = 'raise'
+    assert dict(col._batched_program_key()[0]) == {'A': False, 'B': False, 'C': False}
+    with pytest.raises(NegativeConcentrationError) as caught:
+        col.step(0.05)
+    assert caught.value.species == 'B'
+
