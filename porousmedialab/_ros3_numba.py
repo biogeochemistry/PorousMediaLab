@@ -4,6 +4,9 @@
 SOURCE = r"""
 from porousmedialab._ros3_power import _npow
 
+# Same value as rosenbrock._POSITIVITY_NORM.
+_POSITIVITY_NORM = 8.0
+
 
 @jit
 def _clip(value, lower, upper):
@@ -174,6 +177,14 @@ def _error_norm(y, stages, rtol, atol):
 
 
 @jit
+def _crosses_floor(y, trial, lower):
+    for i in range(len(y)):
+        if trial[i] < lower[i] and y[i] >= 0.0:
+            return True
+    return False
+
+
+@jit
 def _refresh(y, p, pg, f, jacobian, counters, failure):
     _rhs_jac(y, p, pg, f, jacobian)
     counters[0] += 1
@@ -208,7 +219,7 @@ def _accepted_time(t, step, dt):
 
 
 @jit
-def _node(y, p, pg, dt, rtol, atol, limit, counters, failure, clock):
+def _node(y, p, pg, dt, rtol, atol, lower, limit, counters, failure, clock):
     if _first_nonfinite(y) != -1:
         _record_failure(failure, clock, 1, 0, 0, 0.0, dt)
         return
@@ -236,6 +247,9 @@ def _node(y, p, pg, dt, rtol, atol, limit, counters, failure, clock):
         valid = _attempt(y, p, pg, step, f, jacobian, original, sparse_lu, b,
                          matrix, pivots, stages, counters)
         norm = _error_norm(y, stages, rtol, atol) if valid else np.inf
+        if norm <= 1.0 and _crosses_floor(y, stages[4], lower):
+            norm = _POSITIVITY_NORM
+            counters[6] += 1
         factor = _clip(0.9 * max(norm, 1e-16) ** (-1.0 / 3), 0.2, 5.0)
         tries += 1
         fresh = norm <= 1.0
@@ -251,16 +265,16 @@ def _node(y, p, pg, dt, rtol, atol, limit, counters, failure, clock):
 
 
 @jit
-def integrate_serial(Y, dt, P, PG, rtol, atol, limit, counts, failures, clocks):
+def integrate_serial(Y, dt, P, PG, rtol, atol, lower, limit, counts, failures, clocks):
     for n in range(Y.shape[1]):
-        _node(Y[:, n], P[:, n].copy(), PG[:, n].copy(), dt, rtol, atol, limit,
+        _node(Y[:, n], P[:, n].copy(), PG[:, n].copy(), dt, rtol, atol, lower, limit,
               counts[n], failures[n], clocks[n])
 
 
 @parallel_jit
-def integrate_parallel(Y, dt, P, PG, rtol, atol, limit, counts, failures, clocks):
+def integrate_parallel(Y, dt, P, PG, rtol, atol, lower, limit, counts, failures, clocks):
     for n in prange(Y.shape[1]):
-        _node(Y[:, n], P[:, n].copy(), PG[:, n].copy(), dt, rtol, atol, limit,
+        _node(Y[:, n], P[:, n].copy(), PG[:, n].copy(), dt, rtol, atol, lower, limit,
               counts[n], failures[n], clocks[n])
 """
 

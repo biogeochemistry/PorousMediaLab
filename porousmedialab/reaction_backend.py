@@ -137,7 +137,7 @@ def _signature(numba):
     doubles = types.float64[:, ::1]
     counters = types.int64[:, ::1]
     return (doubles, types.float64, doubles, types.uint8[:, ::1], types.float64,
-            types.float64, types.int64, counters, counters, doubles)
+            types.float64, types.float64[::1], types.int64, counters, counters, doubles)
 
 
 def _compile_dispatcher(numba, module, parallel):
@@ -346,7 +346,7 @@ def _raise_failure(failures, clocks, dt):
 
 
 def _accumulate(work, counts):
-    rhs, jac, lu, tries, accepted, rejected = map(int, counts.sum(axis=0))
+    rhs, jac, lu, tries, accepted, rejected, positivity = map(int, counts.sum(axis=0))
     work.rhs_calls += rhs
     work.rhs_node_evals += rhs
     work.jac_calls += jac
@@ -355,6 +355,7 @@ def _accumulate(work, counts):
     work.node_attempts += tries
     work.node_accepted += accepted
     work.node_rejected += rejected
+    work.node_positivity_rejected += positivity
     work.max_node_attempts = int(counts[:, 3].max(initial=0))
 
 
@@ -420,10 +421,11 @@ def integrate(model, program, Y0, constants, counts):
     params, guards = _live_params(model, lowering, constants, size)
     threads = model.reaction_threads
     run = _dispatcher(numba, lowering, threads > 1)
-    work = np.zeros((size, 6), dtype=np.int64)
+    lower = model._positivity_floor(Y)
+    work = np.zeros((size, 7), dtype=np.int64)
     failures = np.zeros((size, 5), dtype=np.int64)
     clocks = np.zeros((size, 2))
-    args = (Y, dt, params, guards, float(model.rtol), float(model.atol),
+    args = (Y, dt, params, guards, float(model.rtol), float(model.atol), lower,
             model.ode_max_substeps, work, failures, clocks)
     if threads == 1:
         run(*args)

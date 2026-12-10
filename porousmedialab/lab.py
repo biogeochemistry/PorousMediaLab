@@ -2547,6 +2547,24 @@ class Lab:
                 policies[name] = model
         return policies
 
+    def _positivity_floor(self, initial):
+        """Per-species floor for batched ROS3 positivity rejection.
+
+        Species with policy 'raise' and a positive reaction-stage tolerance
+        get -tolerance; every other species gets -inf (unguarded). With
+        negative_tol=None the tolerance uses the initial profile only, so it
+        never exceeds the tolerance of the reaction-stage check.
+        """
+        lower = np.full(len(initial), -np.inf, dtype=np.float64)
+        if not rosenbrock._POSITIVITY_REJECTION:
+            return lower
+        for idx, policy in enumerate(self._negative_policies().values()):
+            if policy == 'raise':
+                tolerance = float(self._negative_tolerance(initial[idx], None))
+                if tolerance > 0.0:
+                    lower[idx] = -tolerance
+        return lower
+
     def _allow_negative_species(self):
         """Species exempt from the non-negative floor in generated RHS code."""
         return {name for name, policy in self._negative_policies().items() if policy == 'allow'}
@@ -3028,7 +3046,8 @@ class Lab:
                 work.last_backend = 'numpy'
                 result, work = rosenbrock.integrate(
                     program, initial, self.dt, constants, rtol=self.rtol,
-                    atol=self.atol, max_attempts=self.ode_max_substeps, counts=work)
+                    atol=self.atol, max_attempts=self.ode_max_substeps, counts=work,
+                    lower=self._positivity_floor(initial))
                 return result, work, 'ros3', None
             except reaction_ir.UnsupportedReaction as exc:
                 if self.ph_coupling == 'implicit':
