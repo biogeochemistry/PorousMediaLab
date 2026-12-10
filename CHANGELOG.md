@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.25.0] - 2026-12-10
+
+### Added
+- `ReactionSolverStats.node_positivity_rejected` reports the subset of
+  `node_rejected` ROS3 attempts rejected for violating a `'raise'` species
+  positivity floor (#147).
+
+### Changed
+- Both `batched_stiff` ROS3 backends (NumPy and compiled) reject error-accepted
+  trials that take a `'raise'` species with a positive negative tolerance from
+  `y >= 0` below `-tolerance` and retry at `0.45 * h`. Species starting below
+  zero are unguarded so genuine crossings still raise
+  `NegativeConcentrationError`. Runs without `'raise'` species, with
+  `negative_tol=0.0`, or with zero positivity rejections remain bitwise
+  identical to 4.24.1 (#147).
+
 ## [4.24.1] - 2026-12-08
 
 ### Changed

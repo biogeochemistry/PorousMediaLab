@@ -18,6 +18,10 @@ _M3 = -0.42772256543218573326238373806514
 _E1 = 0.5
 _E2 = -2.9079558716805469821718236208017
 _E3 = 0.22354069897811569627360909276199
+# An error-accepted trial that takes a guarded species from y >= 0 to below its
+# floor is rejected as if its error norm were 8: the next step is 0.45 h.
+_POSITIVITY_NORM = 8.0
+_POSITIVITY_REJECTION = True  # private: tests and emergency escape only
 
 
 @dataclass(frozen=True)
@@ -41,6 +45,7 @@ class ReactionSolverStats:
     node_accepted: int = 0
     node_rejected: int = 0
     max_node_attempts: int = 0
+    node_positivity_rejected: int = 0
     clipped_entries: int = 0
     max_clip_correction: float = 0.0
     backend_calls: int = 0
@@ -67,6 +72,7 @@ class _Work:
     node_accepted: int = 0
     node_rejected: int = 0
     max_node_attempts: int = 0
+    node_positivity_rejected: int = 0
     last_backend: str | None = None
     last_backend_fallback: str | None = None
 
@@ -128,14 +134,23 @@ def _ros3_step(program, constants, nodes, y, f0, J, h, eye, work):
     return trial, error, valid
 
 
-def _factor_and_accept(y, trial, error, valid, rtol, atol):
+def _crosses_floor(y, trial, lower):
+    # Guarded species start the step at y >= 0 and end it below their floor.
+    return ((trial < lower[:, None]) & (y >= 0.0)).any(axis=0)
+
+
+def _factor_and_accept(y, trial, error, valid, rtol, atol, lower=None):
     scale = atol + rtol * np.maximum(np.abs(y), np.abs(trial))
     norm = np.max(np.abs(error) / scale, axis=0)
     norm = np.where(valid & np.isfinite(norm), norm, np.inf)
+    positivity = None
+    if lower is not None:
+        positivity = (norm <= 1.0) & _crosses_floor(y, trial, lower)
+        norm = np.where(positivity, _POSITIVITY_NORM, norm)
     accept = norm <= 1.0
     factor = np.clip(0.9 * np.maximum(norm, 1e-16) ** (-1.0 / 3), 0.2, 5.0)
     factor[~accept] = np.minimum(factor[~accept], 0.85)
-    return factor, accept
+    return factor, accept, positivity
 
 
 class _Integration:
@@ -196,7 +211,7 @@ class _Integration:
         self.f[:, fresh], self.J[fresh] = f, J
         self.fresh[fresh] = False
 
-    def _advance(self, nodes, step, trial, factor, accept):
+    def _advance(self, nodes, step, trial, factor, accept, positivity=None):
         self.tries[nodes] += 1
         self.h[nodes] = step * factor
         accepted = nodes[accept]
@@ -207,8 +222,10 @@ class _Integration:
         self.work.node_attempts += len(nodes)
         self.work.node_accepted += len(accepted)
         self.work.node_rejected += len(nodes) - len(accepted)
+        if positivity is not None:
+            self.work.node_positivity_rejected += int(np.count_nonzero(positivity))
 
-    def run(self, program, constants, rtol, atol, max_attempts):
+    def run(self, program, constants, rtol, atol, max_attempts, lower=None):
         self._check_initial()
         while (nodes := np.flatnonzero(self.t < self.dt)).size:
             step = self._steps(nodes, max_attempts)
@@ -217,19 +234,23 @@ class _Integration:
             trial, error, valid = _ros3_step(
                 program, constants, nodes, y, self.f[:, nodes], self.J[nodes], step,
                 self.eye, self.work)
-            factor, accept = _factor_and_accept(y, trial, error, valid, rtol, atol)
-            self._advance(nodes, step, trial, factor, accept)
+            factor, accept, positivity = _factor_and_accept(y, trial, error, valid, rtol, atol, lower)
+            self._advance(nodes, step, trial, factor, accept, positivity)
 
 
-def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=None):
-    """Advance species-major states, returning the raw endpoint and work counts."""
+def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=None, lower=None):
+    """Advance species-major states, returning the raw endpoint and work counts.
+
+    ``lower`` is the per-species positivity floor (``-inf`` = unguarded), or
+    None for no positivity rejection.
+    """
     workspace = _Integration(Y0, dt)
     if counts is not None:
         workspace.work = counts
     try:
         with np.errstate(all='ignore'):
             if workspace.Y.size:
-                workspace.run(program, constants, rtol, atol, max_attempts)
+                workspace.run(program, constants, rtol, atol, max_attempts, lower)
     finally:
         workspace.work.max_node_attempts = int(workspace.tries.max(initial=0))
     return workspace.Y, workspace.work

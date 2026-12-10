@@ -141,6 +141,16 @@ On the adaptive reaction solvers, `'raise'` and `'allow'` use the signed
 endpoint bounds `[-1e16, 1e16]`. The adaptive rate expressions still use the
 legacy positive argument floor for `'clip'` and `'raise'`.
 
+On the `batched_stiff` ROS3 route (both NumPy and compiled backends), any
+`'raise'` species with a positive negative tolerance also guards adaptive
+trials: if an error-accepted step takes a species from `y >= 0` below
+`-tolerance`, the attempt is rejected and retried at `0.45 * h`. A species that
+starts a step below zero is not guarded on that step, so genuine negative
+crossings terminate cleanly and still raise `NegativeConcentrationError` at the
+reaction commit. Species with `'clip'`, `'allow'`, or `negative_tol=0.0` are
+unguarded, and SciPy routes are unchanged. `reaction_solver_stats.node_positivity_rejected`
+counts these positivity-rejected attempts (a subset of `node_rejected`).
+
 | Priority | Policy source |
 | --- | --- |
 | 1 | Explicit species policy. Passing a contradictory `allow_negative` flag raises `ValueError`. |
@@ -357,7 +367,8 @@ An unsupported expression, unsupported constant binding, or non-finite
 analytical Jacobian sends the whole reaction call to the configured
 `scipy_method`. `ReactionFallbackWarning` reports the reason once per program
 classification. `reaction_solver_stats` provides a read-only snapshot of
-the route, fallback reason, evaluations, attempts, and endpoint clipping
+the route, fallback reason, evaluations, attempts, positivity rejections
+(`node_positivity_rejected`, a subset of `node_rejected`), and endpoint clipping
 accumulated since `reset()`. The property is `None` until the first completed
 batched call and when a legacy solver is selected.
 

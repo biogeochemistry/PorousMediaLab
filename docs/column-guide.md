@@ -52,8 +52,10 @@ With `'batched_stiff'`, ROS3 adapts its step at each depth using the
 largest scaled species error at that node. Each Strang half has its own
 attempt budget. See [Batched stiff reactions](batch-guide.md#batched-stiff-reactions)
 for the expression grammar, tolerance scaling, and SciPy fallback.
-`column.reaction_solver_stats` reports cumulative work and endpoint clipping
-since `reset()`, including both Strang halves.
+`column.reaction_solver_stats` reports cumulative work (including
+`node_positivity_rejected`, the subset of `node_rejected` caused by ROS3
+positivity rejection) and endpoint clipping since `reset()`, including both
+Strang halves.
 
 Install `porousmedialab[fast]` to select `reaction_backend='compiled'`. When the
 compiled backend cannot run a reaction call, the solver tries NumPy ROS3 and
@@ -258,6 +260,14 @@ stage, step and time in its message. Call `reset()` or `solve()` to restart.
 `column.clamp_count` gives a fresh snapshot of reaction endpoint corrections
 since the last reset. The Batch guide lists solver-specific bounds, error
 attributes, and counter fields. [Batch guide](batch-guide.md#negative-concentrations)
+
+With `ode_method='batched_stiff'` on either ROS3 backend, `'raise'` species
+with a positive negative tolerance reject error-accepted trials that cross from
+`y >= 0` below `-tolerance` and retry at `0.45 * h`. Species already below zero
+at the start of a step are unguarded so genuine crossings still raise
+`NegativeConcentrationError` instead of stalling; `'clip'`, `'allow'`,
+`negative_tol=0.0`, and SciPy routes are unaffected. Cumulative positivity
+rejections are reported in `column.reaction_solver_stats.node_positivity_rejected`.
 
 ## Boundary Conditions
 
