@@ -518,9 +518,13 @@ reaction proceeds. Columns using upwind or auto advection report Peclet as an
 accuracy guideline.
 
 `'scipy'`, `'scipy_sequential'` and `'batched_stiff'` also accept `t` and
-`np.<function>`. `'rk4'` and `'butcher5'` also accept numexpr functions such
-as `tanh`. A name that the selected method cannot evaluate raises
-`ExpressionError` before the run. Unused rates and constants appear in the
+`np.<function>`. `t` is the time since the start of the current reaction
+step, not the model time, and `reconstruct_rates()` cannot evaluate it.
+`'rk4'` and `'butcher5'` also accept numexpr functions such as `tanh`, except
+the reductions `max`, `min`, `sum` and `prod`, which combine all nodes. Use
+`where(a > b, a, b)` for an elementwise maximum. A name or `np.` attribute
+that the selected method cannot evaluate raises `ExpressionError` before the
+run. Unused rates and constants appear in the
 check report and trigger `UnusedNameWarning` at the start of a run when the
 set changes.
 

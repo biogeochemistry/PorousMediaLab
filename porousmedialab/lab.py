@@ -1243,10 +1243,7 @@ class Lab:
         # Rebuild their namespaces from the restored state on the next step.
         state = self.__dict__.copy()
         state.pop('_implicit_ph_bindings', None)
-        if (state.get('_acid_base_bindings') or state.get('_phase_bindings')
-                or state.get('_reaction_backend') == 'compiled'
-                or state.get('_ph_coupling') == 'implicit'):
-            state['dynamic_functions'] = self._pickle_dynamic_functions()
+        state['dynamic_functions'] = self._pickle_dynamic_functions()
         return state
 
     def __setstate__(self, state):
@@ -1872,7 +1869,8 @@ class Lab:
 
     def _validate_henry_diagnostics(self, aq, gas):
         diagnostics = self.__dict__.get('diagnostics', {})
-        if aq in diagnostics or gas in diagnostics:
+        generated = ('pH',) if self._has_acid_base() else ()
+        if any(name in diagnostics or name in generated for name in (aq, gas)):
             raise ValueError("Henry partitioning requires species, not acid-base diagnostics.")
 
     def _validate_total(self, name):
@@ -2222,7 +2220,7 @@ class Lab:
         for equation in self.henry_law_equations:
             self._validate_henry_diagnostics(equation['aq'], equation['gas'])
         background = self._background_charge
-        if background is not None and not _is_zero_dcdt(self.dcdt.get(background)):
+        if background is not None and not _is_zero_dcdt(self._merged_dcdt().get(background)):
             raise ValueError("Background charge must have a zero reaction term.")
 
     def _validate_diagnostic_expressions(self, diagnostics):
@@ -2355,6 +2353,7 @@ class Lab:
         if not net:
             raise ValueError(f"Reaction {name!r} changes no species: every species has the "
                              "same coefficient on both sides")
+        stoichiometry._check_float_range(name, net)
         self._validate_reaction_per(reaction)
         self._check_reaction_carriers(reaction)
         self.rates[name] = rate
@@ -3186,6 +3185,10 @@ class Lab:
     def _reconstruct_rates_scipy(self):
         """Reconstruct the adaptive solvers' rates over all N points per timestep."""
         # Use vectorized rate function - processes all N spatial points at once
+        entry = expressions._first_use('t', ('functions', self.functions), ('rates', self.rates))
+        if entry is not None:
+            raise entry.error("reconstruct_rates() cannot evaluate 't', the time within each "
+                              "solver step, which is not stored.", name='t')
         allow_negative = self._allow_negative_species()
         if self.ph_coupling == 'implicit':
             self._validate_acid_base_names()
