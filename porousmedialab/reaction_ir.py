@@ -7,7 +7,7 @@ from types import MappingProxyType
 
 import numpy as np
 
-from porousmedialab import _implicit_ph, desolver
+from porousmedialab import _argument_floor, _implicit_ph, desolver
 
 
 _CLIP_MIN = desolver.CONCENTRATION_CLIP_MIN
@@ -76,12 +76,13 @@ class _Graph:
 
 
 class _Lower(ast.NodeVisitor):
-    def __init__(self, graph, bindings, assigned, location, expression):
+    def __init__(self, graph, bindings, assigned, location, expression, origins=None):
         self.graph = graph
         self.bindings = bindings
         self.assigned = assigned
         self.location = location
         self.expression = expression
+        self.origins = {} if origins is None else origins
 
     def fail(self, detail):
         raise UnsupportedReaction('unsupported_expression', self.location,
@@ -95,7 +96,8 @@ class _Lower(ast.NodeVisitor):
 
     def visit_Name(self, node):
         if node.id not in self.bindings:
-            self.fail(f'unbound name {node.id!r}')
+            name = self.origins.get(node.id, node.id)
+            self.fail(f'unbound name {name!r}')
         return self.bindings[node.id]
 
     def _operator(self, op, *operands):
@@ -137,14 +139,44 @@ class _Lower(ast.NodeVisitor):
         self.fail(f'unsupported syntax {type(node).__name__}')
 
 
-def _lower(graph, bindings, assigned, section, name, expression):
+def _lower(graph, bindings, assigned, section, name, expression, *, display=None, origins=None):
     expression = str(expression).strip()
-    lower = _Lower(graph, bindings, assigned, f'{section}[{name!r}]', expression)
+    shown = expression if display is None else str(display).strip()
+    lower = _Lower(graph, bindings, assigned, f'{section}[{name!r}]', shown, origins)
     try:
         tree = ast.parse(expression, mode='eval')
     except SyntaxError as exc:
         lower.fail(exc.msg)
     return lower.visit(tree.body)
+
+
+_SAFE_MASK_CONSUMERS = frozenset((
+    'add', 'sub', 'mul', 'neg', 'pos', 'abs', 'sin', 'cos', 'relu', 'where',
+)) | _PREDICATES
+
+
+def _safe_pow_exponent(nodes, index):
+    op, _, payload = nodes[index]
+    return op == 'lit' and ast.literal_eval(payload[1]) in (0, 1)
+
+
+def _unsafe_mask_nodes(nodes):
+    # Only bounded-derivative consumers may receive an early-masked kind=2
+    # quotient; all other ops (including div, exp, log, sqrt, pow not in {0, 1})
+    # mark their operands unsafe so kind=1 stays unmasked until merge.
+    unsafe = set()
+    for index in range(len(nodes) - 1, -1, -1):
+        op, args, _ = nodes[index]
+        safe = op in _SAFE_MASK_CONSUMERS or (op == 'pow' and _safe_pow_exponent(nodes, args[1]))
+        if index in unsafe or not safe:
+            unsafe.update(args)
+    return unsafe
+
+
+def _merge_kind(lkind, rkind):
+    if lkind == rkind:
+        return lkind
+    return 0 if (lkind == 0 or rkind == 0) else 2
 
 
 class _Tangents:
@@ -154,29 +186,80 @@ class _Tangents:
         self.graph = graph
         self.add = graph.add
         self.zero, self.one = graph.lit(0.0), graph.lit(1.0)
+        self._zero_raw = {}
+        self._zero_eq = {}
+        self._masks = {}
+        self._bool = {}
+        self._unsafe_mask = set()
+
+    def _is_bool(self, index):
+        cached = self._bool.get(index)
+        if cached is not None:
+            return cached
+        op, args, _ = self.graph.nodes[index]
+        if op in _PREDICATES:
+            result = True
+        elif op == 'where':
+            result = self._is_bool(args[1]) and self._is_bool(args[2])
+        elif op in ('abs', 'relu', 'pos'):
+            result = self._is_bool(args[0])
+        elif op in ('add', 'mul'):
+            result = self._is_bool(args[0]) and self._is_bool(args[1])
+        else:
+            result = False
+        self._bool[index] = result
+        return result
+
+    def _negate(self, node):
+        if self._is_bool(node):
+            return self.add('mul', self.graph.lit(-1.0), node)
+        return self.add('neg', node)
+
+    def _binop(self, op, a, b):
+        if self._is_bool(a) and self._is_bool(b):
+            a = self.add('mul', self.one, a)
+        return self.add(op, a, b)
 
     def _multiply(self, a, b):
         if a == self.one:
             return b
         if b == self.one:
             return a
-        return self.add('mul', a, b)
+        return self._binop('mul', a, b)
+
+    def _mask1(self, col, derivative):
+        return self.add('where', self._masks[col, 1], derivative, self.zero)
 
     def _scale(self, directions, factor):
-        return {j: self._multiply(factor, d) for j, d in directions.items()}
+        return {col: (kind, self._multiply(factor, d)) for col, (kind, d) in directions.items()}
 
     def _combine(self, left, right, op):
         result = dict(left)
-        for j, d in right.items():
-            if j in result:
-                result[j] = self.add(op, result[j], d)
-            else:
-                result[j] = self.add('neg', d) if op == 'sub' else d
+        for col, (rkind, rd) in right.items():
+            if col not in result:
+                result[col] = (rkind, self._negate(rd) if op == 'sub' else rd)
+                continue
+            lkind, ld = result[col]
+            target = _merge_kind(lkind, rkind)
+            ld = self._mask1(col, ld) if lkind == 1 and target != 1 else ld
+            rd = self._mask1(col, rd) if rkind == 1 and target != 1 else rd
+            result[col] = (target, self._binop(op, ld, rd))
         return result
 
     def _quotient(self, args, left, right, value):
         numerator = self._combine(left, self._scale(right, value), 'sub')
-        return {j: self.add('div', d, args[1]) for j, d in numerator.items()}
+        promote = value not in self._unsafe_mask
+        result = {}
+        for col, (kind, d) in numerator.items():
+            q = self._binop('div', d, args[1])
+            if promote and kind == 1 and col in self._zero_raw:
+                # Mask a shared singular-denominator derivative once as kind=2
+                # (masked by mask1, not zero-floored) to avoid repeated _mask1
+                # calls on every downstream sum and spurious relu zero-gates.
+                result[col] = (2, self._mask1(col, q))
+            else:
+                result[col] = (kind, q)
+        return result
 
     def _base_power(self, base, exponent, directions):
         literal = self.graph.literal(exponent)
@@ -193,9 +276,9 @@ class _Tangents:
         zero = self.add('eq', exponent, self.zero)
         one = self.add('eq', exponent, self.one)
         return {
-            j: self.add('where', zero, self.zero,
-                        self.add('where', one, d, self._multiply(factor, d)))
-            for j, d in directions.items()
+            col: (kind, self.add('where', zero, self.zero,
+                                 self.add('where', one, d, self._multiply(factor, d))))
+            for col, (kind, d) in directions.items()
         }
 
     def _power(self, args, left, right, value):
@@ -215,22 +298,46 @@ class _Tangents:
             return self._quotient(args, left, right, value)
         return self._power(args, left, right, value)
 
+    def _relu_gate(self, gt, ge, col):
+        zero_eq = self._zero_eq.get(col)
+        if zero_eq is None:
+            zero_eq = self._zero_eq[col] = self.add('eq', self._zero_raw[col], self.zero)
+        return self.add('where', zero_eq, ge, gt)
+
+    def _relu_derivatives(self, arg, directions):
+        # Gate relu per direction: plain arg > 0 for every direction except
+        # (j, 0) of a zero-floored species, which switches to arg >= 0 when
+        # raw_j == 0. Keeping positive species, (j, 1) alias tangents, and
+        # implicit-pH (-1, 0) on plain gt prevents stiff-equilibrium leaks.
+        add = self.add
+        gt = add('gt', arg, self.zero)
+        ge = None
+        result = {}
+        for col, (kind, d) in directions.items():
+            if kind == 0 and col in self._zero_raw:
+                if ge is None:
+                    ge = add('ge', arg, self.zero)
+                gate = self._relu_gate(gt, ge, col)
+            else:
+                gate = gt
+            result[col] = (kind, add('where', gate, d, self.zero))
+        return result
+
     def _unary(self, op, arg, directions, value):
         add, lit = self.add, self.graph.lit
         if op == 'pos':
             return directions
         if op == 'neg':
-            return {j: add('neg', d) for j, d in directions.items()}
+            return {col: (kind, self._negate(d)) for col, (kind, d) in directions.items()}
         if op == 'relu':
-            positive = add('gt', arg, self.zero)
-            return {j: add('where', positive, d, self.zero) for j, d in directions.items()}
+            return self._relu_derivatives(arg, directions)
         if op in ('log', 'log10', 'sqrt'):
             denominator = {
                 'log': lambda: arg,
                 'log10': lambda: add('mul', arg, lit(math.log(10.0))),
                 'sqrt': lambda: add('mul', lit(2.0), value),
             }[op]()
-            return {j: add('div', d, denominator) for j, d in directions.items()}
+            return {col: (kind, self._binop('div', d, denominator)) for col, (kind, d) in directions.items()}
         factor = {
             'exp': lambda: value,
             'sin': lambda: add('cos', arg),
@@ -240,22 +347,37 @@ class _Tangents:
         }[op]()
         return self._scale(directions, factor)
 
+    def _where_branch(self, col, entry, target_kind):
+        if entry is None:
+            return self.zero
+        kind, node = entry
+        return self._mask1(col, node) if kind == 1 and target_kind != 1 else node
+
     def _where(self, condition, left, right):
-        return {
-            j: self.add('where', condition, left.get(j, self.zero), right.get(j, self.zero))
-            for j in sorted(left.keys() | right.keys())
-        }
+        result = {}
+        for col in sorted(left.keys() | right.keys()):
+            le, re = left.get(col), right.get(col)
+            if le is None:
+                kind = re[0]
+            elif re is None:
+                kind = le[0]
+            else:
+                kind = _merge_kind(le[0], re[0])
+            lv = self._where_branch(col, le, kind)
+            rv = self._where_branch(col, re, kind)
+            result[col] = (kind, self.add('where', condition, lv, rv))
+        return result
 
     def _ph_alpha(self, index, args, payload):
         component, k, z = payload
         mean = self.add('ph_charge', *args, payload=component)
         delta = self.add('sub', self.graph.lit(z - k), mean)
-        return {-1: self.add('mul', self.graph.lit(-_implicit_ph.LN10),
-                            self.add('mul', index, delta))}
+        return {-1: (0, self.add('mul', self.graph.lit(-_implicit_ph.LN10),
+                                 self.add('mul', index, delta)))}
 
     def _derive(self, index, op, args, previous):
         if op == 'ph':
-            return {-1: self.one}
+            return {-1: (0, self.one)}
         if op == 'ph_alpha':
             return self._ph_alpha(index, args, self.graph.nodes[index][2])
         if op in _PREDICATES or not args:
@@ -270,29 +392,43 @@ class _Tangents:
             return self._unary(op, args[0], directions[0], index)
         return self._binary(op, args, *directions, index)
 
+    def _combine_direct(self, column, derivatives, masks):
+        entry = derivatives.get(column)
+        if entry is None:
+            return None, None
+        kind, partial = entry
+        return masks[column, 0 if kind == 2 else kind], partial
+
+    def _seed(self, slot, args, payload, masks):
+        col, kind = slot
+        raw, = args
+        lo, hi = payload
+        if kind == 0 and lo == 0.0:
+            self._zero_raw[col] = raw
+        masks[slot] = self._masks[slot] = self.add(
+            'and', self.add('ge', raw, self.graph.lit(lo)),
+            self.add('le', raw, self.graph.lit(hi)))
+        return {col: (kind, self.one)}
+
     def jacobian(self, seeds, outputs, ph_root=None):
-        previous = []
-        masks = {}
+        self._unsafe_mask = _unsafe_mask_nodes(self.graph.nodes)
+        previous, masks = [], {}
         for index, (op, args, payload) in enumerate(tuple(self.graph.nodes)):
             if index in seeds:
-                j = seeds[index]
-                previous.append({j: self.one})
-                raw, = args
-                lo, hi = payload
-                masks[j] = self.add('and', self.add('ge', raw, self.graph.lit(lo)),
-                                    self.add('le', raw, self.graph.lit(hi)))
+                previous.append(self._seed(seeds[index], args, payload, masks))
             else:
                 previous.append(self._derive(index, op, args, previous))
         if ph_root is not None:
             return self._implicit_jacobian(outputs, previous, masks, ph_root)
-        # Clip tangents factor out by column. Selecting zero after differentiation
-        # also masks an undefined tangent of a species held outside its bounds.
-        return {
-            (i, j): self.add('where', masks[j], derivative, self.zero)
-            for i, index in enumerate(outputs)
-            for j, derivative in sorted(previous[index].items())
-        }
-
+        # Each column carries at most one tangent; positive-floor alias terms
+        # are masked with masks[col, 1] when merged into a zero-floor tangent.
+        entries = {}
+        for i, index in enumerate(outputs):
+            derivatives = previous[index]
+            for j in sorted(derivatives):
+                mask, partial = self._combine_direct(j, derivatives, masks)
+                entries[i, j] = self.add('where', mask, partial, self.zero)
+        return entries
 
     def _ph_partials(self, ph_root):
         _, args, structure = self.graph.nodes[ph_root]
@@ -309,9 +445,9 @@ class _Tangents:
             yield row, (derivative, active)
 
     def _implicit_entry(self, column, fixed, ph_tangent, masks, partials):
-        direct = fixed.get(column)
+        mask, direct = self._combine_direct(column, fixed, masks)
         if direct is not None:
-            direct = self.add('where', masks[column], direct, self.zero)
+            direct = self.add('where', mask, direct, self.zero)
         if ph_tangent is None or column not in partials:
             return direct
         partial, active = partials[column]
@@ -330,8 +466,9 @@ class _Tangents:
         entries = {}
         for i, index in enumerate(outputs):
             fixed = dict(previous[index])
-            ph_tangent = fixed.pop(-1, None)
-            columns = fixed.keys() | partials.keys() if ph_tangent is not None else fixed
+            ph_entry = fixed.pop(-1, None)
+            ph_tangent = None if ph_entry is None else ph_entry[1]
+            columns = fixed.keys() | partials.keys() if ph_tangent is not None else fixed.keys()
             for j in sorted(columns):
                 entry = self._implicit_entry(j, fixed, ph_tangent, masks, partials)
                 entries[i, j] = self.add('where', always, entry, self.zero)
@@ -405,42 +542,184 @@ def _emit_ph(op, args, payload):
 _FINITE_LEAVES = frozenset(('species', 'clip', 'const', 'lit')) | _PREDICATES
 
 
-def _operand_checks(nodes, args):
+def _is_bool_node(nodes, index):
+    stack, seen = [index], set()
+    while stack:
+        i = stack.pop()
+        if i in seen:
+            continue
+        seen.add(i)
+        op, args, _ = nodes[i]
+        if op in _PREDICATES:
+            continue
+        if op != 'where':
+            return False
+        stack.extend(args[1:])
+    return True
+
+
+def _is_finite(nodes, index, *, dedup=False):
+    op, args, _ = nodes[index]
+    return op in _FINITE_LEAVES or (
+        dedup and op == 'where' and _is_bool_node(nodes, args[1]) and _is_bool_node(nodes, args[2]))
+
+
+def _operand_checks(nodes, args, *, dedup=False):
     return [f'(type(v{arg}) is int or ~np.isnan(v{arg}))'
-            for arg in args if nodes[arg][0] not in _FINITE_LEAVES]
+            for arg in args if not _is_finite(nodes, arg, dedup=dedup)]
 
 
-def _selected_checks(nodes, op, args, guards):
+def _branch_guard(condition, yes, no, guards, *, dedup=False):
+    yes_g, no_g = guards.get(yes, True), guards.get(no, True)
+    if yes_g is True and no_g is True:
+        return None
+    if dedup and yes_g == no_g:
+        return yes_g
+    return f'np.where(v{condition}, {yes_g}, {no_g})'
+
+
+def _selected_checks(nodes, op, args, guards, *, dedup=False):
     if op == 'where':
         condition, yes, no = args
-        checks = _operand_checks(nodes, (condition,))
-        if yes in guards or no in guards:
-            checks.append(f'np.where(v{condition}, {guards.get(yes, True)}, {guards.get(no, True)})')
+        checks = _operand_checks(nodes, (condition,), dedup=dedup)
+        branch = _branch_guard(condition, yes, no, guards, dedup=dedup)
+        if branch is not None:
+            checks.append(branch)
         if condition in guards:
             checks.append(guards[condition])
         return checks
     checks = [guards[arg] for arg in args if arg in guards]
     if op in _COMPARE.values():
-        checks.extend(_operand_checks(nodes, args))
+        checks.extend(_operand_checks(nodes, args, dedup=dedup))
     return checks
 
 
-def _emit_nodes(ir, roots, keys):
+def _array_has_nan(array):
+    total = array.sum()
+    return bool(total != total)
+
+
+def _has_nan(*values):
+    same = []
+    for value in values:
+        if not isinstance(value, np.ndarray):
+            if value != value:
+                return True
+        elif not same or value.shape == same[0].shape:
+            same.append(value)
+        elif _array_has_nan(value):
+            return True
+    if not same:
+        return False
+    total = same[0].sum() if len(same) == 1 else np.sum(same)
+    return bool(total != total)
+
+
+def _checked_operands(nodes, op, args):
+    if op == 'where':
+        return (args[0],) if not _is_finite(nodes, args[0], dedup=True) else ()
+    if op in _COMPARE.values():
+        return tuple(arg for arg in args if not _is_finite(nodes, arg, dedup=True))
+    return ()
+
+
+_ZERO_LIT = ('lit', (), ('float', '0.0'))
+
+
+def _node_uses(nodes, reachable):
+    uses = {}
+    for i in reachable:
+        for arg in nodes[i][1]:
+            uses[arg] = uses.get(arg, 0) + 1
+    return uses
+
+
+def _zero_eq_nodes(nodes, reachable):
+    return {
+        i for i in reachable
+        if nodes[i][0] == 'eq' and nodes[nodes[i][1][0]][0] == 'species'
+        and nodes[nodes[i][1][1]] == _ZERO_LIT
+    }
+
+
+def _match_relu_gate(nodes, zero_eq, index):
+    op, args, _ = nodes[index]
+    if op != 'where' or args[0] not in zero_eq:
+        return None
+    z, ge, gt = args
+    if (nodes[ge][0] != 'ge' or nodes[gt][0] != 'gt'
+            or nodes[ge][1] != nodes[gt][1] or nodes[nodes[ge][1][1]] != _ZERO_LIT):
+        return None
+    return gt, ge, nodes[ge][1][0], z
+
+
+def _relu_gate_plan(nodes, reachable, roots):
+    """Identify per-direction relu zero gates so NumPy skips empty ge/where work."""
+    zero_eq = _zero_eq_nodes(nodes, reachable)
+    if not zero_eq:
+        return zero_eq, {}, set()
+    root_set = set(roots)
+    uses = _node_uses(nodes, reachable)
+    gate_map, ge_hits = {}, {}
+    for i in reachable:
+        match = _match_relu_gate(nodes, zero_eq, i)
+        if match is not None:
+            gt, ge, arg, z = match
+            gate_map[i] = (gt, arg, z)
+            ge_hits[ge] = ge_hits.get(ge, 0) + 1
+    skip = {ge for ge, count in ge_hits.items()
+            if uses.get(ge) == count and ge not in root_set}
+    return zero_eq, gate_map, skip
+
+
+def _emit_step(lines, index, node, slots, is_array, zero_eq, gate_map, skip):
+    if index in gate_map:
+        gt, arg, z = gate_map[index]
+        lines.append(f'    v{index} = np.where(v{z}, v{arg} >= 0.0, v{gt}) if a{z} else v{gt}')
+        return
+    if index in skip:
+        return
+    op, args, payload = node
+    expression = _emit_node(op, args, payload, slots)
+    if op == 'ph':
+        lines.append(f'    b{index} = {expression}')
+        expression = f'_ph.ph(b{index})'
+    _emit_assignment(lines, index, op, expression, is_array)
+    if index in zero_eq:
+        lines.append(f'    a{index} = bool(v{index}.any())')
+
+
+def _emit_guard(guards, guard_exprs, target, index, checks):
+    expr = ' & '.join(dict.fromkeys(checks))
+    if guard_exprs is not None and expr in guard_exprs:
+        guards[index] = guard_exprs[expr]
+        return
+    guard = guards[index] = f'g{index}'
+    target.append(f'    {guard} = {expr}')
+    if guard_exprs is not None:
+        guard_exprs[expr] = guard_exprs[guard] = guard
+
+
+def _emit_nodes(ir, roots, keys, *, guard_lines=None, checked=None):
     slots = {key: i for i, key in enumerate(keys)}
     lines, guards, array_ops = [], {}, set()
-    for index in _reachable(ir.nodes, roots):
-        op, args, payload = ir.nodes[index]
-        expression = _emit_node(op, args, payload, slots)
+    reachable = _reachable(ir.nodes, roots)
+    if guard_lines is None:
+        guard_exprs, target, zero_eq, gate_map, skip = None, lines, set(), {}, set()
+    else:
+        guard_exprs, target = {}, guard_lines
+        zero_eq, gate_map, skip = _relu_gate_plan(ir.nodes, reachable, roots)
+    dedup = guard_lines is not None
+    for index in reachable:
+        op, args, _ = ir.nodes[index]
         if op in ('species', 'clip', 'where') or any(arg in array_ops for arg in args):
             array_ops.add(index)
-        if op == 'ph':
-            lines.append(f'    b{index} = {expression}')
-            expression = f'_ph.ph(b{index})'
-        _emit_assignment(lines, index, op, expression, index in array_ops)
-        checks = _selected_checks(ir.nodes, op, args, guards)
+        _emit_step(lines, index, ir.nodes[index], slots, index in array_ops, zero_eq, gate_map, skip)
+        checks = _selected_checks(ir.nodes, op, args, guards, dedup=dedup)
         if checks:
-            guards[index] = f'g{index}'
-            lines.append(f'    g{index} = ' + ' & '.join(dict.fromkeys(checks)))
+            _emit_guard(guards, guard_exprs, target, index, checks)
+            if checked is not None:
+                checked.extend(_checked_operands(ir.nodes, op, args))
     return lines, guards
 
 
@@ -464,36 +743,53 @@ def _emit_assignment(lines, index, op, expression, is_array):
         lines.append(f'    {target} = {expression}')
 
 
-def _emit_kernel(ir, name, keys, roots, tail):
+def _append_guards(body, guards, roots, guard_lines, checked):
+    guard_roots = sorted(guards.keys() & set(roots))
+    if guard_lines is None:
+        body.extend(f'    v{i} = np.where({guards[i]}, v{i}, np.nan)' for i in guard_roots)
+        return
+    if guard_roots and checked:
+        operands = ', '.join(f'v{arg}' for arg in dict.fromkeys(checked))
+        body.append(f'    if _has_nan({operands}):')
+        body.extend('    ' + line for line in guard_lines)
+        body.extend(f'        v{i} = np.where({guards[i]}, v{i}, np.nan)' for i in guard_roots)
+
+
+def _emit_kernel(ir, name, keys, roots, tail, *, split_guards=False):
     if ir.ph_root is not None:
         roots = (*roots, ir.ph_root)
-    body, guards = _emit_nodes(ir, roots, keys)
-    for index in sorted(guards.keys() & set(roots)):
-        body.append(f'    v{index} = np.where({guards[index]}, v{index}, np.nan)')
+    guard_lines, checked = ([], []) if split_guards else (None, None)
+    body, guards = _emit_nodes(ir, roots, keys, guard_lines=guard_lines, checked=checked)
+    _append_guards(body, guards, roots, guard_lines, checked)
     if ir.ph_root is not None:
         body.append(f'    invalid_ph = np.isnan(v{ir.ph_root})')
     return '\n'.join([f'def {name}(Y, K):', *body, *tail])
 
 
 def _jacobian_storage(ir):
-    partials, masks, lines = [], {}, []
+    partials, masks, lines, mixed = [], {}, [], []
     for (i, j), index in ir.jac.items():
         # The forward pass ends each entry with the clip test for its column.
         _, (condition, partial, _), _ = ir.nodes[index]
         partials.append(partial)
-        masks[j] = condition
+        if masks.setdefault(j, condition) != condition:
+            mixed.append((i, j, condition, partial))
         lines.append(f'    J[:, {i}, {j}] = v{partial}')
     if masks and ir.ph_root is None:
         lines.append('    outside = np.zeros(Y.T.shape, dtype=bool)')
         for j, condition in sorted(masks.items()):
             lines.append(f'    outside[:, {j}] = ~v{condition}')
         lines.append('    np.copyto(J, 0.0, where=outside[:, None, :])')
-    return (*partials, *masks.values()), lines
+        # An entry that reads a species only at the other floor keeps its own test.
+        lines.extend(f'    J[:, {i}, {j}] = np.where(v{condition}, v{partial}, 0.0)'
+                     for i, j, condition, partial in mixed)
+    return (*partials, *masks.values(), *(entry[2] for entry in mixed)), lines
 
 
 def _compile_kernels(ir, keys):
     rhs = ir.dcdt
     size = len(rhs)
+    split = any(op == 'clip' and payload[0] == 0.0 for op, _, payload in ir.nodes)
     rhs_tail = [f'    F = np.empty(({size}, Y.shape[1]))']
     rhs_tail.extend(f'    F[{i}] = v{index}' for i, index in enumerate(rhs))
     jac_tail = [f'    J = np.zeros((Y.shape[1], {size}, {size}))']
@@ -505,12 +801,12 @@ def _compile_kernels(ir, keys):
         jac_tail.append('    J[invalid_ph] = np.nan')
         rate_items = ', '.join(f'np.where(invalid_ph, np.nan, v{i})' for i in ir.rates)
     source = '\n\n'.join((
-        _emit_kernel(ir, 'rhs', keys, rhs, [*rhs_tail, '    return F']),
+        _emit_kernel(ir, 'rhs', keys, rhs, [*rhs_tail, '    return F'], split_guards=split),
         _emit_kernel(ir, 'rhs_jac', keys, (*rhs, *jac_roots),
-                     [*rhs_tail, *jac_tail, '    return F, J']),
-        _emit_kernel(ir, 'rates', keys, ir.rates, [f'    return [{rate_items}]']),
+                     [*rhs_tail, *jac_tail, '    return F, J'], split_guards=split),
+        _emit_kernel(ir, 'rates', keys, ir.rates, [f'    return [{rate_items}]'], split_guards=False),
     ))
-    scope = {'np': np}
+    scope = {'np': np, '_has_nan': _has_nan} if split else {'np': np}
     if ir.ph_root is not None:
         scope.update(_ph=_implicit_ph, PH=ir.nodes[ir.ph_root][2])
     exec(compile(source, '<pml-reactions>', 'exec'), scope)
@@ -586,42 +882,68 @@ def _bind_implicit_ph(graph, bindings, structure, raw):
     return root
 
 
-def _species_bindings(graph, species, allow_negative):
+def _species_bindings(graph, species, allow_negative, plan):
     bindings, seeds, raw = {}, {}, []
     for i, name in enumerate(species):
         node = graph.add('species', payload=i)
         raw.append(node)
-        lo = -_CLIP_MAX if name in allow_negative else _CLIP_MIN
+        lo = -_CLIP_MAX if name in allow_negative else 0.0 if name in plan.zero else _CLIP_MIN
         index = graph.add('clip', node, payload=(lo, _CLIP_MAX))
         bindings[name] = index
-        seeds[index] = i
+        seeds[index] = (i, 0)
+        alias = plan.aliases.get(name)
+        if alias is not None:
+            positive = graph.add('clip', node, payload=(_CLIP_MIN, _CLIP_MAX))
+            bindings[alias] = positive
+            seeds[positive] = (i, 1)
     return bindings, seeds, raw
 
 
+def _lower_rates(graph, bindings, assigned, plan, rates, non_negative_rates):
+    rate_ids = []
+    for name, expr in plan.rates.items():
+        orig = plan.origins.get(name, name)
+        value = _lower(
+            graph, bindings, assigned, 'rates', orig, expr, display=rates[orig], origins=plan.origins)
+        bindings[name] = graph.add('relu', value) if non_negative_rates else value
+        if name in rates:
+            rate_ids.append(bindings[name])
+    return rate_ids
+
+
 def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative,
-              implicit_ph=None):
+              implicit_ph=None, zero_floor=()):
+    effective_zero = frozenset(zero_floor) - frozenset(allow_negative) if zero_floor else ()
+    plan = _argument_floor.plan(species, keys, functions, rates, dcdt, effective_zero)
     graph = _Graph()
-    bindings, seeds, raw = _species_bindings(graph, species, allow_negative)
+    bindings, seeds, raw = _species_bindings(graph, species, allow_negative, plan)
+    clipped = dict(bindings)
     for name in keys:
         bindings[name] = graph.add('const', payload=name)
     ph_root = None if implicit_ph is None else _bind_implicit_ph(graph, bindings, implicit_ph, raw)
-    assigned = bindings.keys() | functions.keys() | rates.keys()
-    for name, expr in _ordered_functions(functions):
-        bindings[name] = _lower(graph, bindings, assigned, 'functions', name, expr)
-    rate_ids = []
-    for name, expr in rates.items():
-        value = _lower(graph, bindings, assigned, 'rates', name, expr)
-        bindings[name] = graph.add('relu', value) if non_negative_rates else value
-        rate_ids.append(bindings[name])
-    outputs = tuple(_lower(graph, bindings, assigned, 'dcdt', name, dcdt[name]) for name in species)
+    for name, alias in plan.aliases.items():
+        if bindings[name] != clipped[name]:
+            bindings[alias] = bindings[name]
+    assigned = bindings.keys() | plan.functions.keys() | plan.rates.keys()
+    functions_map = {} if functions is None else functions
+    for name, expr in _ordered_functions(plan.functions):
+        orig = plan.origins.get(name, name)
+        bindings[name] = _lower(
+            graph, bindings, assigned, 'functions', orig, expr,
+            display=functions_map[orig], origins=plan.origins)
+    rate_ids = _lower_rates(graph, bindings, assigned, plan, rates, non_negative_rates)
+    outputs = tuple(
+        _lower(graph, bindings, assigned, 'dcdt', name, plan.dcdt[name],
+               display=dcdt[name], origins=plan.origins)
+        for name in species)
     jacobian = _Tangents(graph).jacobian(seeds, outputs, ph_root)
     return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs, MappingProxyType(jacobian), ph_root)
 
 
 def compile_reactions(species, functions, constants, rates, dcdt, *, N,
-                      non_negative_rates=True, allow_negative=(), implicit_ph=None):
+                      non_negative_rates=True, allow_negative=(), implicit_ph=None, zero_floor=()):
     """Compile the model structure. Constant values are checked at integration time."""
     desolver._validate_dcdt_species(species, dcdt)
     keys = tuple(sorted(constants))
-    ir = _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative, implicit_ph)
+    ir = _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative, implicit_ph, zero_floor)
     return ReactionProgram(ir, keys, N, *_compile_kernels(ir, keys))

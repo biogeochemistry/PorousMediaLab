@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.27.0] - 2026-12-11
+
+### Changed
+- On adaptive reaction solvers (`batched_stiff`, `scipy`, `scipy_sequential`),
+  `'raise'` species now enter regular rate positions as `max(c, 0)` while
+  keeping `max(c, 1e-16)` in singular positions (`log`, `log10`, `sqrt`,
+  denominators, power bases other than literal exponents 0 or >= 1, comparisons,
+  and other calls). `'clip'` and `'allow'` species are unchanged, and models
+  without `'raise'` species remain bitwise identical to 4.26.0 (except for the
+  boolean-derivative Jacobian fix below when expressions combine
+  predicate-valued tangents). Note: a `'raise'`
+  autocatalytic species starting at `B0 = 0` no longer grows from the hidden
+  `1e-16` seed; models that need an inoculum must set `B0 > 0`. On
+  `scipy_sequential`, stiff sinks starting far below `atol` (for example
+  `A0 = 1e-12` with `atol = 1e-8`) can now fail inside LSODA with
+  `ODESolverError` instead of `NegativeConcentrationError`; use `batched_stiff`
+  or `scipy` for stiff trace sinks (#153).
+
+### Fixed
+- Eliminated the residual `k * 1e-16` sink and false partner consumption that
+  drained depleted `'raise'` reactants below `-negative_tol` into
+  `NegativeConcentrationError` on adaptive solvers (#153).
+- Coerced predicate-valued Jacobian tangents to floating-point before unary
+  negation and binary arithmetic across all negative policies, fixing
+  `TypeError` on negated or subtracted boolean derivatives, wrong sums of
+  boolean derivatives (for example `(O2 < 1e-3) * B + (O2 < 1e-2) * B`
+  giving `J = 1.0` instead of `2.0`), and compiled lowering rejections (#153).
+
 ## [4.26.0] - 2026-12-11
 
 ### Added

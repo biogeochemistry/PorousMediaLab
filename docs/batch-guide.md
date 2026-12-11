@@ -140,8 +140,15 @@ species with `add_species(..., negative_policy=...)`.
 | `'allow'` | Permits signed concentrations. |
 
 On the adaptive reaction solvers, `'raise'` and `'allow'` use the signed
-endpoint bounds `[-1e16, 1e16]`. The adaptive rate expressions still use the
-legacy positive argument floor for `'clip'` and `'raise'`.
+endpoint bounds `[-1e16, 1e16]`. `'raise'` species enter rate expressions as
+`max(c, 0)`, except inside `log`, `log10`, `sqrt`, denominators, power bases
+other than literal exponents 0 or >= 1, comparisons and other calls, which keep
+the positive floor `1e-16`. A depleted `'raise'` reactant therefore contributes
+no rate. Named functions and rates used in singular positions keep
+positive-floor aliases automatically; models with shadowed names, unsupported
+lexical constructs or callees, or singular non-numeric constant expressions
+fall back to the legacy `1e-16` floor across the model. `'clip'` species keep
+the `1e-16` floor everywhere.
 
 On the `batched_stiff` ROS3 route (both NumPy and compiled backends), any
 `'raise'` species with a positive negative tolerance also guards adaptive
@@ -329,13 +336,21 @@ them on an existing model. Changes take effect at the next reaction step.
 
 - **Trace species.** The default `atol=1e-6` may be too large to resolve trace
   concentrations. Choose an absolute tolerance below the smallest concentration
-  you need to resolve, for example `Batch(tend, dt, atol=1e-12)`. PorousMediaLab
-  floors concentrations for species that disallow negative values at `1e-16`
-  with the SciPy and batched stiff engines and at `0` with `'rk4'` and `'butcher5'`.
+  you need to resolve, for example `Batch(tend, dt, atol=1e-12)`. On the SciPy
+  and batched stiff engines, `'clip'` species use the `1e-16` argument and
+  commit floor, while `'raise'` species enter regular rate positions as
+  `max(c, 0)` and keep `1e-16` only in singular positions (`log`, `log10`,
+  `sqrt`, denominators, power bases other than literal exponents 0 or >= 1,
+  comparisons, and other non-regular calls). `'rk4'` and
+  `'butcher5'` floor committed concentrations at `0`.
   With LSODA, avoid `rtol < 100 * eps` (where `eps` is machine epsilon) and
   extreme values such as `atol <= 1e-155` when any state component starts at
   zero, since these settings can cause solver warnings, a return code of `-3`
-  in `'scipy_sequential'`, or a stalled integration.
+  in `'scipy_sequential'`, or a stalled integration. On `'scipy_sequential'`,
+  stiff sinks starting far below `atol` (for example `A0 = 1e-12` with
+  `atol = 1e-8`) can raise `ODESolverError` instead of
+  `NegativeConcentrationError` once the `1e-16` floor is removed; use
+  `'batched_stiff'` or `'scipy'` for stiff trace sinks.
 - **Per-species `atol`.** Pass `add_species(..., atol=...)` to override the
   model `atol` for one species in `batched_stiff` (NumPy and compiled),
   `'scipy'`, `'scipy_sequential'`, and the `negative_tol=None` tolerance.

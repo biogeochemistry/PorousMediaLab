@@ -268,6 +268,12 @@ stage, step and time in its message. Call `reset()` or `solve()` to restart.
 since the last reset. The Batch guide lists solver-specific bounds, error
 attributes, and counter fields. [Batch guide](batch-guide.md#negative-concentrations)
 
+On the adaptive solvers, `'raise'` species enter rate expressions as `max(c, 0)`,
+except inside `log`, `log10`, `sqrt`, denominators, power bases other than
+literal exponents 0 or >= 1, comparisons and other calls, which keep the
+positive floor `1e-16`. A depleted `'raise'` reactant therefore contributes no
+rate. `'clip'` species keep the `1e-16` floor everywhere.
+
 With `ode_method='batched_stiff'` on either ROS3 backend, `'raise'` species
 with a positive negative tolerance reject error-accepted trials that cross from
 `y >= 0` below `-tolerance` and retry at `0.45 * h`. Species already below zero

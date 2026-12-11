@@ -930,7 +930,7 @@ def test_t14_nonpositive_acid_totals_and_tolerated_negative_commit(total, backen
             assert_allclose(native_j, j, rtol=1e-12, atol=1e-13)
             f, j = native_f, native_j
         assert np.isfinite(f).all() and np.isfinite(j).all()
-        if total <= 0:
+        if total < 0:
             assert_array_equal(j[:, :, row], 0.)
         rows = [adjusted[tuple(snap.species).index(n)] for n in (*_ACIDS, *_IONS)]
         rows[:4] = [np.maximum(row, 0.) for row in rows[:4]]

@@ -314,7 +314,9 @@ class _Source:
         self.variant = variant
         self.integer_nodes = integer_nodes
         self.slots = {index: row for row, index in enumerate(frontier)}
-        self.guards = {i: f'((pg[{self.slots[i]}] & 1) != 0)' for i in frontier if i in hoist_guards}
+        self._base_guards = {i: f'((pg[{self.slots[i]}] & 1) != 0)' for i in frontier if i in hoist_guards}
+        self.guards = dict(self._base_guards)
+        self._dedup = any(op == 'clip' and payload[0] == 0.0 for op, _, payload in nodes)
 
     def ref(self, index):
         op, _, payload = self.nodes[index]
@@ -359,13 +361,21 @@ class _Source:
             return f'_power({refs[0]}, {refs[1]}, (pg[{self.slots[exponent]}] & 2) != 0)'
         return _OPS['pow'].format(*refs)
 
+    def _branch_guard(self, condition, yes, no):
+        yes_g, no_g = self.guards.get(yes, True), self.guards.get(no, True)
+        if yes_g is True and no_g is True:
+            return None
+        if self._dedup and yes_g == no_g:
+            return yes_g
+        return f'_where({self.ref(condition)}, {yes_g}, {no_g})'
+
     def checks(self, op, args):
         if op == 'where':
             condition, yes, no = args
             checks = self.not_nan((condition,))
-            if yes in self.guards or no in self.guards:
-                checks.append(f'_where({self.ref(condition)}, {self.guards.get(yes, True)}, '
-                              f'{self.guards.get(no, True)})')
+            branch = self._branch_guard(condition, yes, no)
+            if branch is not None:
+                checks.append(branch)
             if condition in self.guards:
                 checks.append(self.guards[condition])
             return checks
@@ -376,50 +386,112 @@ class _Source:
 
     def not_nan(self, args):
         return [f'({self.ref(arg)} == {self.ref(arg)})'
-                for arg in args if self.nodes[arg][0] not in ir._FINITE_LEAVES]
+                for arg in args if not ir._is_finite(self.nodes, arg, dedup=self._dedup)]
 
-    def body(self, reachable):
+    def _emit_guard(self, index, checks, guard_exprs):
+        expr = ' & '.join(dict.fromkeys(checks))
+        if guard_exprs is not None and expr in guard_exprs:
+            self.guards[index] = guard_exprs[expr]
+            return None
+        guard = self.guards[index] = f'g{index}'
+        if guard_exprs is not None:
+            guard_exprs[expr] = guard_exprs[guard] = guard
+        return f'    {guard} = {expr}'
+
+    def _emit_step(self, index, lines):
+        op, args, payload = self.nodes[index]
+        expression = self.expression(op, args, payload)
+        if op == 'ph':
+            lines.append(f'    b{index} = {expression}')
+            expression = f'b{index}[0]'
+        if index in self.integer_nodes:
+            # Integer zero has no sign, even after negation or multiplication.
+            expression = f'({expression}) + 0.0'
+        lines.append(f'    v{index} = {expression}')
+        return op, args
+
+    def _body_split(self, reachable):
+        self.guards = dict(self._base_guards)
+        guard_exprs = {} if self._dedup else None
+        val_lines, guard_lines, checked, hoist_used = [], [], [], []
+        target = guard_lines if self._dedup else val_lines
         for index in reachable:
-            if self.variant[index]:
-                op, args, payload = self.nodes[index]
-                expression = self.expression(op, args, payload)
-                if op == 'ph':
-                    yield f'    b{index} = {expression}'
-                    expression = f'b{index}[0]'
-                if index in self.integer_nodes:
-                    # Integer zero has no sign, even after negation or multiplication.
-                    expression = f'({expression}) + 0.0'
-                yield f'    v{index} = {expression}'
-                checks = self.checks(op, args)
-                if checks:
-                    guard = self.guards[index] = f'g{index}'
-                    yield f'    {guard} = ' + ' & '.join(dict.fromkeys(checks))
+            if not self.variant[index]:
+                continue
+            op, args = self._emit_step(index, val_lines)
+            checks = self.checks(op, args)
+            if checks:
+                line = self._emit_guard(index, checks, guard_exprs)
+                if line is not None:
+                    target.append(line)
+                if self._dedup:
+                    checked.extend(ir._checked_operands(self.nodes, op, args))
+                    hoist_used.extend(self._base_guards[a] for a in args if a in self._base_guards)
+        return val_lines, guard_lines, list(dict.fromkeys(checked)), list(dict.fromkeys(hoist_used))
+
+    def _guard_tests(self, guarded_f, guarded_j, checked, hoist_used):
+        hoist = list(hoist_used)
+        roots = [r for _, r in guarded_f]
+        roots.extend(p for _, _, _, p in guarded_j)
+        hoist.extend(self._base_guards[n] for n in roots if n in self._base_guards)
+        return [f'({self.ref(a)} == {self.ref(a)})' for a in checked] + list(dict.fromkeys(hoist))
+
+    def _lazy_guard_body(self, guarded_f, guarded_j, guard_lines):
+        lines = ['    if not np.all(_ok):']
+        lines.extend('    ' + gl for gl in guard_lines)
+        for i, r in guarded_f:
+            lines.append(f'        f[{i}] = _guard(f[{i}], {self.guards[r]})')
+        for r, c, m, p in guarded_j:
+            lines.append(
+                f'        J[{r}, {c}] = _where({self.ref(m)}, _guard(J[{r}, {c}], {self.guards[p]}), 0.0)')
+        return lines
+
+    def _lazy_guard_lines(self, roots, entries, guard_lines, checked, hoist_used):
+        guarded_f = [(i, root) for i, root in enumerate(roots) if root in self.guards]
+        guarded_j = [(r, c, m, p) for r, c, m, p in (entries or ()) if p in self.guards]
+        if not (guarded_f or guarded_j):
+            return []
+        tests = self._guard_tests(guarded_f, guarded_j, checked, hoist_used)
+        if not tests:
+            return []
+        lines = ['    _ok = True']
+        for start in range(0, len(tests), 12):
+            lines.append('    _ok = _ok & ' + ' & '.join(tests[start:start + 12]))
+        lines.extend(self._lazy_guard_body(guarded_f, guarded_j, guard_lines))
+        return lines
 
     def root(self, index):
         ref = self.ref(index)
         return f'_guard({ref}, {self.guards[index]})' if index in self.guards else ref
 
+    def _kernel_reachable(self, roots, entries, ph_root):
+        jac_roots = [i for _, _, mask, partial in entries for i in (mask, partial)] if entries else []
+        extra = () if ph_root is None else (ph_root,)
+        return ir._reachable(self.nodes, (*roots, *jac_roots, *extra))
+
     def kernel(self, roots, entries=(), ph_root=None):
         with_jacobian = entries is not None
         name = '_rhs_jac(y, p, pg, f, J)' if with_jacobian else '_rhs(y, p, pg, f)'
-        jac_roots = [i for _, _, mask, partial in entries for i in (mask, partial)] if entries else []
-        extra = () if ph_root is None else (ph_root,)
-        reachable = ir._reachable(self.nodes, (*roots, *jac_roots, *extra))
-        lines = [f'def {name}:', *self.body(reachable)]
-        lines.extend(f'    f[{i}] = {self.root(root)}' for i, root in enumerate(roots))
+        reachable = self._kernel_reachable(roots, entries, ph_root)
+        val_lines, guard_lines, checked, hoist_used = self._body_split(reachable)
+        lines = [f'def {name}:', *val_lines]
+        value_of = self.ref if self._dedup else self.root
+        lines.extend(f'    f[{i}] = {value_of(root)}' for i, root in enumerate(roots))
         if with_jacobian:
-            lines.extend(self.jacobian(entries))
+            lines.extend(self.jacobian(entries, value_of))
+        if self._dedup:
+            lines.extend(self._lazy_guard_lines(roots, entries, guard_lines, checked, hoist_used))
         if ph_root is not None:
             lines.extend(_poison_lines(ph_root, with_jacobian))
         if len(lines) == 1:
             lines.append('    pass')
         return '\n'.join(lines)
 
-
-    def jacobian(self, entries):
+    def jacobian(self, entries, value_of=None):
+        value_of = self.root if value_of is None else value_of
         yield '    J[:, :] = 0.0'
         for row, column, mask, partial in entries:
-            yield f'    J[{row}, {column}] = _where({self.ref(mask)}, {self.root(partial)}, 0.0)'
+            yield f'    J[{row}, {column}] = _where({self.ref(mask)}, {value_of(partial)}, 0.0)'
 
 
 def _poison_lines(ph_root, with_jacobian):

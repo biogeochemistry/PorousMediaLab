@@ -1322,28 +1322,45 @@ def _runtime_signature(name, args, local_names, runtime_scalars):
     return f'def {name}({args}):\n', binding
 
 
-def _append_clipped_species(body, species_list, index_expr, allow_negative):
+def _floor_plan(species_list, constants, functions, rates, dcdt, zero_floor, allow_negative=()):
+    from porousmedialab import _argument_floor
+    effective = frozenset(zero_floor) - frozenset(allow_negative) if zero_floor else ()
+    return _argument_floor.plan(species_list, constants, functions, rates, dcdt, effective)
+
+
+def _append_clipped_species(body, species_list, index_expr, allow_negative, plan=None):
     """Append clipped species-extraction lines to a generated function body.
 
     ``index_expr(i)`` returns the right-hand-side indexing for species ``i`` as a
     string (e.g. ``'y[0]'`` or ``'y_2d[0, :]'``). Species named in
     ``allow_negative`` keep a symmetric magnitude bound ``[-MAX, MAX]`` so they
-    may stay negative (e.g. Temperature); all others keep the non-negative
-    concentration floor ``[MIN, MAX]``. Every species still emits an
-    ``np.clip(...)`` call for numerical-overflow safety.
+    may stay negative (e.g. Temperature); species in ``plan.zero`` use a ``0.0``
+    lower bound ``[0.0, MAX]`` for regular expression positions; all others keep
+    the non-negative concentration floor ``[MIN, MAX]``. When ``plan.aliases``
+    assigns a positive-floor alias (e.g. ``_pml_pos_<name>``) for singular
+    positions, that alias is emitted alongside the species with ``[MIN, MAX]``.
+    Every binding emits an ``np.clip(...)`` call for numerical-overflow safety.
 
     Arguments:
         body: current function body string
         species_list: ordered list of species names
         index_expr: callable mapping species index -> indexing expression string
         allow_negative: set of species names allowed to remain negative
+        plan: optional ``_argument_floor.FloorPlan`` supplying zero-floored
+            species and positive-floor alias names
 
     Returns:
         Updated function body string
     """
+    zero = () if plan is None else plan.zero
+    aliases = {} if plan is None else plan.aliases
     for i, s in enumerate(species_list):
-        lower = -CONCENTRATION_CLIP_MAX if s in allow_negative else CONCENTRATION_CLIP_MIN
+        lower = (-CONCENTRATION_CLIP_MAX if s in allow_negative
+                 else 0.0 if s in zero else CONCENTRATION_CLIP_MIN)
         body += f'\n\t {s} = np.clip({index_expr(i)}, {lower}, {CONCENTRATION_CLIP_MAX})'
+        if s in aliases:
+            body += (f'\n\t {aliases[s]} = np.clip({index_expr(i)}, '
+                     f'{CONCENTRATION_CLIP_MIN}, {CONCENTRATION_CLIP_MAX})')
     return body
 
 
@@ -1366,7 +1383,8 @@ def create_ode_function(species,
                         non_negative_rates=True,
                         allow_negative=None,
                         *,
-                        _runtime_scalars=False):
+                        _runtime_scalars=False,
+                        _zero_floor=()):
     """Creates the string of ODE function for single-point integration.
 
     Arguments:
@@ -1389,19 +1407,20 @@ def create_ode_function(species,
     body, binding = _runtime_signature(
         'f', 't, y', (species, constants, functions, rates), _runtime_scalars)
     body += "\t dydt = np.zeros(len(y))"
+    plan = _floor_plan(species_list, constants, functions, rates, dcdt, _zero_floor, allow_negative)
 
     # Extract species with clipping
     body = _append_clipped_species(
-        body, species_list, lambda i: f'y[{i}]', allow_negative)
+        body, species_list, lambda i: f'y[{i}]', allow_negative, plan)
 
     # Add functions, constants, and rates
     body = _append_functions_constants_rates(
-        body, functions, constants, rates, non_negative_rates,
+        body, plan.functions, constants, plan.rates, non_negative_rates,
         runtime_scalars=_runtime_scalars, runtime_binding=binding)
 
     # Add dcdt assignments
     for i, s in enumerate(species_list):
-        body += f'\n\t dydt[{i}] = {dcdt[s]}  # {s}'
+        body += f'\n\t dydt[{i}] = {plan.dcdt[s]}  # {s}'
 
     body += "\n\t return dydt"
     return body
@@ -1424,7 +1443,8 @@ def create_vectorized_ode_function(species,
                                    allow_negative=None,
                                    *,
                                    layout='species',
-                                   _runtime_scalars=False):
+                                   _runtime_scalars=False,
+                                   _zero_floor=()):
     """Creates vectorized ODE function handling all N spatial points at once.
 
     State vector y has shape (N*S,) where S = number of species. The default
@@ -1452,12 +1472,12 @@ def create_vectorized_ode_function(species,
     """
     return _create_vectorized_ode_function(
         species, functions, constants, rates, dcdt, N, non_negative_rates,
-        allow_negative, layout=layout, _runtime_scalars=_runtime_scalars)
+        allow_negative, layout=layout, _runtime_scalars=_runtime_scalars, _zero_floor=_zero_floor)
 
 
 def _create_vectorized_ode_function(
         species, functions, constants, rates, dcdt, N, non_negative_rates,
-        allow_negative, *, layout, _live_constants=False, _runtime_scalars=False):
+        allow_negative, *, layout, _live_constants=False, _runtime_scalars=False, _zero_floor=()):
     if not isinstance(layout, str) or layout not in _VECTORIZED_LAYOUTS:
         raise ValueError(f"layout must be 'species' or 'point', got {layout!r}")
     num_species = len(species)
@@ -1479,18 +1499,19 @@ def _create_vectorized_ode_function(
     body += f"\t y_2d = y.reshape{shape}\n"
     body += f"\t dydt_2d = np.zeros({shape})\n"
 
+    plan = _floor_plan(species_list, constants, functions, rates, dcdt, _zero_floor, allow_negative)
     # Extract species (each becomes array of shape (N,))
     body = _append_clipped_species(
-        body, species_list, lambda i: 'y_2d' + index.format(i=i), allow_negative)
+        body, species_list, lambda i: 'y_2d' + index.format(i=i), allow_negative, plan)
 
     # Add functions, constants, and rates
     body = _append_functions_constants_rates(
-        body, functions, constants, rates, non_negative_rates,
+        body, plan.functions, constants, plan.rates, non_negative_rates,
         live_binding=live_binding, runtime_scalars=_runtime_scalars, runtime_binding=binding)
 
     # Add dcdt assignments
     for i, s in enumerate(species_list):
-        body += f'\n\t dydt_2d{index.format(i=i)} = {dcdt[s]}  # {s}'
+        body += f'\n\t dydt_2d{index.format(i=i)} = {plan.dcdt[s]}  # {s}'
 
     body += "\n\t return dydt_2d.ravel()"
     return body
@@ -1543,7 +1564,8 @@ def create_vectorized_rate_function(species,
                                     non_negative_rates=False,
                                     allow_negative=None,
                                     *,
-                                    _runtime_scalars=False):
+                                    _runtime_scalars=False,
+                                    _zero_floor=()):
     """Creates vectorized rate function for rate reconstruction across N points.
 
     Processes all N spatial points at once instead of point-by-point.
@@ -1575,13 +1597,14 @@ def create_vectorized_rate_function(species,
     body += f"\t # conc_2d shape: ({num_species}, {N})\n"
     body += f"\t # Each species becomes array of shape ({N},)\n"
 
+    plan = _floor_plan(species_list, constants, functions, rates, {}, _zero_floor, allow_negative)
     # Extract species (each becomes array of shape (N,))
     body = _append_clipped_species(
-        body, species_list, lambda i: f'conc_2d[{i}, :]', allow_negative)
+        body, species_list, lambda i: f'conc_2d[{i}, :]', allow_negative, plan)
 
     # Add functions, constants, and rates
     body = _append_functions_constants_rates(
-        body, functions, constants, rates, non_negative_rates,
+        body, plan.functions, constants, plan.rates, non_negative_rates,
         runtime_scalars=_runtime_scalars, runtime_binding=binding)
 
     # Return stacked rate arrays. Each rate is broadcast to shape (N,) first so
