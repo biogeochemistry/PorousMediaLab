@@ -665,16 +665,10 @@ class Column(ColumnPlottingMixin, Lab):
 
     def __getstate__(self):
         state = super().__getstate__()
-        has_sources = any('_bc_inputs' in species or '_exchange_alpha' in species
-                          for species in self.species.values())
-        restore_transport = self._grid is not None or self.streaming or has_sources
-        if restore_transport:
-            state['dynamic_functions'] = self._pickle_dynamic_functions()
-        if restore_transport or state.get('_phase_bindings'):
-            # SuperLU cannot be serialized. Preserve the active matrices and
-            # let the rolling window repopulate its width-specific cache.
-            state['species'] = DotDict({name: self._transport_pickle_state(species)
-                                        for name, species in self.species.items()})
+        # SuperLU cannot be serialized. Preserve the active matrices and
+        # let the rolling window repopulate its width-specific cache.
+        state['species'] = DotDict({name: self._transport_pickle_state(species)
+                                    for name, species in self.species.items()})
         return state
 
     @staticmethod

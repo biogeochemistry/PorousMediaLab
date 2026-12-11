@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.25.1] - 2026-12-11
+
+### Fixed
+- `add_partition_equilibrium()` rejects the generated `pH` as either operand
+  when the model has an acid-base system, instead of partitioning a physical
+  species against pH values (#149).
+- A background charge species registered with `add_background_charge()` can
+  no longer be changed by a reaction declared with `add_reaction()`; the
+  existing "zero reaction term" check now covers declared reactions (#149).
+- `Calibrator.sensitivity()` raises `ValueError` when a bound is NaN, when
+  lower exceeds upper, or when the current value lies outside its bounds,
+  instead of returning a wrong derivative or not returning (#149).
+- `Batch` and `Column` models can be pickled and deep-copied before and after
+  `solve()` with every ODE method. Restored models rerun bitwise (#149).
+- `rk4` and `butcher5` no longer accept the numexpr reductions `max`, `min`,
+  `sum` and `prod`, which combined all nodes instead of acting elementwise.
+  Every method now reports them with a `where()` hint (#149).
+- `reconstruct_rates()` raises `ExpressionError` naming the expression when a
+  rate or function uses the step time `t`, instead of `NameError` (#149).
+- Unknown `np.` attributes in expressions raise `ExpressionError` with a
+  suggestion before the run (#149).
+- `add_reaction()` rejects a net coefficient that overflows float64 or rounds
+  to zero in float64, instead of failing later or dropping the term (#149).
+
 ## [4.25.0] - 2026-12-10
 
 ### Added

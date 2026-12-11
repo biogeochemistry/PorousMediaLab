@@ -66,6 +66,23 @@ def _number_text(value):
     return f'{value.numerator}/{value.denominator}'
 
 
+def _check_float_range(name, net):
+    """Reject net coefficients whose number overflows or rounds to zero in float64."""
+    for species, coefficient in net.items():
+        if not coefficient.number:
+            continue
+        try:
+            value = abs(float(coefficient.number))
+        except OverflowError:
+            value = float('inf')
+        if value == float('inf'):
+            raise ValueError(f"Reaction {name!r}: the net coefficient of {species!r} "
+                             "overflows float64")
+        if value == 0.0:
+            raise ValueError(f"Reaction {name!r}: the net coefficient of {species!r} "
+                             "rounds to zero in float64")
+
+
 def _signed(sign, text, *, trailing=False):
     if trailing:
         operator = '-' if sign < 0 else '+'

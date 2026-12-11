@@ -122,6 +122,16 @@ def _fd_step(value, lower, upper, rel_step):
     return value - lower, (-1,)
 
 
+def _check_evaluation_point(names, x, lb, ub):
+    for name, value, low, high in zip(names, x, lb, ub):
+        if not low <= high:
+            raise ValueError(f"Bounds of {name!r} must satisfy lower <= upper, "
+                             f"got [{low:g}, {high:g}]")
+        if not (np.isfinite(value) and low <= value <= high):
+            raise ValueError(f"Value of {name!r} ({value:g}) lies outside its bounds "
+                             f"[{low:g}, {high:g}]")
+
+
 def _at_bound(x, lb, ub):
     span = ub - lb
     bound = np.where(np.isfinite(lb), lb, ub)
@@ -751,6 +761,7 @@ class Calibrator:
         names = tuple(self.parameters)
         x = self._parameter_vector()
         lb, ub = self._bounds()
+        _check_evaluation_point(names, x, lb, ub)
         series = self._series()
         nonzero = np.flatnonzero(x != 0)
         derivative, base = self._derivatives(x, lb, ub, rel_step, series, columns=nonzero)

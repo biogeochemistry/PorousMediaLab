@@ -1089,8 +1089,10 @@ def test_t10_v4221_model_pickle_loads_as_uniform():
     assert col.inventory('A', -1) == 1.
     mobile = Column(1, .25, DT, DT)
     _species(mobile)
-    with pytest.raises(TypeError, match='SuperLU'):
-        pickle.dumps(mobile)
+    restored = pickle.loads(pickle.dumps(mobile))
+    mobile.solve(verbose=False)
+    restored.solve(verbose=False)
+    _bytes_equal(restored.species['A']['concentration'], mobile.species['A']['concentration'])
 
 
 def test_t11_coordinate_consumers(tmp_path):

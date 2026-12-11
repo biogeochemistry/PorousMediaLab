@@ -2,6 +2,7 @@
 
 import ast
 import difflib
+import types
 from dataclasses import dataclass
 
 import numexpr as ne
@@ -16,7 +17,9 @@ GENERATED_LOCALS = ('t', 'y', 'dydt', 'y_2d', 'dydt_2d', 'conc_2d')
 _NAMESPACE = desolver.expression_namespace()
 _GENERATED = frozenset((*GENERATED_LOCALS, *_NAMESPACE['__builtins__'],
                         *(name for name in _NAMESPACE if not name.startswith('_'))))
-_NUMEXPR = frozenset(getattr(ne.expressions, 'functions', PORTABLE_FUNCTIONS))
+# numexpr evaluates these as reductions over every model node, never elementwise.
+_NUMEXPR_REDUCTIONS = frozenset(('max', 'min', 'sum', 'prod'))
+_NUMEXPR = frozenset(getattr(ne.expressions, 'functions', PORTABLE_FUNCTIONS)) - _NUMEXPR_REDUCTIONS
 METHOD_NAMES = {
     'scipy': _GENERATED, 'scipy_sequential': _GENERATED, 'batched_stiff': _GENERATED,
     'rk4': _NUMEXPR, 'butcher5': _NUMEXPR,
@@ -165,13 +168,44 @@ class _Checker:
         if section == 'functions' and key not in self.values:
             # A function can reuse a same-named species or constant only.
             visible = self.defined - {key}
-        free, calls = _free_names(_parse(entry))
+        tree = _parse(entry)
+        free, calls = _free_names(tree)
         for node in free:
             self.used.add(node.id)
             if node.id not in visible and node.id not in self.builtins:
                 raise self._error(entry, node, id(node) in calls)
+        self._check_module_attributes(entry, tree, {id(node) for node in free}, visible)
         if section == 'rates':
             self.defined.add(key)
+
+    def _check_module_attributes(self, entry, tree, free, visible):
+        for node in ast.walk(tree):
+            chain = []
+            while isinstance(node, ast.Attribute):
+                chain.append(node.attr)
+                node = node.value
+            if not (chain and isinstance(node, ast.Name) and id(node) in free
+                    and node.id not in visible):
+                continue
+            value = _NAMESPACE.get(node.id)
+            if not isinstance(value, types.ModuleType):
+                continue
+            path = node.id
+            for attr in reversed(chain):
+                if not hasattr(value, attr):
+                    raise self._attribute_error(entry, node, value, path, attr)
+                value, path = getattr(value, attr), f'{path}.{attr}'
+
+    def _attribute_error(self, entry, node, module, path, attr):
+        lineno, column = _position(entry.text, node.lineno, node.col_offset, byte_offset=True)
+        public = sorted(name for name in dir(module) if not name.startswith('_'))
+        suggestions = tuple(f'{path}.{name}'
+                            for name in difflib.get_close_matches(attr, public, n=3))
+        hint = (' Did you mean ' + ' or '.join(map(repr, suggestions)) + '?' if suggestions
+                else '')
+        return entry.error(f'unknown attribute {path + "." + attr!r} at {_where(lineno, column)}.'
+                           f'{hint}', name=f'{path}.{attr}', column=column,
+                           suggestions=suggestions)
 
     def _error(self, entry, node, call):
         name = node.id
@@ -179,6 +213,11 @@ class _Checker:
                                    byte_offset=True)
         where = _where(lineno, column)
         context = dict(name=name, column=column)
+        if name in _NUMEXPR_REDUCTIONS:
+            return entry.error(f'{name!r} at {where} is not supported: numexpr (rk4, butcher5) '
+                               'evaluates it as a reduction over all model nodes, not '
+                               'elementwise. Use where(a > b, a, b) for an elementwise maximum '
+                               'or where(a < b, a, b) for a minimum.', **context)
         if name in self.rates or (name == entry.key and entry.section != 'dcdt'):
             return entry.error(f'{name!r} at {where} is used before it is defined; '
                                f'{self._order(entry, name)}', **context)
@@ -205,6 +244,17 @@ class _Checker:
                 else f' It is not a {_KINDS}.')
         return entry.error(f'unknown name {name!r} at {where}.{hint}',
                            suggestions=suggestions, **context)
+
+
+def _first_use(name, *sections):
+    """Return the first _Entry whose expression loads the free name, or None."""
+    for section, mapping in sections:
+        for key, expression in mapping.items():
+            entry = _Entry(section, key, str(expression))
+            free, _ = _free_names(_parse(entry))
+            if any(node.id == name for node in free):
+                return entry
+    return None
 
 
 def check_expressions(values, functions, rates, dcdt, method, constants):

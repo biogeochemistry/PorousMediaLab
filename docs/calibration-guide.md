@@ -43,8 +43,8 @@ dominating the fit. In the Roden example, the unweighted fit gives
 `k1 = 1.68e-6` and is driven by Fe2 and CO2 concentrations near 20 mM.
 Setting each series' `sigma` to 5% of its maximum gives
 `k1 = 1.158e-6` with a standard error of `3.7e-8`. A Nelder-Mead fit using
-`norm_rmse` gives `k1 = 1.117e-6`.
-[Roden tutorial](tutorials/batch-roden.md)
+`norm_rmse` gives `k1 = 1.117e-6`. The [Roden tutorial](tutorials/batch-roden.md)
+runs these fits step by step.
 
 With `least_squares`, `metric_fun` controls the final reported error. Existing
 `minimize` methods still optimize the selected metric and ignore `sigma`.
