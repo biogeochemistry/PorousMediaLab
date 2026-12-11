@@ -25,7 +25,7 @@ from porousmedialab.diagnostics import (
 )
 from porousmedialab.dotdict import DotDict
 import porousmedialab.saver as saver
-from porousmedialab import _implicit_ph, expressions, phase, reaction_backend, reaction_ir, rosenbrock
+from porousmedialab import _argument_floor, _implicit_ph, expressions, phase, reaction_backend, reaction_ir, rosenbrock
 from porousmedialab import stoichiometry
 from porousmedialab import units as _units_module
 
@@ -2574,6 +2574,14 @@ class Lab:
                     lower[idx] = -tolerance
         return lower
 
+    def _zero_floor_species(self, policies=None):
+        """'raise' species that reactions read at max(y, 0) where that is finite."""
+        if not _argument_floor._ZERO_FLOOR:
+            return frozenset()
+        if policies is None:
+            policies = self._negative_policies()
+        return frozenset(name for name, policy in policies.items() if policy == 'raise')
+
     def _allow_negative_species(self):
         """Species exempt from the non-negative floor in generated RHS code."""
         return {name for name, policy in self._negative_policies().items() if policy == 'allow'}
@@ -2692,7 +2700,8 @@ class Lab:
             self._legacy_reaction_function('solver', self._compile_sequential_functions)
 
     def _legacy_reaction_function(self, key, compile_function):
-        marker = self._allow_negative_species(), self._species_atol_overrides()
+        marker = (self._allow_negative_species(), self._species_atol_overrides(),
+                  self._zero_floor_species())
         if marker != self.__dict__.get('_legacy_function_key'):
             self._drop_compiled(_LEGACY_ODE_FUNCTION_KEYS)
             self._legacy_function_key = marker
@@ -2705,7 +2714,8 @@ class Lab:
         func_str = desolver.create_ode_function(
             self.species, self._expression_functions(), self._expression_constants(), self.rates, dcdt,
             non_negative_rates=self.non_negative_rates,
-            allow_negative=self._allow_negative_species(), _runtime_scalars=True)
+            allow_negative=self._allow_negative_species(), _runtime_scalars=True,
+            _zero_floor=self._zero_floor_species())
         self.dynamic_functions['dydt_str'] = func_str
         self.dynamic_functions['dydt'] = self._exec_ode_function(func_str, 'f')
         self.dynamic_functions['solver'] = desolver.create_solver(
@@ -2719,7 +2729,8 @@ class Lab:
         vec_func_str = desolver.create_vectorized_ode_function(
             self.species, self._expression_functions(), self._expression_constants(), self.rates, dcdt,
             self.N, non_negative_rates=self.non_negative_rates,
-            allow_negative=self._allow_negative_species(), layout='point', _runtime_scalars=True)
+            allow_negative=self._allow_negative_species(), layout='point', _runtime_scalars=True,
+            _zero_floor=self._zero_floor_species())
         self.dynamic_functions['dydt_vectorized_str'] = vec_func_str
         self.dynamic_functions['dydt_vectorized'] = self._exec_ode_function(
             vec_func_str, 'f_vectorized')
@@ -2729,12 +2740,13 @@ class Lab:
         if policies is None:
             policies = self._negative_policies()
         signed = {name for name, policy in policies.items() if policy == 'allow'}
+        zero = self._zero_floor_species(policies)
         key = (
             tuple((name, name in signed) for name in self.species),
             tuple((name, str(expr)) for name, expr in self._expression_functions().items()),
             tuple((name, str(expr)) for name, expr in self.rates.items()),
             tuple(sorted((name, str(expr)) for name, expr in dcdt.items())),
-            frozenset(self._expression_constants()), self.non_negative_rates, self.N,
+            frozenset(self._expression_constants()), self.non_negative_rates, self.N, zero,
         )
         if self.ph_coupling == 'implicit':
             return (*key, ('implicit', self._implicit_ph_structure()))
@@ -2749,7 +2761,8 @@ class Lab:
         return reaction_ir.compile_reactions(
             self.species, self._expression_functions(), self._reaction_constants(), self.rates, dcdt,
             N=self.N, non_negative_rates=self.non_negative_rates,
-            allow_negative=self._allow_negative_species(), implicit_ph=implicit)
+            allow_negative=self._allow_negative_species(), implicit_ph=implicit,
+            zero_floor=self._zero_floor_species())
 
     def _compile_batched(self):
         dcdt = self._reaction_dcdt()
@@ -2787,7 +2800,7 @@ class Lab:
             self.species, self._expression_functions(), sources, self.rates, dcdt,
             self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species(), layout='point',
-            _live_constants=True)
+            _live_constants=True, _zero_floor=self._zero_floor_species())
         code = compile(source, '<pml-reaction-fallback>', 'exec')
         self.dynamic_functions['batched_stiff_fallback'] = source_key, code
         return code
@@ -3250,10 +3263,16 @@ class Lab:
         if self.ph_coupling == 'implicit':
             self._validate_acid_base_names()
             allow_negative.add('pH')
+        functions = self._expression_functions()
+        constants = self._expression_constants()
+        zero_floor = desolver._floor_plan(
+            list(self.species), constants, functions, self.rates,
+            self._reaction_dcdt(), self._zero_floor_species(), allow_negative).zero
         rates_vec_str = desolver.create_vectorized_rate_function(
-            self.species, self._expression_functions(), self._expression_constants(), self.rates,
+            self.species, functions, constants, self.rates,
             self.N, non_negative_rates=self.non_negative_rates,
-            allow_negative=allow_negative, _runtime_scalars=True)
+            allow_negative=allow_negative, _runtime_scalars=True,
+            _zero_floor=zero_floor)
         self.dynamic_functions['rates_vectorized_str'] = rates_vec_str
         self.dynamic_functions['rates_vectorized'] = self._exec_ode_function(
             rates_vec_str, 'rates_vectorized')

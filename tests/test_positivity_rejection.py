@@ -2,6 +2,8 @@
 
 from copy import deepcopy
 
+from collections import OrderedDict
+
 import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
 import pytest
@@ -379,24 +381,28 @@ def test_t4_floor_leak(backend, monkeypatch):
     _require_backend(backend)
     with monkeypatch.context() as m:
         m.setattr(rosenbrock, '_POSITIVITY_REJECTION', False)
-        with pytest.raises(NegativeConcentrationError) as off_exc:
-            _floor_leak_batch(backend).solve(verbose=False)
+        off = _floor_leak_batch(backend)
+        off.solve(verbose=False)
 
-    with pytest.raises(NegativeConcentrationError) as on_exc:
-        _floor_leak_batch(backend).solve(verbose=False)
-    assert _error_fields(on_exc.value) == _error_fields(off_exc.value) == ('reaction', 'A', 0, 2)
-    assert_allclose(on_exc.value.value, off_exc.value.value, rtol=1e-14, atol=1e-15)
-    assert_allclose(on_exc.value.value, -1e-6, rtol=1e-4, atol=0)
+    on = _floor_leak_batch(backend)
+    on.solve(verbose=False)
+    assert float(on.A.concentration[0, -1]) >= -1e-8
+    assert_allclose(on.A.concentration[0, -1], -2.92e-22, rtol=1e-2, atol=1e-24)
+    assert on.A.concentration.tobytes() == off.A.concentration.tobytes()
+    assert on.reaction_solver_stats.node_accepted == 2
+    assert on.reaction_solver_stats.node_rejected == 0
+    assert on.reaction_solver_stats.node_positivity_rejected == 0
 
 
 def test_t4_floor_leak_parity():
     _require_backend('compiled')
-    with pytest.raises(NegativeConcentrationError) as np_exc:
-        _floor_leak_batch('numpy').solve(verbose=False)
-    with pytest.raises(NegativeConcentrationError) as c_exc:
-        _floor_leak_batch('compiled').solve(verbose=False)
-    assert _error_fields(np_exc.value) == _error_fields(c_exc.value)
-    assert_allclose(c_exc.value.value, np_exc.value.value, rtol=1e-12, atol=1e-14)
+    np_m = _floor_leak_batch('numpy')
+    np_m.solve(verbose=False)
+    c_m = _floor_leak_batch('compiled')
+    c_m.solve(verbose=False)
+    assert_allclose(c_m.A.concentration, np_m.A.concentration, rtol=1e-12, atol=1e-14)
+    assert c_m.reaction_solver_stats.node_accepted == np_m.reaction_solver_stats.node_accepted == 2
+    assert c_m.reaction_solver_stats.node_rejected == np_m.reaction_solver_stats.node_rejected == 0
 
 
 # ---------------------------------------------------------------------------
@@ -410,23 +416,27 @@ def test_t4b_parked_state_and_floor_leak(backend, monkeypatch):
         m.setattr(rosenbrock, '_POSITIVITY_REJECTION', False)
         with pytest.raises(NegativeConcentrationError) as off_exc:
             _decay_tail_batch(backend).solve(verbose=False)
-        assert off_exc.value.stage == 'reaction'
-        assert off_exc.value.species == 'A'
-        assert off_exc.value.time_index == 1
+        assert _error_fields(off_exc.value) == ('reaction', 'A', 3, 1)
 
-    with pytest.raises(NegativeConcentrationError) as on_exc:
-        _decay_tail_batch(backend).solve(verbose=False)
-    assert _error_fields(on_exc.value) == ('reaction', 'A', 2, 2)
+    on = _decay_tail_batch(backend)
+    on.solve(verbose=False)
+    st = on.reaction_solver_stats
+    assert (st.node_accepted, st.node_rejected, st.node_positivity_rejected) == (130, 63, 5)
+    a_end = on.A.concentration[:, -1]
+    assert np.all(a_end >= -1e-8) and np.all(a_end < 0.0)
 
 
 def test_t4b_parked_state_parity():
     _require_backend('compiled')
-    with pytest.raises(NegativeConcentrationError) as np_exc:
-        _decay_tail_batch('numpy').solve(verbose=False)
-    with pytest.raises(NegativeConcentrationError) as c_exc:
-        _decay_tail_batch('compiled').solve(verbose=False)
-    assert _error_fields(np_exc.value) == _error_fields(c_exc.value)
-    assert_allclose(c_exc.value.value, np_exc.value.value, rtol=1e-10, atol=1e-12)
+    np_m = _decay_tail_batch('numpy')
+    np_m.solve(verbose=False)
+    c_m = _decay_tail_batch('compiled')
+    c_m.solve(verbose=False)
+    assert_allclose(c_m.A.concentration, np_m.A.concentration, rtol=1e-10, atol=1e-12)
+    assert c_m.reaction_solver_stats.node_accepted == np_m.reaction_solver_stats.node_accepted
+    assert c_m.reaction_solver_stats.node_rejected == np_m.reaction_solver_stats.node_rejected
+    assert (c_m.reaction_solver_stats.node_positivity_rejected
+            == np_m.reaction_solver_stats.node_positivity_rejected)
 
 
 # ---------------------------------------------------------------------------
@@ -590,6 +600,7 @@ def test_t6_positivity_floor_vector(monkeypatch):
 
 def test_t7_runtime_floor_zero_recompiles(monkeypatch):
     _require_backend('compiled')
+    monkeypatch.setattr(reaction_backend, '_CACHE', OrderedDict())
     model = _monod_column('compiled', atol=1e-8, tend=0.2, dt=0.01,
                           negative_policy='raise', negative_tol=1e-8, streaming=True)
     # Warm the dispatcher
@@ -610,20 +621,28 @@ def test_t7_runtime_floor_zero_recompiles(monkeypatch):
     model.negative_tol = None
     model.step(0.01)
     model.negative_tol = 1e-8
-    model.negative_policy = 'clip'
-    model.step(0.01)
-    model.negative_policy = 'raise'
-    model.step(0.01)
-    model.species['O2']['negative_policy'] = 'clip'
-    model.step(0.01)
-    model.species['O2']['negative_policy'] = 'raise'
     model.step(0.01)
     assert compiles == 0
+
+    # Switching between 'clip' and 'raise' changes the argument floor, so each
+    # unseen policy signature compiles once and returning to a seen one reuses.
+    model.negative_policy = 'clip'
+    model.step(0.01)
+    assert compiles == 1
+    model.negative_policy = 'raise'
+    model.step(0.01)
+    assert compiles == 1
+    model.species['O2']['negative_policy'] = 'clip'
+    model.step(0.01)
+    assert compiles == 2
+    model.species['O2']['negative_policy'] = 'raise'
+    model.step(0.01)
+    assert compiles == 2
 
     # Switching to 'allow' changes the generated RHS floor and does recompile
     model.species['O2']['negative_policy'] = 'allow'
     model.step(0.01)
-    assert compiles == 1
+    assert compiles == 3
 
 
 # ---------------------------------------------------------------------------
