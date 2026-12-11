@@ -168,7 +168,7 @@ def _error_norm(y, stages, rtol, atol):
         value = ((y[i] + k1[i]) + _M2 * k2[i]) + _M3 * k3[i]
         trial[i] = value
         error = (_E1 * k1[i] + _E2 * k2[i]) + _E3 * k3[i]
-        scale = atol + rtol * max(abs(y[i]), abs(value))
+        scale = atol[i] + rtol * max(abs(y[i]), abs(value))
         ratio = abs(error) / scale
         if not np.isfinite(value) or not np.isfinite(ratio):
             return np.inf

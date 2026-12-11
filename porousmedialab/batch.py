@@ -75,7 +75,8 @@ class Batch(BatchPlottingMixin, Lab):
         if per is not None and (not isinstance(per, str) or per != 'aqueous'):
             raise ValueError("Batch has a single phase; per must be 'aqueous' or None")
 
-    def add_species(self, name, init_conc, allow_negative=None, *, negative_policy=None):
+    def add_species(self, name, init_conc, allow_negative=None, *, negative_policy=None,
+                    atol=None):
         """Register a chemical species in the batch model.
 
         Args:
@@ -85,9 +86,13 @@ class Batch(BatchPlottingMixin, Lab):
                 'Temperature' is signed by default.
             negative_policy (str or None): 'clip', 'raise', or 'allow' overrides
                 the model policy. None uses the legacy alias or the model policy.
+            atol (float or None): absolute tolerance of this species in the
+                adaptive reaction solvers and the negative check. None uses
+                the model atol.
         """
         self._validate_species_name(name)
         signed, policy = self._species_negative_fields(name, allow_negative, negative_policy)
+        atol = self._species_atol_input(name, atol)
         if self.N > 1:
             expected = (f"{name!r} initial concentration must be a real scalar or "
                         f"shape ({self.N},) for N={self.N}")
@@ -98,6 +103,8 @@ class Batch(BatchPlottingMixin, Lab):
             if init_conc.dtype.kind not in 'iuf' or init_conc.shape not in ((), (self.N,)):
                 raise ValueError(f"{expected}, got shape {init_conc.shape} and dtype {init_conc.dtype}")
         self._register_species(name, init_conc, signed, policy)
+        if atol is not None:
+            self.species[name]['atol'] = atol
         self._remember_seed(name)
 
     def _register_species(self, name, init_conc, allow_negative, negative_policy=None):

@@ -81,6 +81,8 @@ batch.add_species(name='CO2', init_conc=0)
 - `init_conc` (float): Initial concentration
 - `negative_policy` (str or None) overrides the model policy for this species.
 - `allow_negative=True` is the legacy alias for `negative_policy='allow'`.
+- `atol` (float or None): Per-species absolute tolerance for the adaptive
+  reaction solvers and the default negative check. `None` uses the model `atol`.
 
 ## Declaring reactions
 
@@ -158,7 +160,8 @@ counts these positivity-rejected attempts (a subset of `node_rejected`).
 | 3 | Solver-owned pH uses `'allow'` under a model policy of `'raise'`. |
 | 4 | Model policy. |
 
-By default, the negative tolerance is `atol + rtol * scale`, where `scale` is
+By default, the negative tolerance is `atol + rtol * scale`, where `atol` is
+the species' own `atol` (or the model `atol` when unset) and `scale` is
 the largest finite absolute concentration for that species across the input
 and output of the stage. Set `negative_tol` to a finite non-negative number
 in concentration units to use an absolute threshold, including zero.
@@ -333,6 +336,14 @@ them on an existing model. Changes take effect at the next reaction step.
   extreme values such as `atol <= 1e-155` when any state component starts at
   zero, since these settings can cause solver warnings, a return code of `-3`
   in `'scipy_sequential'`, or a stalled integration.
+- **Per-species `atol`.** Pass `add_species(..., atol=...)` to override the
+  model `atol` for one species in `batched_stiff` (NumPy and compiled),
+  `'scipy'`, `'scipy_sequential'`, and the `negative_tol=None` tolerance.
+  The value must be a positive finite number in model concentration units, and
+  changing it never recompiles compiled kernels. When a species has an explicit
+  `atol`, an effective `negative_policy='raise'`, and a positive `negative_tol`,
+  its `atol` must satisfy `atol <= negative_tol`; otherwise `check()`, `solve()`,
+  or the next reaction step raises `ValueError` before changing model state.
 - **Reversible reactions.** With `non_negative_rates=False`, a rate such as
   `k*(C_sat - C)` or `k*(Omega - 1)` can describe a reaction in both directions.
   If the reverse (dissolution) rate persists after the consumed phase `M` is
