@@ -382,7 +382,7 @@ class Column(ColumnPlottingMixin, Lab):
                     mobile=None, int_transport=_MISSING, allow_negative=_MISSING,
                     negative_policy=None, time_weight=None, advection=None,
                     bc_top_value=_MISSING, bc_top_type=_MISSING,
-                    bc_bot_value=_MISSING, bc_bot_type=_MISSING) -> None:
+                    bc_bot_value=_MISSING, bc_bot_type=_MISSING, atol=None) -> None:
         """Add a chemical species to the column model.
 
         Use ``add_species(name, D=..., init_conc=..., top=Fixed(...))``.
@@ -452,6 +452,9 @@ class Column(ColumnPlottingMixin, Lab):
                 None inherits the column default. Applies only to transported species.
             advection {str or None} -- 'central', 'upwind', or 'auto'.
                 None inherits the column default. Applies only to transported species.
+            atol {float or None} -- absolute tolerance of this species in the
+                adaptive reaction solvers and the negative check. None uses the
+                model atol.
         """
         fields = dict(theta=theta, name=name, D=D, init_conc=init_conc,
                       bc_top_value=bc_top_value, bc_top_type=bc_top_type,
@@ -460,6 +463,7 @@ class Column(ColumnPlottingMixin, Lab):
         legacy = _bind_species_args(args, fields)
         name = fields['name']
         self._validate_species_name(name)
+        atol = self._species_atol_input(name, atol)
         boundaries = _boundary_fields(name, (top, bottom), tuple(fields[key] for key in _BOUNDARY_FIELDS),
                                       legacy=legacy, mobile=mobile)
         theta, phase = self._species_theta(name, fields['theta'], phase)
@@ -469,7 +473,7 @@ class Column(ColumnPlottingMixin, Lab):
             None if w is _MISSING else w, fields['int_transport'],
             None if allow_negative is _MISSING else allow_negative,
             negative_policy=negative_policy, mobile=mobile, phase=phase, density=density,
-            time_weight=time_weight, advection=advection)
+            time_weight=time_weight, advection=advection, atol=atol)
 
     def _phase_fraction(self, name, phase):
         _check_phase(phase)
@@ -501,7 +505,7 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _register_species_fields(self, name, theta, D, init_conc, boundaries, w, int_transport,
                                  allow_negative, *, negative_policy, mobile, phase, density,
-                                 time_weight, advection):
+                                 time_weight, advection, atol=None):
         D, w, boundaries, int_transport = self._resolve_mobility(
             name, D, w, boundaries, int_transport, mobile)
         if init_conc is _MISSING:
@@ -526,6 +530,8 @@ class Column(ColumnPlottingMixin, Lab):
             species['_transport_scheme'] = scheme
         if immobile:
             species['_immobile_declared'] = True
+        if atol is not None:
+            species['atol'] = atol
         self._init_boundary_budget(species)
         species['concentration'][:, 0] = init_conc
         self._seed_boundary_inputs(name, species)
@@ -963,7 +969,8 @@ class Column(ColumnPlottingMixin, Lab):
         policy = species['negative_policy'] or self._negative_policy
         if policy == 'raise' and not species['allow_negative']:
             values = self._dirichlet_values(*args)
-            self._check_negative('input', 0, {name: values}, {name: species['concentration'][:, 0]})
+            self._check_negative('input', 0, {name: values}, {name: species['concentration'][:, 0]},
+                                 species={name: species})
         species.update(zip(_BOUNDARY_ARGS, args))
         self._store_boundary_inputs(species, inputs, cache)
 

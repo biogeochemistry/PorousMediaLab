@@ -1057,7 +1057,10 @@ class Lab:
 
     @property
     def atol(self):
-        """Absolute tolerance of the SciPy and batched_stiff reaction solvers."""
+        """Absolute tolerance of the SciPy and batched_stiff reaction solvers.
+
+        Species registered with ``add_species(..., atol=...)`` use their own value.
+        """
         return self._atol
 
     @atol.setter
@@ -1183,6 +1186,12 @@ class Lab:
     def clamp_count(self):
         """Return a fresh snapshot of committed reaction endpoint corrections."""
         return ClampCount() if self._clamp_tally is None else self._clamp_tally.snapshot()
+
+    @staticmethod
+    def _species_atol_input(name, atol):
+        if atol is None:
+            return None
+        return _positive_finite(atol, f"add_species({name!r}): atol")
 
     @staticmethod
     def _species_negative_fields(name, allow_negative, negative_policy):
@@ -1505,6 +1514,7 @@ class Lab:
         except ValueError:
             raise ValueError("dt must be a positive finite number") from None
         self._validate_ph_coupling()
+        self._reaction_atol()
         with warnings.catch_warnings(record=True), np.errstate(all='ignore'):
             warnings.simplefilter('always')
             snapshot = self._reaction_setup_snapshot()
@@ -2557,9 +2567,9 @@ class Lab:
         lower = np.full(len(initial), -np.inf, dtype=np.float64)
         if not rosenbrock._POSITIVITY_REJECTION:
             return lower
-        for idx, policy in enumerate(self._negative_policies().values()):
+        for idx, (name, policy) in enumerate(self._negative_policies().items()):
             if policy == 'raise':
-                tolerance = float(self._negative_tolerance(initial[idx], None))
+                tolerance = float(self._negative_tolerance(initial[idx], None, self._atol_of(name)))
                 if tolerance > 0.0:
                     lower[idx] = -tolerance
         return lower
@@ -2568,14 +2578,57 @@ class Lab:
         """Species exempt from the non-negative floor in generated RHS code."""
         return {name for name, policy in self._negative_policies().items() if policy == 'allow'}
 
-    def _negative_tolerance(self, rows, refs):
+    def _atol_of(self, name, species=None):
+        """Absolute tolerance of one species: its own atol, else the model atol."""
+        entry = (self.species if species is None else species).get(name)
+        value = None if entry is None else entry.get('atol')
+        if value is None:
+            return self.atol
+        return _positive_finite(value, f"atol of species {name!r}")
+
+    def _reaction_atol(self):
+        """Per-species absolute tolerance in registration order, validated.
+
+        A species atol must not exceed negative_tol for a 'raise' species
+        with negative_tol > 0: accepted steps would otherwise sit outside the
+        negative tolerance that the positivity rejection and commit check use.
+        """
+        atol = np.empty(len(self.species), dtype=np.float64)
+        policies = None
+        limit = self._negative_tol
+        check_limit = limit is not None and limit > 0
+        for idx, (name, species) in enumerate(self.species.items()):
+            atol[idx] = value = self._atol_of(name)
+            if not check_limit or species.get('atol') is None:
+                continue
+            if policies is None:
+                policies = self._negative_policies()
+            if policies[name] == 'raise' and value > limit:
+                raise ValueError(
+                    f"atol={value:g} of species {name!r} exceeds negative_tol={limit:g}. "
+                    "A species with negative_policy='raise' needs atol <= negative_tol; "
+                    "lower its atol or raise negative_tol.")
+        return atol
+
+    def _species_atol_overrides(self):
+        return tuple((name, species['atol']) for name, species in self.species.items()
+                     if species.get('atol') is not None)
+
+    def _scipy_atol(self, points):
+        """SciPy atol: the model scalar, or the point-major per-species vector."""
+        atol = self._reaction_atol()
+        if not self._species_atol_overrides():
+            return self.atol
+        return np.tile(atol, points)
+
+    def _negative_tolerance(self, rows, refs, atol):
         if self._negative_tol is not None:
             return self._negative_tol
         scale = np.max(np.abs(rows), axis=-1, where=np.isfinite(rows), initial=0)
         if refs is not None:
             ref_scale = np.max(np.abs(refs), axis=-1, where=np.isfinite(refs), initial=0)
             scale = np.maximum(scale, ref_scale)
-        return self.atol + self.rtol * scale
+        return atol + self.rtol * scale
 
     def _negative_error(self, stage, i, name, node, value, tolerance, entries):
         i, time = self._negative_cursor(i)
@@ -2599,14 +2652,15 @@ class Lab:
     def _negative_node_location(self, node):
         return ''
 
-    def _check_negative(self, stage, i, rows, refs=None):
+    def _check_negative(self, stage, i, rows, refs=None, species=None):
         """Check candidate profiles of 'raise' species before committing the stage."""
         worst = None
         entries = 0
         for name, values in rows.items():
             if not np.any(values < 0):
                 continue
-            tolerance = self._negative_tolerance(values, None if refs is None else refs[name])
+            tolerance = self._negative_tolerance(values, None if refs is None else refs[name],
+                                                 self._atol_of(name, species))
             bad = (values < -tolerance) & np.isfinite(values)
             count = int(np.count_nonzero(bad))
             if count:
@@ -2638,10 +2692,10 @@ class Lab:
             self._legacy_reaction_function('solver', self._compile_sequential_functions)
 
     def _legacy_reaction_function(self, key, compile_function):
-        signed = self._allow_negative_species()
-        if signed != self.__dict__.get('_legacy_signed_species'):
+        marker = self._allow_negative_species(), self._species_atol_overrides()
+        if marker != self.__dict__.get('_legacy_function_key'):
             self._drop_compiled(_LEGACY_ODE_FUNCTION_KEYS)
-            self._legacy_signed_species = signed
+            self._legacy_function_key = marker
         return self._compiled(key, compile_function)
 
     def _compile_sequential_functions(self):
@@ -2655,7 +2709,7 @@ class Lab:
         self.dynamic_functions['dydt_str'] = func_str
         self.dynamic_functions['dydt'] = self._exec_ode_function(func_str, 'f')
         self.dynamic_functions['solver'] = desolver.create_solver(
-            self.dynamic_functions['dydt'], rtol=self.rtol, atol=self.atol)
+            self.dynamic_functions['dydt'], rtol=self.rtol, atol=self._scipy_atol(1))
         self.dynamic_functions['depth_constants'] = desolver._depth_constants(
             self._expression_constants(), self.N)
 
@@ -2779,6 +2833,7 @@ class Lab:
         self._require_step_stage('pre_run_methods')
         self._validate_ph_coupling()
         self._refresh_implicit_ph_bindings()
+        self._reaction_atol()
         self._check_initial_negative()
         self._constants_changed_in_run = False
         self._validate_acid_base_names()
@@ -2875,6 +2930,7 @@ class Lab:
         """
 
         self._require_step_stage('reactions_integrate_scipy')
+        self._reaction_atol()
         species_names = list(self.species)
         yinit = np.empty(len(species_names))
         result = np.empty((len(species_names), self.N))
@@ -2930,7 +2986,7 @@ class Lab:
             initial_conc[:, idx] = self.profiles[name]
         result_flat = desolver.ode_integrate_vectorized(
             dydt, initial_conc.ravel(), self.dt, method=self.scipy_method,
-            rtol=self.rtol, atol=self.atol, **self._reaction_jacobian_options())
+            rtol=self.rtol, atol=self._scipy_atol(self.N), **self._reaction_jacobian_options())
 
         # (N, S) result viewed as (S, N) for the per-species clip and storage.
         raw = result_flat.reshape(self.N, -1).T
@@ -2963,7 +3019,7 @@ class Lab:
 
         result = desolver.ode_integrate_vectorized(
             counted_rhs, np.ascontiguousarray(initial.T).ravel(), self.dt,
-            method=self.scipy_method, rtol=self.rtol, atol=self.atol,
+            method=self.scipy_method, rtol=self.rtol, atol=self._scipy_atol(self.N),
             **self._reaction_jacobian_options())
         return result.reshape(self.N, -1).T
 
@@ -3045,7 +3101,7 @@ class Lab:
                 work.last_backend = 'numpy'
                 result, work = rosenbrock.integrate(
                     program, initial, self.dt, constants, rtol=self.rtol,
-                    atol=self.atol, max_attempts=self.ode_max_substeps, counts=work,
+                    atol=self._reaction_atol(), max_attempts=self.ode_max_substeps, counts=work,
                     lower=self._positivity_floor(initial))
                 return result, work, 'ros3', None
             except reaction_ir.UnsupportedReaction as exc:
@@ -3159,7 +3215,8 @@ class Lab:
             tally.by_species[name] = tally.by_species.get(name, 0) + int(counts[idx])
             refs.append(self.profiles[name])
         values = raw[active]
-        tolerance = self._negative_tolerance(values, np.asarray(refs))
+        atol = np.array([self._atol_of(names[idx]) for idx in active])
+        tolerance = self._negative_tolerance(values, np.asarray(refs), atol)
         beyond = values < -np.asarray(tolerance)[..., None]
         tally.beyond_tolerance += int(np.count_nonzero(beyond, axis=1).sum())
         tally.max_correction = max(tally.max_correction,

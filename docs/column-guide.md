@@ -39,6 +39,7 @@ column = Column(length=25, dx=0.2, tend=1, dt=0.001, w=0.2, porosity=0.9)
   Equilibrium updates still use first-order splitting.
 - `rtol`, `atol` (float): Relative and absolute tolerances for the SciPy and batched stiff solvers.
   Defaults are `1e-3` and `1e-6`. Absolute tolerance is in concentration units.
+  Individual species can override `atol` via `add_species(..., atol=...)`.
 - `scipy_method` (str): Integrator for `'scipy'` and the `'batched_stiff'` fallback. Options are
   `'LSODA'` (default), `'BDF'`, `'Radau'`, `'RK45'`, `'RK23'` and `'DOP853'`.
   `'scipy_sequential'` supports only `'LSODA'`.
@@ -198,6 +199,11 @@ column.add_species('O2', D=368, init_conc=0, top=Fixed(0.231))
 - `int_transport` (bool): Compatibility alias for `mobile`. Defaults to `True`.
 - `negative_policy` (str or None) overrides the model policy for this species.
 - `allow_negative=True` is the legacy alias for `negative_policy='allow'`.
+- `atol` (float or None): Per-species absolute tolerance in concentration units
+  for `batched_stiff`, `'scipy'`, `'scipy_sequential'`, and the default negative
+  check. `None` uses the model `atol`. For a species with an explicit `atol`,
+  effective policy `'raise'`, and `negative_tol > 0`, `atol` must satisfy
+  `atol <= negative_tol` or `check()`, `solve()`, and `step()` raise `ValueError`.
 
 If you supply both `theta` and `phase` on a column with porosity, `theta`
 must equal the phase fraction at each node. Use `1 - phi` for solids when
@@ -250,7 +256,8 @@ column.add_species(0.8, 'Bg', 1, -0.5, -0.2, 'dirichlet', 0, 'flux',
 | 3 | Solver-owned pH uses `'allow'` under model `'raise'`. |
 | 4 | Model policy. |
 
-The default tolerance is `atol + rtol * scale`. The scale is the largest
+The default tolerance is `atol + rtol * scale`, where `atol` is the species
+`atol` (or the model `atol` when unset) and `scale` is the largest
 finite absolute concentration of the species across the input and output
 of the stage. `negative_tol=0.0` checks for any finite negative value.
 Other finite non-negative values set an absolute threshold in concentration

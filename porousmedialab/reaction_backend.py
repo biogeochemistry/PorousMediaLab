@@ -137,7 +137,7 @@ def _signature(numba):
     doubles = types.float64[:, ::1]
     counters = types.int64[:, ::1]
     return (doubles, types.float64, doubles, types.uint8[:, ::1], types.float64,
-            types.float64, types.float64[::1], types.int64, counters, counters, doubles)
+            types.float64[::1], types.float64[::1], types.int64, counters, counters, doubles)
 
 
 def _compile_dispatcher(numba, module, parallel):
@@ -425,7 +425,7 @@ def integrate(model, program, Y0, constants, counts):
     work = np.zeros((size, 7), dtype=np.int64)
     failures = np.zeros((size, 5), dtype=np.int64)
     clocks = np.zeros((size, 2))
-    args = (Y, dt, params, guards, float(model.rtol), float(model.atol), lower,
+    args = (Y, dt, params, guards, float(model.rtol), model._reaction_atol(), lower,
             model.ode_max_substeps, work, failures, clocks)
     if threads == 1:
         run(*args)

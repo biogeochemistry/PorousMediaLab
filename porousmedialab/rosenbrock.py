@@ -242,9 +242,16 @@ def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=No
     """Advance species-major states, returning the raw endpoint and work counts.
 
     ``lower`` is the per-species positivity floor (``-inf`` = unguarded), or
-    None for no positivity rejection.
+    None for no positivity rejection. ``atol`` is a scalar or one value per
+    species row of ``Y0``.
     """
     workspace = _Integration(Y0, dt)
+    if np.ndim(atol):
+        atol = np.asarray(atol, dtype=np.float64)
+        if atol.shape != workspace.Y.shape[:1]:
+            raise ValueError(f'atol must be a scalar or have shape {workspace.Y.shape[:1]}, '
+                             f'got {atol.shape}')
+        atol = atol[:, None]
     if counts is not None:
         workspace.work = counts
     try:

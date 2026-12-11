@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.26.0] - 2026-12-11
+
+### Added
+- `Batch.add_species(..., atol=None)` and `Column.add_species(..., atol=None)`
+  accept an optional positive finite per-species absolute tolerance for
+  `batched_stiff` (NumPy and compiled ROS3), `'scipy'`, `'scipy_sequential'`,
+  and the default negative tolerance (`negative_tol=None`). Species with an
+  explicit `atol`, effective policy `'raise'`, and `negative_tol > 0` require
+  `atol <= negative_tol`, validated in `check()`, `pre_run_methods()`, and
+  reaction calls. The compiled ROS3 backend passes `atol` as a runtime vector
+  argument with zero recompilations on tolerance changes, and models without
+  per-species `atol` remain bitwise identical to 4.25.1 (#151).
+
 ## [4.25.1] - 2026-12-11
 
 ### Fixed
