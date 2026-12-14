@@ -57,6 +57,11 @@ for the expression grammar, tolerance scaling, and SciPy fallback.
 `node_positivity_rejected`, the subset of `node_rejected` caused by ROS3
 positivity rejection) and endpoint clipping since `reset()`, including both
 Strang halves.
+Known limitation: with `non_negative_rates=True`, a forward-only clamped rate
+with a stiff negative dependence on another species can carry a reverse flux for
+one step when a step starts on the active side with its reactant below `atol`
+and crosses the clamp kink inside that step; use `ode_method='scipy'`, a smaller
+`dt`, or a reactant floor above `atol`.
 
 Install `porousmedialab[fast]` to select `reaction_backend='compiled'`. When the
 compiled backend cannot run a reaction call, the solver tries NumPy ROS3 and

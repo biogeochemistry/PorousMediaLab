@@ -12,6 +12,8 @@ from porousmedialab import _argument_floor, _implicit_ph, desolver
 
 _CLIP_MIN = desolver.CONCENTRATION_CLIP_MIN
 _CLIP_MAX = desolver.CONCENTRATION_CLIP_MAX
+# Private switch for A/B checks and tests. False restores the 4.28.0 relu tangent.
+_RELU_KINK_RULE = True
 _FUNCTIONS = frozenset(('exp', 'log', 'log10', 'sqrt', 'sin', 'cos', 'tan', 'abs', 'where'))
 _BINARY = {
     ast.Add: 'add', ast.Sub: 'sub', ast.Mult: 'mul', ast.Div: 'div',
@@ -22,6 +24,8 @@ _COMPARE = {
 }
 _UNARY = {ast.USub: 'neg', ast.UAdd: 'pos', ast.Invert: 'not'}
 _PREDICATES = frozenset(_COMPARE.values()) | {'and', 'or', 'not'}
+_ALWAYS_NONNEG = _PREDICATES | frozenset(('exp', 'abs', 'relu', 'sqrt', 'ph_alpha'))
+_PRESERVE_NONNEG = frozenset(('add', 'mul', 'div', 'pos'))
 _SOURCE = {
     'add': '{0} + {1}', 'sub': '{0} - {1}', 'mul': '{0} * {1}', 'div': '{0} / {1}',
     'pow': '{0} ** {1}', 'neg': '-{0}', 'pos': '+{0}',
@@ -191,6 +195,85 @@ class _Tangents:
         self._masks = {}
         self._bool = {}
         self._unsafe_mask = set()
+        self._state = []
+        self._nonneg_memo = {}
+        self._same_memo = {}
+
+    def _depends_on_state(self, index):
+        nodes, state = self.graph.nodes, self._state
+        for i in range(len(state), index + 1):
+            op, args, _ = nodes[i]
+            state.append(op == 'species' or any(state[a] for a in args))
+        return state[index]
+
+    def _same(self, a, b):
+        # Equal up to the floor of species leaves (comparisons read 1e-16 aliases).
+        if a == b:
+            return True
+        key = (a, b)
+        memo = self._same_memo
+        if key not in memo:
+            (oa, aa, pa), (ob, ab, pb) = self.graph.nodes[a], self.graph.nodes[b]
+            if oa != ob or len(aa) != len(ab):
+                memo[key] = False
+            elif oa == 'clip':
+                memo[key] = aa == ab
+            else:
+                memo[key] = pa == pb and all(self._same(x, y) for x, y in zip(aa, ab))
+        return memo[key]
+
+    def _clamp_idiom(self, condition, value):
+        # Match strict where(a - b > 0, a - b, 0), where(p > q, p - q, 0), and
+        # where(q < p, p - q, 0) when at most one side of the difference depends
+        # on state (avoids >=/<= kink activation and state-vs-state floor mismatch).
+        nodes = self.graph.nodes
+        vop, vargs, _ = nodes[value]
+        if vop != 'sub' or (self._depends_on_state(vargs[0]) and self._depends_on_state(vargs[1])):
+            return False
+        op, args, _ = nodes[condition]
+        if op == 'gt':
+            p, q = args
+        elif op == 'lt':
+            q, p = args
+        else:
+            return False
+        if self.graph.literal(q) == 0 and self._same(value, p):
+            return True
+        return self._same(vargs[0], p) and self._same(vargs[1], q)
+
+    def _nonneg_where(self, condition, yes, no):
+        return self._nonneg(no) and (self._nonneg(yes) or self._clamp_idiom(condition, yes))
+
+    def _nonneg_node(self, index):
+        op, args, payload = self.graph.nodes[index]
+        if op == 'clip':
+            return payload[0] >= 0.0
+        if op == 'lit':
+            return ast.literal_eval(payload[1]) >= 0
+        if op == 'neg':
+            return False
+        if op in _ALWAYS_NONNEG or not self._depends_on_state(index):
+            return True
+        if op in _PRESERVE_NONNEG:
+            return all(map(self._nonneg, args))
+        if op == 'pow':
+            return self._nonneg(args[0])
+        if op == 'where':
+            return self._nonneg_where(*args)
+        return False
+
+    def _nonneg(self, index):
+        """Return True if node ``index`` is provably >= 0 on the solver domain.
+
+        Constants and state-independent subexpressions are assumed nonnegative
+        (needed for rate constants and half-saturation constants). A clamped
+        rate that places a negative constant in such a position keeps the
+        4.28.0 tangent.
+        """
+        result = self._nonneg_memo.get(index)
+        if result is None:
+            result = self._nonneg_memo[index] = self._nonneg_node(index)
+        return result
 
     def _is_bool(self, index):
         cached = self._bool.get(index)
@@ -318,6 +401,11 @@ class _Tangents:
                 if ge is None:
                     ge = add('ge', arg, self.zero)
                 gate = self._relu_gate(gt, ge, col)
+                if _RELU_KINK_RULE and not self._is_bool(d) and not self._nonneg(arg):
+                    # At the kink (raw_j == 0, arg == 0) keep only the one-sided
+                    # derivative from above, max(d, 0): a negative slope would
+                    # linearize a reverse flux that the clamp forbids (#155).
+                    d = add('where', gt, d, add('relu', d))
             else:
                 gate = gt
             result[col] = (kind, add('where', gate, d, self.zero))
@@ -653,13 +741,55 @@ def _match_relu_gate(nodes, zero_eq, index):
     return gt, ge, nodes[ge][1][0], z
 
 
-def _relu_gate_plan(nodes, reachable, roots):
-    """Identify per-direction relu zero gates so NumPy skips empty ge/where work."""
-    zero_eq = _zero_eq_nodes(nodes, reachable)
-    if not zero_eq:
-        return zero_eq, {}, set()
+def _exclusive_nodes(hits, uses, root_set):
+    return {node for node, count in hits.items()
+            if uses.get(node) == count and node not in root_set}
+
+
+def _match_relu_kink(nodes, gate_map, index):
+    # Match where(gate, K, 0) with K = where(gt, d, relu(d)) built by _relu_derivatives.
+    op, args, _ = nodes[index]
+    if op != 'where' or args[0] not in gate_map or nodes[args[2]] != _ZERO_LIT:
+        return None
+    kink = args[1]
+    kop, kargs, _ = nodes[kink]
+    if kop != 'where':
+        return None
+    gt, d, r = kargs
+    if gt != gate_map[args[0]][0] or nodes[r] != ('relu', (d,), None):
+        return None
+    return kink, d, r, gate_map[args[0]][2]
+
+
+def _collect_relu_kinks(nodes, reachable, gate_map):
+    kinks = {}
+    for i in reachable:
+        match = _match_relu_kink(nodes, gate_map, i)
+        if match is not None:
+            kink, d, r, z = match
+            entry = kinks.setdefault(kink, [nodes[kink][1][0], d, r, set(), 0])
+            entry[3].add(z)
+            entry[4] += 1
+    return kinks
+
+
+def _relu_kink_plan(nodes, reachable, roots, gate_map, *, uses=None):
+    """Identify kink values whose relu(d) NumPy evaluates only when a zero gate is live."""
+    if not gate_map:
+        return {}, set()
     root_set = set(roots)
-    uses = _node_uses(nodes, reachable)
+    uses = _node_uses(nodes, reachable) if uses is None else uses
+    kink_map, hits = {}, {}
+    for kink, (gt, d, r, zs, count) in _collect_relu_kinks(nodes, reachable, gate_map).items():
+        if uses.get(kink) != count or kink in root_set or max(zs) > kink:
+            continue
+        kink_map[kink] = (gt, d, tuple(sorted(zs)))
+        hits[r] = hits.get(r, 0) + 1
+    return kink_map, _exclusive_nodes(hits, uses, root_set)
+
+
+def _plan_relu_gates(nodes, reachable, roots, zero_eq, uses):
+    root_set = set(roots)
     gate_map, ge_hits = {}, {}
     for i in reachable:
         match = _match_relu_gate(nodes, zero_eq, i)
@@ -667,12 +797,35 @@ def _relu_gate_plan(nodes, reachable, roots):
             gt, ge, arg, z = match
             gate_map[i] = (gt, arg, z)
             ge_hits[ge] = ge_hits.get(ge, 0) + 1
-    skip = {ge for ge, count in ge_hits.items()
-            if uses.get(ge) == count and ge not in root_set}
+    return gate_map, _exclusive_nodes(ge_hits, uses, root_set)
+
+
+def _relu_gate_plan(nodes, reachable, roots):
+    """Identify per-direction relu zero gates so NumPy skips empty ge/where work."""
+    zero_eq = _zero_eq_nodes(nodes, reachable)
+    if not zero_eq:
+        return zero_eq, {}, set()
+    gate_map, skip = _plan_relu_gates(nodes, reachable, roots, zero_eq, _node_uses(nodes, reachable))
     return zero_eq, gate_map, skip
 
 
-def _emit_step(lines, index, node, slots, is_array, zero_eq, gate_map, skip):
+def _relu_lazy_plan(nodes, reachable, roots):
+    zero_eq = _zero_eq_nodes(nodes, reachable)
+    if not zero_eq:
+        return zero_eq, {}, {}, set()
+    uses = _node_uses(nodes, reachable)
+    gate_map, skip = _plan_relu_gates(nodes, reachable, roots, zero_eq, uses)
+    kink_map, kink_skip = _relu_kink_plan(nodes, reachable, roots, gate_map, uses=uses)
+    return zero_eq, gate_map, kink_map, skip | kink_skip
+
+
+def _emit_step(lines, index, node, slots, is_array, zero_eq, gate_map, skip, kink_map=None):
+    if kink_map and index in kink_map:
+        # Kink value: relu(d) is needed only where some node sits at raw_j == 0.
+        gt, d, zs = kink_map[index]
+        live = ' or '.join(f'a{z}' for z in zs)
+        lines.append(f'    v{index} = np.where(v{gt}, v{d}, v{d} * (v{d} > 0)) if {live} else v{d}')
+        return
     if index in gate_map:
         gt, arg, z = gate_map[index]
         lines.append(f'    v{index} = np.where(v{z}, v{arg} >= 0.0, v{gt}) if a{z} else v{gt}')
@@ -705,16 +858,18 @@ def _emit_nodes(ir, roots, keys, *, guard_lines=None, checked=None):
     lines, guards, array_ops = [], {}, set()
     reachable = _reachable(ir.nodes, roots)
     if guard_lines is None:
-        guard_exprs, target, zero_eq, gate_map, skip = None, lines, set(), {}, set()
+        guard_exprs, target = None, lines
+        zero_eq, gate_map, kink_map, skip = set(), {}, {}, set()
     else:
         guard_exprs, target = {}, guard_lines
-        zero_eq, gate_map, skip = _relu_gate_plan(ir.nodes, reachable, roots)
+        zero_eq, gate_map, kink_map, skip = _relu_lazy_plan(ir.nodes, reachable, roots)
     dedup = guard_lines is not None
     for index in reachable:
         op, args, _ = ir.nodes[index]
         if op in ('species', 'clip', 'where') or any(arg in array_ops for arg in args):
             array_ops.add(index)
-        _emit_step(lines, index, ir.nodes[index], slots, index in array_ops, zero_eq, gate_map, skip)
+        _emit_step(lines, index, ir.nodes[index], slots, index in array_ops,
+                   zero_eq, gate_map, skip, kink_map)
         checks = _selected_checks(ir.nodes, op, args, guards, dedup=dedup)
         if checks:
             _emit_guard(guards, guard_exprs, target, index, checks)

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.28.1] - 2026-12-14
+
+### Fixed
+- In `batched_stiff` (NumPy and compiled ROS3), forward-only clamped rates
+  (`non_negative_rates=True`) with a sign-changing argument now use the
+  one-sided derivative from above, `max(dg/dy_j, 0)`, at the clamp kink
+  (`g == 0`, zero-floored `'raise'` species at `0`), preventing a stiff
+  negative slope from linearizing a forbidden reverse flux back into a depleted
+  reactant. Expressions whose argument is provably nonnegative on the solver
+  domain (such as mass-action, Monod, inhibition, and `where` clamp idioms) keep
+  the 4.28.0 IR and generated source unchanged; the nonnegativity proof assumes
+  constants and state-independent subexpressions are nonnegative, so a clamped
+  rate that places a negative constant in such a position retains the 4.28.0
+  tangent. Documented the remaining sub-`atol` kink-crossing limitation when a
+  step starts on the active side (`g > 0`) (#155).
+
 ## [4.28.0] - 2026-12-14
 
 ### Added
