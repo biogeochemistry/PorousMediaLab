@@ -399,6 +399,8 @@ class Lab:
     _constants_changed_in_run = False
     _streaming = False
     _stream_time_species = False
+    _generated_slot_fields = _SLOT_FIELDS[:2]
+    _has_boundary_windows = False
     _stream_started = False
     _stream_initializing = False
     _step_active = False
@@ -566,8 +568,11 @@ class Lab:
         if self.streaming and name not in self._generated_stream_names():
             self._stream_seeds[name] = self.profiles[name].copy()
 
+    def _has_time_species(self):
+        return self._stream_time_species
+
     def _generated_stream_names(self):
-        names = ('TIME',) if self._stream_time_species else ()
+        names = ('TIME',) if self._has_time_species() else ()
         return names + (('pH',) if self._has_acid_base() else ())
 
     def _physical_species(self):
@@ -605,8 +610,7 @@ class Lab:
         fields = {name: tuple(key for key in _SLOT_FIELDS if key in self.species[name])
                   for name in self._physical_species()}
         if started:
-            generated_fields = _SLOT_FIELDS if self._stream_time_species else _SLOT_FIELDS[:2]
-            fields.update(dict.fromkeys(self._generated_stream_names(), generated_fields))
+            fields.update(dict.fromkeys(self._generated_stream_names(), self._generated_slot_fields))
         return fields
 
     def _valid_checkpoint_payload(self, state):
@@ -653,10 +657,10 @@ class Lab:
         ))
 
     def _valid_checkpoint_boundary(self, boundary, species):
-        # Column records a window for every species, including generated pH.
+        # Column records a window for every species, including generated ones.
         names = {name for name in species
                  if '_boundary_history' in self.species.get(name, {})
-                 or (name == 'pH' and not self._stream_time_species and self._has_acid_base())}
+                 or (self._has_boundary_windows and name in self._generated_stream_names())}
         return (isinstance(boundary, Mapping) and boundary.keys() == names
                 and all(_matches_boundary_window(window) for window in boundary.values()))
 
@@ -1697,7 +1701,7 @@ class Lab:
                 self._instability_context(), i, float(self.time[i]), report) from inst
         finally:
             del self._history_input_errors
-            # TIME is internal to the solve. Batch.reconstruct_rates rebuilds it.
+            # TIME is internal to the solve. reconstruct_rates() rebuilds it.
             self.species.pop('TIME', None)
             self.dcdt.pop('TIME', None)
             self.profiles.pop('TIME', None)
@@ -2491,21 +2495,31 @@ class Lab:
                             self.__dict__.get('_phase_bindings', {}))
         return self._expression_constants()
 
+    def _expression_values(self, *, exclude_species=()):
+        generated = self._expression_functions().keys() - self.functions.keys()
+        species = self.species.keys() - exclude_species if exclude_species else self.species
+        return {*species, *self._expression_constants(), *generated}
+
     def _expression_check(self) -> UnusedNames:
         """Raise ExpressionError for an invalid expression and return unused names."""
         self._validate_reactions()
-        generated = self._expression_functions().keys() - self.functions.keys()
-        values = {*self.species, *self._expression_constants(), *generated}
-        return expressions.check_expressions(values, self.functions, self.rates, self._merged_dcdt(),
-                                             self.ode_method, self.constants)
+        return expressions.check_expressions(
+            self._expression_values(), self.functions, self.rates, self._merged_dcdt(),
+            self.ode_method, self.constants)
 
     def _check_expressions(self):
-        """Check after generated species exist and warn when the unused set changes."""
+        """Check after generated species exist and warn on unused names or solver 't'."""
         unused = self._expression_check()
         if unused and unused != self.__dict__.get('_unused_names_warned'):
             warnings.warn(unused.message(), expressions.UnusedNameWarning,
                           stacklevel=_reaction_warning_stacklevel())
         self._unused_names_warned = unused
+        solver_time = expressions._solver_time_use(
+            self._expression_values(), self.functions, self.rates, self._merged_dcdt())
+        if solver_time is not None and solver_time != self.__dict__.get('_solver_time_warned'):
+            warnings.warn(expressions._solver_time_deprecation_message(solver_time), FutureWarning,
+                          stacklevel=_reaction_warning_stacklevel())
+        self._solver_time_warned = solver_time
 
     def _acid_base_histories(self):
         return {
@@ -3255,7 +3269,7 @@ class Lab:
     def _reconstruct_rates_scipy(self):
         """Reconstruct the adaptive solvers' rates over all N points per timestep."""
         # Use vectorized rate function - processes all N spatial points at once
-        entry = expressions._first_use('t', ('functions', self.functions), ('rates', self.rates))
+        entry = expressions._solver_time_use(self._expression_values(), self.functions, self.rates)
         if entry is not None:
             raise entry.error("reconstruct_rates() cannot evaluate 't', the time within each "
                               "solver step, which is not stored.", name='t')

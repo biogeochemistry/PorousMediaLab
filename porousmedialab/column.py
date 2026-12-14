@@ -12,7 +12,7 @@ import numexpr as ne
 from pathlib import Path
 
 import porousmedialab.desolver as desolver
-from porousmedialab import boundary, phase as phase_rates
+from porousmedialab import boundary, expressions, phase as phase_rates
 from porousmedialab import _column_transport
 from porousmedialab._column_grid import ColumnGrid, inward_derivative_weights
 from porousmedialab.diagnostics import CheckItem, _flux_totals
@@ -1762,12 +1762,47 @@ class Column(ColumnPlottingMixin, Lab):
             if species.get('int_transport'):
                 self._update_transport_rhs(element)
 
+    _has_boundary_windows = True
+
+    def _uses_time_variable(self):
+        dcdt = self._merged_dcdt()
+        sections = (self.functions, self.rates, dcdt)
+        if not any('TIME' in str(expr) for mapping in sections for expr in mapping.values()):
+            return False
+        return expressions._unbound_use(
+            'TIME', self._expression_values(exclude_species=('TIME',)),
+            self.functions, self.rates, dcdt, ignore_syntax_errors=True) is not None
+
+    def _has_time_species(self):
+        return 'TIME' in self.species or self._uses_time_variable()
+
     def add_time_variable(self):
+        """Register the internal TIME species when an expression references TIME."""
         self._assert_setup()
         self._require_initialization_stage('add_time_variable')
-        # for now we just added it in the batch system. Not sure if we
-        # need it here.
-        pass
+        self.species.pop('TIME', None)
+        self.dcdt.pop('TIME', None)
+        self.profiles.pop('TIME', None)
+        if not self._uses_time_variable():
+            return
+        self._register_species_fields(
+            'TIME', 1.0, 0.0, float(self.time[0]), (0, 'flux', 0, 'flux'), 0, False, True,
+            negative_policy=None, mobile=None, phase=None, density=None, time_weight=None,
+            advection=None)
+        self.dcdt['TIME'] = '1'
+
+    def reconstruct_rates(self):
+        """Reconstruct rates with TIME taken from the model time grid when used."""
+        self._require_history("reconstruct_rates")
+        if 'TIME' in self.species or not self._uses_time_variable():
+            return super().reconstruct_rates()
+        self.species['TIME'] = DotDict(
+            concentration=np.broadcast_to(self.time, (self.N, self.time.size)),
+            allow_negative=True)
+        try:
+            return super().reconstruct_rates()
+        finally:
+            self.species.pop('TIME', None)
 
     def create_acid_base_system(self):
         self._assert_setup()

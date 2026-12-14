@@ -4,7 +4,7 @@ pH equlibrium simulations
 import numpy as np
 import porousmedialab.desolver as desolver
 from porousmedialab.dotdict import DotDict
-from porousmedialab.lab import Lab, NumericalInstabilityError, _positive_int
+from porousmedialab.lab import Lab, NumericalInstabilityError, _SLOT_FIELDS, _positive_int
 from porousmedialab.plotting_mixins import BatchPlottingMixin
 
 
@@ -12,6 +12,7 @@ class Batch(BatchPlottingMixin, Lab):
     """Independent reaction cells with no spatial transport."""
 
     _stream_time_species = True
+    _generated_slot_fields = _SLOT_FIELDS
 
     def __init__(self, tend, dt, ode_method='scipy', *, N=1, tstart=0,
                  rtol=desolver._SCIPY_RTOL, atol=desolver._SCIPY_ATOL,
