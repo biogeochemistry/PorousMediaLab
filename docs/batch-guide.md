@@ -376,6 +376,11 @@ them on an existing model. Changes take effect at the next reaction step.
   To keep a particular rate one-directional, write its expression as
   `(x)*((x) > 0)` or `where(x > 0, x, 0)`, replacing `x` with that rate expression.
   Reconstructed rates also keep their sign.
+  **Known limitation (`batched_stiff`):** a forward-only clamped rate
+  (`non_negative_rates=True`) with a stiff negative dependence on another species
+  can carry a reverse flux for one step when a step starts on the active side
+  with its reactant below `atol` and crosses the clamp kink inside that step;
+  use `ode_method='scipy'`, a smaller `dt`, or a reactant floor above `atol`.
 - **Method.** `'BDF'` and `'Radau'` suit stiff systems. `'RK45'`, `'RK23'` and
   `'DOP853'` suit non-stiff systems. The `'rk4'` and `'butcher5'` engines ignore
   `rtol`, `atol` and `scipy_method`. Their accuracy and stability depend on `dt`.
