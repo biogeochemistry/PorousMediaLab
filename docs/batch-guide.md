@@ -251,9 +251,13 @@ batch.rates['R4'] = 'k1 * CH4 * Km / (Km + CO2)'
 
 **Available functions:** `exp`, `log`, `log10`, `sqrt`, `sin`, `cos`, `tan`, `abs`, `where`
 
-`'scipy'`, `'scipy_sequential'` and `'batched_stiff'` also accept `t` and
-`np.<function>`. `t` is the time since the start of the current reaction
-step, not the model time, and `reconstruct_rates()` cannot evaluate it.
+Use `TIME` for model time in `functions`, `rates`, and `dcdt` on every ODE
+method (history, streaming, and `reconstruct_rates()`). `'scipy'`,
+`'scipy_sequential'`, and `'batched_stiff'` also accept `np.<function>` and
+still accept step-local `t` for backward compatibility, emitting a
+`FutureWarning`. `t` is the time since the start of the current reaction step,
+not model time, `reconstruct_rates()` cannot evaluate it, and it will be
+removed in 5.0; use `TIME` instead.
 `'rk4'` and `'butcher5'` also accept numexpr functions such as `tanh`, except
 the reductions `max`, `min`, `sum` and `prod`, which combine all nodes. Use
 `where(a > b, a, b)` for an elementwise maximum. A name or `np.` attribute
@@ -389,8 +393,8 @@ The analytical path supports finite numeric literals, species and constants,
 arithmetic (`+ - * / **`), single comparisons, and `&`, `|`, and `~` on
 comparisons. It supports `exp`, `log`, `log10`, `sqrt`, `sin`, `cos`,
 `tan`, `abs`, and `where` with positional arguments, including their NumPy
-spellings and `np.absolute`. Use the Batch species `TIME` for kinetics that
-depend on time. Runtime constants can be real scalars, zero-dimensional arrays,
+spellings and `np.absolute`. Use the generated species `TIME` for kinetics that
+depend on model time. Runtime constants can be real scalars, zero-dimensional arrays,
 one-element arrays, or arrays with one value per node.
 
 An unsupported expression, unsupported constant binding, or non-finite

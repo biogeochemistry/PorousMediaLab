@@ -365,8 +365,10 @@ def test_batched_fallback_uses_converted_derivatives():
     batched, _ = exchange_column('batched_stiff', density=2.65)
     for model in (scipy, batched):
         model.dcdt[solid] += ' + 0*t'
-    scipy.solve(verbose=False)
-    with pytest.warns(ReactionFallbackWarning, match='unsupported_expression'):
+    with pytest.warns(FutureWarning, match='Use TIME for model time'):
+        scipy.solve(verbose=False)
+    with pytest.warns(FutureWarning, match='Use TIME for model time'), \
+            pytest.warns(ReactionFallbackWarning, match='unsupported_expression'):
         batched.solve(verbose=False)
     assert batched.reaction_solver_stats.fallback_calls == batched.reaction_solver_stats.calls
     assert_history_bits(batched, scipy)

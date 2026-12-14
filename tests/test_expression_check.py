@@ -130,7 +130,7 @@ def test_t4_shadowing_and_backward_references_stay_valid(method):
 
 
 @pytest.mark.parametrize('method,rate,methods', [
-    ('rk4', 'k * A * t', "'scipy', 'scipy_sequential', 'batched_stiff'"),
+    ('rk4', 'np.maximum(k * A, 0)', "'scipy', 'scipy_sequential', 'batched_stiff'"),
     ('butcher5', 'np.maximum(k * A, 0)', "'scipy', 'scipy_sequential', 'batched_stiff'"),
     ('scipy', 'k * tanh(A)', "'rk4', 'butcher5'"),
 ])
@@ -139,6 +139,16 @@ def test_t5_method_specific_names(method, rate, methods):
     model = _batch(method, rate=rate)
     with pytest.raises(ExpressionError, match=re.escape(
             f"is not available with ode_method={method!r}; use ode_method {methods}.")):
+        model.solve(verbose=False)
+
+
+@pytest.mark.parametrize('method', ['rk4', 'butcher5'])
+def test_t5_explicit_methods_reject_solver_time_and_point_to_time(method):
+    ExpressionError, _ = _expressions()
+    model = _batch(method, rate='k * A * t')
+    with pytest.raises(ExpressionError, match=re.escape(
+            f"name 't' at column 9 is not available with ode_method={method!r}; "
+            "'t' is not model time on any method; use TIME.")):
         model.solve(verbose=False)
 
 
@@ -152,7 +162,12 @@ def test_t6_generated_code_names_stay_valid(method, rate):
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         warnings.simplefilter('ignore', desolver.ReactionFallbackWarning)
-        model.solve(verbose=False)
+        if rate == 'k * A * t':
+            warnings.simplefilter('always', FutureWarning)
+            with pytest.warns(FutureWarning, match='Use TIME for model time'):
+                model.solve(verbose=False)
+        else:
+            model.solve(verbose=False)
     assert np.isfinite(model.A.concentration).all()
 
 
@@ -321,15 +336,18 @@ def test_t12_warm_restore_checks_the_receiving_model():
         return stream
 
     source = model('scipy')
-    source.step(0.1)
+    with pytest.warns(FutureWarning, match='Use TIME for model time'):
+        source.step(0.1)
     state = source.get_state()
     target = model('scipy')
-    target.set_state(state)
+    with pytest.warns(FutureWarning, match='Use TIME for model time'):
+        target.set_state(state)
     target.step(0.1)
     source.step(0.1)
     assert target.state['A'].tobytes() == source.state['A'].tobytes()
     target = model('rk4')
-    with pytest.raises(ExpressionError, match="name 't' at column 14 is not available with "
-                                              "ode_method='rk4'"):
+    with pytest.raises(ExpressionError, match=re.escape(
+            "name 't' at column 14 is not available with ode_method='rk4'; "
+            "'t' is not model time on any method; use TIME.")):
         target.set_state(state)
     assert target.step_index == 0

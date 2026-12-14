@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.28.0] - 2026-12-14
+
+### Added
+- `Column` now supports model time via `TIME` in `functions`, `rates`, and
+  `dcdt` across all five ODE methods, Lie and Strang splitting, history and
+  streaming runs, `ph_coupling='implicit'`, and `reconstruct_rates()`. The
+  internal untransported `TIME` species is registered on demand only when an
+  expression has a free `TIME` reference, so columns without `TIME` remain
+  bitwise identical in generated source, results, and `StepState` checkpoints.
+  `TIME` stays excluded from `state`, `mass_balance()`, `to_xarray()`, and
+  `to_dataframe()` (#156).
+
+### Deprecated
+- Using the solver step-local variable `t` in `scipy`, `scipy_sequential`, and
+  `batched_stiff` expressions now emits a `FutureWarning` once per change of
+  the offending expression, pointing to `TIME` and noting removal in 5.0.
+  Numerical results for existing models remain bitwise unchanged. Models that
+  bind `t` as a constant, function, earlier rate, or lambda parameter emit no
+  warning. On `rk4` and `butcher5`, `ExpressionError` for solver `t` now states
+  that `'t'` is not model time on any method and recommends `TIME` (#156).
+
+### Fixed
+- `reconstruct_rates()` now uses binding-aware solver-time detection matching
+  expression validation visibility, so models that bind `t` as a constant,
+  function, earlier rate, or lambda parameter reconstruct cleanly instead of
+  raising a false `ExpressionError` (#156).
+
 ## [4.27.0] - 2026-12-11
 
 ### Changed

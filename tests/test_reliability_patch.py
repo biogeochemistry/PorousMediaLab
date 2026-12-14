@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from scipy.sparse.linalg import SuperLU
 
-from porousmedialab import Batch, Column
+from porousmedialab import Batch, Column, desolver
 from porousmedialab.calibrator import Calibrator
 from porousmedialab.expressions import ExpressionError
 
@@ -269,7 +269,10 @@ def test_t6_reconstruct_rates_names_step_time(method, section):
     else:
         lab.rates['R'] = 'A * (1 + t)'
     lab.dcdt['A'] = '-R'
-    lab.solve(verbose=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', desolver.ReactionFallbackWarning)
+        with pytest.warns(FutureWarning, match='Use TIME for model time'):
+            lab.solve(verbose=False)
     with pytest.raises(ExpressionError, match="reconstruct_rates\\(\\) cannot evaluate 't'") as caught:
         lab.reconstruct_rates()
     assert caught.value.name == 't' and caught.value.section == section

@@ -223,6 +223,10 @@ class _Checker:
                                f'{self._order(entry, name)}', **context)
         methods = [method for method, names in METHOD_NAMES.items() if name in names]
         if methods:
+            if name == 't':
+                return entry.error(f"name 't' at {where} is not available with "
+                                   f"ode_method={self.method!r}; 't' is not model time on any "
+                                   "method; use TIME.", **context)
             listed = ', '.join(map(repr, methods))
             return entry.error(f'name {name!r} at {where} is not available with '
                                f'ode_method={self.method!r}; use ode_method {listed}.', **context)
@@ -246,15 +250,39 @@ class _Checker:
                            suggestions=suggestions, **context)
 
 
-def _first_use(name, *sections):
-    """Return the first _Entry whose expression loads the free name, or None."""
-    for section, mapping in sections:
+def _has_free_name(entry, name, *, ignore_syntax_errors=False):
+    try:
+        free, _ = _free_names(_parse(entry))
+    except ExpressionError:
+        if ignore_syntax_errors:
+            return False
+        raise
+    return any(node.id == name for node in free)
+
+
+def _unbound_use(name, values, functions, rates, dcdt=None, *, ignore_syntax_errors=False):
+    """Return the first _Entry whose free *name* is not bound by the model, else None."""
+    defined = set(values) | set(functions)
+    for section, mapping in (('functions', functions), ('rates', rates), ('dcdt', dcdt or {})):
         for key, expression in mapping.items():
             entry = _Entry(section, key, str(expression))
-            free, _ = _free_names(_parse(entry))
-            if any(node.id == name for node in free):
+            visible = defined - {key} if section == 'functions' and key not in values else defined
+            if name not in visible and _has_free_name(
+                    entry, name, ignore_syntax_errors=ignore_syntax_errors):
                 return entry
+            if section == 'rates':
+                defined.add(key)
     return None
+
+
+def _solver_time_use(values, functions, rates, dcdt=None):
+    """First entry whose free 't' is the solver step time, not a model binding, else None."""
+    return _unbound_use('t', values, functions, rates, dcdt)
+
+
+def _solver_time_deprecation_message(entry):
+    return (f"{entry.label}: 't' is the time since the start of the current reaction step, "
+            "not model time. It is deprecated and will be removed in 5.0. Use TIME for model time.")
 
 
 def check_expressions(values, functions, rates, dcdt, method, constants):

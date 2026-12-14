@@ -530,9 +530,19 @@ The reaction check estimates local stability at the initial concentrations
 reaction proceeds. Columns using upwind or auto advection report Peclet as an
 accuracy guideline.
 
-`'scipy'`, `'scipy_sequential'` and `'batched_stiff'` also accept `t` and
-`np.<function>`. `t` is the time since the start of the current reaction
-step, not the model time, and `reconstruct_rates()` cannot evaluate it.
+**Time-dependent kinetics: use `TIME`.** Refer to `TIME` in `functions`,
+`rates`, or `dcdt` to access model time across all five ODE methods, Lie and
+Strang splitting, history and streaming runs, and `reconstruct_rates()`. When
+an expression references `TIME`, the column automatically registers an
+untransported internal `TIME` species initialized to `tstart` with
+`d(TIME)/dt = 1`; columns that do not reference `TIME` register nothing. `TIME`
+is excluded from `state`, `mass_balance()`, and exports.
+
+`'scipy'`, `'scipy_sequential'`, and `'batched_stiff'` also accept
+`np.<function>` and still accept step-local `t` for backward compatibility,
+emitting a `FutureWarning`. `t` is the time since the start of the current
+reaction step, not model time, `reconstruct_rates()` cannot evaluate it, and it
+will be removed in 5.0; use `TIME` instead.
 `'rk4'` and `'butcher5'` also accept numexpr functions such as `tanh`, except
 the reductions `max`, `min`, `sum` and `prod`, which combine all nodes. Use
 `where(a > b, a, b)` for an elementwise maximum. A name or `np.` attribute

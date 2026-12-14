@@ -468,6 +468,7 @@ def test_t10_policy_switch_takes_effect_next_step(route):
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', desolver.ReactionFallbackWarning)
         if route == 'batched_fallback':
+            warnings.simplefilter('ignore', FutureWarning)
             assert b._batched_program()[1] is None
         b.step(1.0)
         c_after_clip = float(b.state['C'][0])
