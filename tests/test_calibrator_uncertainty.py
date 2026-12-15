@@ -530,7 +530,7 @@ def test_calibration_guide_example(tmp_path, monkeypatch):
     import matplotlib
     import matplotlib.pyplot as plt
 
-    guide = Path(__file__).resolve().parents[1] / 'docs' / 'calibration-guide.md'
+    guide = Path(__file__).resolve().parents[1] / 'docs' / 'how-to' / 'calibration.md'
     example = guide.read_text().split('```python\n', 1)[1].split('```', 1)[0]
     monkeypatch.chdir(tmp_path)
     with matplotlib.rc_context({'backend': 'Agg'}):

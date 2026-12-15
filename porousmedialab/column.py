@@ -199,66 +199,75 @@ class Column(ColumnPlottingMixin, Lab):
                  time_weight=0.5, advection='central',
                  reaction_backend='numpy', reaction_threads=1, porosity=None, units=None,
                  ph_coupling='operator_split', coupling='operator_split', max_step=None):
-        """ initializing the domain of the column model
+        """Initialize the domain and solver settings of a 1D column model.
 
-        Arguments:
-            length {float} -- the length of the domain
-            dx {float} -- mesh size
-            tend {float} -- time of simulation
-            dt {float} -- timestep in the model
-
-        Keyword Arguments:
-            w {float} -- default advective flux for all species (default: {0})
-            ode_method {str} -- method to solve ode (default: {'scipy'})
-            numexpr_threads {int} -- optional numexpr thread count
-            tstart {float} -- start time of the simulation (default: {0})
-            splitting {str} -- 'lie' (default) applies equilibrium after
-                transport and after the reaction step. 'strang' uses half
+        Args:
+            length (float): Domain length.
+            dx (float): Uniform grid spacing.
+            tend (float): End time of the simulation.
+            dt (float): Timestep, or nominal width in streaming mode.
+            w (float): Default advective velocity for all species (default: 0).
+            ode_method (str): Reaction ODE solver method (default: ``'scipy'``).
+            numexpr_threads (int or None): Optional numexpr thread count.
+            tstart (float): Start time of the simulation (default: 0).
+            splitting (str): ``'lie'`` (default) applies equilibrium after
+                transport and after the reaction step. ``'strang'`` uses half
                 reaction steps around transport and is second order in time
-                for Crank-Nicolson transport with kinetics alone. With 'strang',
-                directly assigned boundary values (such as species['A'].bc_top_value)
-                take effect one step earlier than with 'lie'. The 'rk4' and
-                'butcher5' solvers store the mean of the two half-step rates
-                in rates and estimated_rates.
-            rtol {float} -- relative tolerance of the SciPy and
-                batched_stiff reaction solvers (default: {1e-3})
-            atol {float} -- absolute tolerance of the same solvers, in
-                concentration units (default: {1e-6})
-            scipy_method {str} -- solve_ivp method for scipy and the batched_stiff fallback:
-                'LSODA' (default), 'BDF', 'Radau', 'RK45', 'RK23' or
-                'DOP853'. 'scipy_sequential' supports 'LSODA' only.
-            ode_max_substeps {int} -- attempts per node and batched reaction call
+                for Crank-Nicolson transport with kinetics alone. With
+                ``'strang'``, directly assigned boundary values (such as
+                ``species['A'].bc_top_value``) take effect one step earlier
+                than with ``'lie'``. The ``'rk4'`` and ``'butcher5'`` solvers
+                store the mean of the two half-step rates in ``rates`` and
+                ``estimated_rates``.
+            rtol (float): Relative tolerance of the SciPy and
+                ``batched_stiff`` reaction solvers (default: 1e-3).
+            atol (float): Absolute tolerance of the same solvers, in
+                concentration units (default: 1e-6).
+            scipy_method (str): ``solve_ivp`` method for ``'scipy'`` and the
+                ``'batched_stiff'`` fallback: ``'LSODA'`` (default), ``'BDF'``,
+                ``'Radau'``, ``'RK45'``, ``'RK23'``, or ``'DOP853'``.
+                ``'scipy_sequential'`` supports ``'LSODA'`` only.
+            ode_max_substeps (int): Attempts per node and batched reaction call
                 (default: 4096).
-            non_negative_rates {bool} -- True (default) sets negative rate
-                values to zero. False keeps them, for reversible kinetics.
-            negative_policy {str} -- 'clip' (default), 'raise', or 'allow'.
-            negative_tol {float or None} -- absolute negative tolerance in
-                concentration units. None uses the solver tolerances and species scale.
-            time_weight {float} -- implicit weight in [0.5, 1.0], from
+            non_negative_rates (bool): ``True`` (default) sets negative rate
+                values to zero. ``False`` keeps them, for reversible kinetics.
+            negative_policy (str): ``'clip'`` (default), ``'raise'``, or
+                ``'allow'``.
+            negative_tol (float or None): Absolute negative tolerance in
+                concentration units. ``None`` uses the solver tolerances and
+                species scale.
+            streaming (bool): Keep a two-slot rolling window for caller-driven
+                ``step(dt)`` calls (default: ``False``).
+            time_weight (float): Implicit weight in ``[0.5, 1.0]``, from
                 Crank-Nicolson to backward Euler.
-            advection {str} -- 'central', donor-node 'upwind', or 'auto'
-                upwinding above the directional or boundary Peclet threshold.
-            reaction_backend {str} -- 'numpy' (default) or 'compiled' for
-                'batched_stiff'. See porousmedialab.reaction_backend to prepare
-                the compiled engine. Engine fallback emits ReactionBackendWarning,
-                a subclass of ReactionFallbackWarning.
-            reaction_threads {int} -- compiled reaction threads (default: 1).
-            ph_coupling {str} -- 'operator_split' (default) or 'implicit'
+            advection (str): ``'central'``, donor-node ``'upwind'``, or
+                ``'auto'`` upwinding above the directional or boundary Peclet
+                threshold.
+            reaction_backend (str): ``'numpy'`` (default) or ``'compiled'``
+                for ``'batched_stiff'``. See
+                ``porousmedialab.reaction_backend`` to prepare the compiled
+                engine. Engine fallback emits ``ReactionBackendWarning``, a
+                subclass of ``ReactionFallbackWarning``.
+            reaction_threads (int): Compiled reaction threads (default: 1).
+            porosity (float, array-like, callable, or None): Pore volume
+                fraction in ``(0, 1]``, a scalar, a length-N array, or
+                ``f(x)`` returning either. The callable receives a copy of the
+                depth grid and runs once. The result is stored as the
+                read-only ``column.porosity`` array.
+            units (Mapping or None): Declared ``'length'``, ``'time'``, and
+                ``'concentration'`` units, for example
+                ``dict(length='cm', time='yr', concentration='mmol/L')``. Used
+                in plot labels, ``check()``, ``mass_balance()``, and saved
+                files.
+            ph_coupling (str): ``'operator_split'`` (default) or ``'implicit'``
                 charge balance during batched stiff reactions. Implicit mode
                 requires total-form acids or read-only ions.
-            coupling {str} -- 'operator_split' (default) or 'monolithic'
+            coupling (str): ``'operator_split'`` (default) or ``'monolithic'``
                 coupled transport-reaction-pH integration. Monolithic mode
-                requires streaming=True and ode_method='batched_stiff'.
-            max_step {float or None} -- optional maximum internal sub-step
-                width in model time units for coupling='monolithic'.
-            porosity {float, array-like, callable or None} -- pore volume fraction
-                in (0, 1], a scalar, a length-N array, or f(x) returning either.
-                The callable receives a copy of the depth grid and runs once.
-                The result is stored as the read-only column.porosity array.
-            units {mapping or None} -- declared 'length', 'time' and
-                'concentration' units, for example
-                dict(length='cm', time='yr', concentration='mmol/L').
-                Used in plot labels, check(), mass_balance() and saved files.
+                requires ``streaming=True`` and
+                ``ode_method='batched_stiff'``.
+            max_step (float or None): Optional maximum internal sub-step width
+                in model time units for ``coupling='monolithic'``.
         """
         self._init_column(length, dx, tend, dt, w, ode_method, numexpr_threads,
                           tstart=tstart, splitting=splitting, rtol=rtol, atol=atol,
@@ -580,42 +589,52 @@ class Column(ColumnPlottingMixin, Lab):
             When using a boundary object in either form, omit every bc_* field.
 
         Face Peclet numbers above 2 allow central advection to oscillate.
-        With uniform porosity the threshold is |w|*dx/D > 2. A 'neumann'
-        or 'flux' inlet and a 'danckwerts' or 'total_flux' outlet (even a
-        closed one) become anti-diffusive above a boundary Peclet of 2.
-        TransportStabilityWarning reports these risks. Use 'danckwerts'
-        at inlets. Courant informs temporal resolution. Keep the effective
-        Fourier number at most 1 to avoid negative explicit diagonals.
+        With uniform porosity the threshold is ``|w| * dx / D > 2``. A
+        ``'neumann'`` or ``'flux'`` inlet and a ``'danckwerts'`` or
+        ``'total_flux'`` outlet (even a closed one) become anti-diffusive
+        above a boundary Peclet of 2. ``TransportStabilityWarning`` reports
+        these risks. Use ``'danckwerts'`` at inlets. Courant informs temporal
+        resolution. Keep the effective Fourier number at most 1 to avoid
+        negative explicit diagonals.
 
-        Arguments:
-            name {str} -- name of the element. 'TIME' is reserved by the solver.
-            D {float or array-like} -- effective diffusion at the grid nodes
-            init_conc {float or numpy.array} -- initial concentration
-
-        Keyword Arguments:
-            theta {float or array-like} -- explicit phase volume fraction.
-            top, bottom {Fixed, Flux, TotalFlux, NoFlux or None} -- conditions
-                at the ends of the column. None is equivalent to omission.
-            mobile {bool or None} -- False for an immobile species. Omit D,
-                w and boundary conditions in that case. None follows
-                int_transport, which defaults to True.
-            phase {str or None} -- 'aqueous' or 'solid' declares a shared theta.
-            density {float or array-like} -- mass per volume of solids. With
-                phase='solid', concentration is per mass and capacity is theta*density.
-            int_transport {bool} -- compatibility alias for mobile. Legacy
-                calls with int_transport=False may still provide transport fields.
-            w {float} -- advective term for this element (default: column value)
-            allow_negative {bool or None} -- True aliases negative_policy='allow'.
-                'Temperature' is signed by default.
-            negative_policy {str or None} -- 'clip', 'raise', or 'allow' overrides
-                the model policy. None uses the legacy alias or the model policy.
-            time_weight {float or None} -- implicit transport weight in [0.5, 1.0].
-                None inherits the column default. Applies only to transported species.
-            advection {str or None} -- 'central', 'upwind', or 'auto'.
-                None inherits the column default. Applies only to transported species.
-            atol {float or None} -- absolute tolerance of this species in the
-                adaptive reaction solvers and the negative check. None uses the
-                model atol.
+        Args:
+            name (str): Name of the element. ``'TIME'`` is reserved by the
+                solver.
+            D (float or array-like): Effective diffusion at the grid nodes.
+            init_conc (float or numpy.ndarray): Initial concentration profile.
+            theta (float or array-like): Explicit phase volume fraction.
+            top (Fixed, Flux, TotalFlux, NoFlux, Reservoir, or None): Top
+                boundary condition. ``None`` is equivalent to omission.
+            bottom (Fixed, Flux, TotalFlux, NoFlux, or None): Bottom boundary
+                condition. ``None`` is equivalent to omission.
+            mobile (bool or None): ``False`` for an immobile species. Omit
+                ``D``, ``w``, and boundary conditions in that case. ``None``
+                follows ``int_transport``, which defaults to ``True``.
+            phase (str or None): ``'aqueous'`` or ``'solid'`` declares a
+                shared ``theta``.
+            density (float or array-like): Mass per volume of solids. With
+                ``phase='solid'``, concentration is per mass and capacity is
+                ``theta * density``.
+            int_transport (bool): Compatibility alias for ``mobile``. Legacy
+                calls with ``int_transport=False`` may still provide transport
+                fields.
+            w (float): Advective velocity for this element (default: column
+                value).
+            allow_negative (bool or None): ``True`` aliases
+                ``negative_policy='allow'``. ``'Temperature'`` is signed by
+                default.
+            negative_policy (str or None): ``'clip'``, ``'raise'``, or
+                ``'allow'`` overrides the model policy. ``None`` uses the
+                legacy alias or the model policy.
+            time_weight (float or None): Implicit transport weight in
+                ``[0.5, 1.0]``. ``None`` inherits the column default. Applies
+                only to transported species.
+            advection (str or None): ``'central'``, ``'upwind'``, or
+                ``'auto'``. ``None`` inherits the column default. Applies only
+                to transported species.
+            atol (float or None): Absolute tolerance of this species in the
+                adaptive reaction solvers and the negative check. ``None``
+                uses the model ``atol``.
         """
         fields = dict(theta=theta, name=name, D=D, init_conc=init_conc,
                       bc_top_value=bc_top_value, bc_top_type=bc_top_type,
@@ -2059,11 +2078,11 @@ class Column(ColumnPlottingMixin, Lab):
         return profile
 
     def update_matrices_due_to_bc(self, element, i):
-        """updating the matrices due to boundary conditions
+        """Update transport right-hand side and boundary pins for step ``i``.
 
-        Arguments:
-            element {str} -- name of the element
-            i {int} -- number of the step
+        Args:
+            element (str): Name of the species.
+            i (int): Step index.
         """
         self._require_step_stage('update_matrices_due_to_bc')
         species = self.species[element]

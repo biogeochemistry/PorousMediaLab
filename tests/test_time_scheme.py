@@ -339,7 +339,7 @@ def test_t6_neumann_inlet_bound_is_strict(h, pivot):
 
 
 def test_t6_documented_neumann_bound_excludes_the_singular_case():
-    guide = Path(__file__).resolve().parents[1] / 'docs' / 'column-guide.md'
+    guide = Path(__file__).resolve().parents[1] / 'docs' / 'science' / 'discretization.md'
     assert '`2*abs(w)*dt/dx < 1`' in guide.read_text()
 
 

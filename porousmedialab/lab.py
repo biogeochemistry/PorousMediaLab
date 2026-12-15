@@ -460,37 +460,40 @@ class Lab:
                  negative_policy='clip', negative_tol=None, streaming=False,
                  reaction_backend='numpy', reaction_threads=1, units=None,
                  ph_coupling='operator_split'):
-        """ init function
+        """Initialize the base Lab model.
 
-        initialize the lab class
-
-        Arguments:
-            tend {float} -- end time of computation
-            dt {float} -- timestep
-
-        Keyword Arguments:
-            tstart {float} -- start time of computation (default: {0})
-            rtol {float} -- relative tolerance of the SciPy and
-                batched_stiff reaction solvers (default: {1e-3})
-            atol {float} -- absolute tolerance of the same solvers, in
-                concentration units (default: {1e-6})
-            scipy_method {str} -- solve_ivp method for scipy and the batched_stiff fallback:
-                'LSODA' (default), 'BDF', 'Radau', 'RK45', 'RK23' or
-                'DOP853'. 'scipy_sequential' supports 'LSODA' only.
-            ode_max_substeps {int} -- attempts per node and batched reaction call
+        Args:
+            tend (float): End time of computation.
+            dt (float): Timestep, or nominal width in streaming mode.
+            tstart (float): Start time of computation (default: 0).
+            rtol (float): Relative tolerance of the SciPy and
+                ``batched_stiff`` reaction solvers (default: 1e-3).
+            atol (float): Absolute tolerance of the same solvers, in
+                concentration units (default: 1e-6).
+            scipy_method (str): ``solve_ivp`` method for ``'scipy'`` and the
+                ``'batched_stiff'`` fallback: ``'LSODA'`` (default), ``'BDF'``,
+                ``'Radau'``, ``'RK45'``, ``'RK23'``, or ``'DOP853'``.
+                ``'scipy_sequential'`` supports ``'LSODA'`` only.
+            ode_max_substeps (int): Attempts per node and batched reaction call
                 (default: 4096).
-            non_negative_rates {bool} -- True (default) sets negative rate
-                values to zero. False keeps them, for reversible kinetics.
-            negative_policy {str} -- 'clip' (default), 'raise', or 'allow'
-                for species with no explicit policy or signed alias.
-            negative_tol {float or None} -- absolute tolerance in concentration
-                units. None uses the solver tolerances and the species scale.
-            ph_coupling {str} -- 'operator_split' (default) or 'implicit'
+            non_negative_rates (bool): ``True`` (default) sets negative rate
+                values to zero. ``False`` keeps them, for reversible kinetics.
+            negative_policy (str): ``'clip'`` (default), ``'raise'``, or
+                ``'allow'`` for species with no explicit policy or signed
+                alias.
+            negative_tol (float or None): Absolute tolerance in concentration
+                units. ``None`` uses the solver tolerances and species scale.
+            streaming (bool): Keep a two-slot rolling window for caller-driven
+                ``step(dt)`` calls (default: ``False``).
+            reaction_backend (str): ``'numpy'`` (default) or ``'compiled'``
+                for ``'batched_stiff'``.
+            reaction_threads (int): Compiled reaction threads (default: 1).
+            units (Mapping or None): Declared units, for example
+                ``dict(time='yr', concentration='mmol/L')``. Used in plot
+                labels, numerical reports, and saved files.
+            ph_coupling (str): ``'operator_split'`` (default) or ``'implicit'``
                 charge balance during batched stiff reactions. Implicit mode
                 requires total-form acids or read-only ions.
-            units {mapping or None} -- declared units, for example
-                dict(time='yr', concentration='mmol/L'). Used in plot labels,
-                numerical reports and saved files.
         """
         declared = _units_module.declare(units, self._UNIT_KEYS, type(self).__name__)
         if not isinstance(ph_coupling, str) or ph_coupling not in ('operator_split', 'implicit'):
@@ -1315,14 +1318,15 @@ class Lab:
         infinite recursion (e.g. during copy/unpickle, which probe
         ``__deepcopy__``/``__getstate__`` before ``__init__`` runs).
 
-        Arguments:
-            attr {str} -- name of the species
+        Args:
+            attr (str): Name of the species or diagnostic.
 
         Returns:
-            DotDict -- DotDict of the requested species
+            DotDict: Record for the requested species or diagnostic.
 
         Raises:
-            AttributeError: if ``attr`` is not a registered species.
+            AttributeError: If ``attr`` is not a registered species or
+                diagnostic.
         """
         if attr.startswith('_') or 'species' not in self.__dict__:
             raise AttributeError(attr)
@@ -1759,11 +1763,11 @@ class Lab:
                                          time=time, dx_max=dx_max, dt_max=dt_max)
 
     def solve(self, verbose=True):
-        """ solves coupled PDEs
+        """Solve the coupled model equations across all time steps.
 
-        Keyword Arguments:
-            verbose {bool} -- if true verbose output (default: {True})
-            with estimation of computational time etc.
+        Args:
+            verbose (bool): If ``True`` (default), print progress and
+                estimated runtime.
         """
 
         self._require_history("solve")
@@ -1790,13 +1794,10 @@ class Lab:
             self.profiles.pop('TIME', None)
 
     def estimate_time_of_computation(self, i):
-        """ function estimates time required for computation
+        """Estimate total wall time from the first 100 time steps.
 
-        uses first hundread of steps to estimate approximate
-        time for computation of all steps
-
-        Arguments:
-            i {int} -- index of time
+        Args:
+            i (int): Current time-step index.
         """
 
         if i == 1:
@@ -2327,10 +2328,10 @@ class Lab:
                     raise ValueError(f"Expression name {name!r} is reserved for acid-base diagnostics.")
 
     def acid_base_equilibrium_solve(self, i):
-        """solves acid-base equilibrium equations
+        """Solve acid-base equilibrium equations at time step ``i``.
 
-        Arguments:
-            i {int} -- step in time
+        Args:
+            i (int): Time-step index.
         """
 
         self._require_step_stage('acid_base_equilibrium_solve')
@@ -2963,12 +2964,12 @@ class Lab:
         self._acid_base_ready = self._has_acid_base()
 
     def change_concentration_profile(self, element, i, new_profile):
-        """change concentration in profile vectors
+        """Replace a species concentration profile at time step ``i``.
 
-        Arguments:
-            element {str} -- name of the element
-            i {int} -- step in time
-            new_profile {np.array} -- vector of new concetrations
+        Args:
+            element (str): Name of the species.
+            i (int): Time-step index.
+            new_profile (numpy.ndarray): Vector of new concentrations.
         """
 
         self._require_history("change_concentration_profile")
@@ -3036,10 +3037,10 @@ class Lab:
             self._refresh_transport_after_reaction(element, i)
 
     def reactions_integrate_scipy(self, i):
-        """integrates ODE of reactions
+        """Integrate reaction ODEs sequentially across nodes with SciPy.
 
-        Arguments:
-            i {int} -- step in time
+        Args:
+            i (int): Time-step index.
         """
 
         self._require_step_stage('reactions_integrate_scipy')
@@ -3086,8 +3087,8 @@ class Lab:
         multi-point columns LSODA uses the bandwidth ``S - 1``, and BDF and
         Radau use the block sparsity pattern.
 
-        Arguments:
-            i: step in time
+        Args:
+            i (int): Time-step index.
         """
         self._require_step_stage('reactions_integrate_vectorized')
         dydt = self._legacy_reaction_function('dydt_vectorized', self._compile_vectorized_function)

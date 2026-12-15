@@ -15,16 +15,17 @@ def filter_nan(s, o):
 
 
 def percentage_deviation(s, o):
-    """
-    Mean absolute percentage deviation (100 times the mean relative error).
-    input:
-        s: simulated
-        o: observed
-    output:
-        percent deviation
+    """Mean absolute percentage deviation (100 times the mean relative error).
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+
+    Returns:
+        float: Mean absolute percentage deviation.
 
     Raises:
-        ValueError: if no valid observations remain or any observed value is zero
+        ValueError: If no valid observations remain or any observed value is zero.
     """
     s, o = filter_nan(s, o)
     if not o.size:
@@ -35,16 +36,17 @@ def percentage_deviation(s, o):
 
 
 def pc_bias(s, o):
-    """
-    Percent Bias
-    input:
-        s: simulated
-        o: observed
-    output:
-        pc_bias: percent bias
+    """Compute percent bias between simulated and observed values.
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+
+    Returns:
+        float: Percent bias.
 
     Raises:
-        ValueError: if sum of observed values is zero
+        ValueError: If the sum of observed values is zero.
     """
     s, o = filter_nan(s, o)
     sum_o = np.sum(o)
@@ -54,16 +56,17 @@ def pc_bias(s, o):
 
 
 def apb(s, o):
-    """
-    Absolute Percent Bias
-    input:
-        s: simulated
-        o: observed
-    output:
-        apb_bias: absolute percent bias
+    """Compute absolute percent bias between simulated and observed values.
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+
+    Returns:
+        float: Absolute percent bias.
 
     Raises:
-        ValueError: if the sum of observed magnitudes is zero
+        ValueError: If the sum of observed magnitudes is zero.
     """
     s, o = filter_nan(s, o)
     sum_o = np.sum(np.abs(o))
@@ -73,29 +76,31 @@ def apb(s, o):
 
 
 def rmse(s, o):
-    """
-    Root Mean Squared Error
-    input:
-        s: simulated
-        o: observed
-    output:
-        rmse: root mean squared error
+    """Compute root mean squared error.
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+
+    Returns:
+        float: Root mean squared error.
     """
     s, o = filter_nan(s, o)
     return np.sqrt(np.mean((s - o)**2))
 
 
 def norm_rmse(s, o):
-    """
-    Normalized to stanard deviation Root Mean Squared Error
-    input:
-        s: simulated
-        o: observed
-    output:
-        nrmse: normalized root mean squared error: RMSE / mean or SD
+    """Compute root mean squared error normalized by observed standard deviation.
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+
+    Returns:
+        float: Normalized root mean squared error (RMSE divided by observed SD).
 
     Raises:
-        ValueError: if observed values have zero standard deviation
+        ValueError: If observed values have zero standard deviation.
     """
     s, o = filter_nan(s, o)
     std_o = np.std(o)
@@ -105,42 +110,45 @@ def norm_rmse(s, o):
 
 
 def mae(s, o):
-    """
-    Mean Absolute Error
-    input:
-        s: simulated
-        o: observed
-    output:
-        maes: mean absolute error
+    """Compute mean absolute error.
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+
+    Returns:
+        float: Mean absolute error.
     """
     s, o = filter_nan(s, o)
     return np.mean(abs(s - o))
 
 
 def bias(s, o):
-    """
-    Bias
-    input:
-        s: simulated
-        o: observed
-    output:
-        bias: bias
+    """Compute mean signed bias (simulated minus observed).
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+
+    Returns:
+        float: Mean bias.
     """
     s, o = filter_nan(s, o)
     return np.mean(s - o)
 
 
 def NS(s, o):
-    """
-    Nash-Sutcliffe model efficiency coefficient
-    input:
-        s: simulated
-        o: observed
-    output:
-        ns: Nash Sutcliffe efficient coefficient
+    """Compute the Nash-Sutcliffe model efficiency coefficient.
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+
+    Returns:
+        float: Nash-Sutcliffe efficiency coefficient.
 
     Raises:
-        ValueError: if observed values have zero variance
+        ValueError: If observed values have zero variance.
     """
     s, o = filter_nan(s, o)
     denom = np.sum((o - np.mean(o))**2)
@@ -150,17 +158,18 @@ def NS(s, o):
 
 
 def likelihood(s, o, N=5):
-    """
-    Likelihood
-    input:
-        s: simulated
-        o: observed
-        N: scaling parameter (default 5)
-    output:
-        L: likelihood
+    """Compute exponential likelihood metric from squared residuals.
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+        N (float): Scaling parameter (default: 5).
+
+    Returns:
+        float: Likelihood value.
 
     Raises:
-        ValueError: if observed values have zero variance
+        ValueError: If observed values have zero variance.
     """
     s, o = filter_nan(s, o)
     denom = np.sum((o - np.mean(o))**2)
@@ -170,13 +179,14 @@ def likelihood(s, o, N=5):
 
 
 def correlation(s, o):
-    """
-    correlation coefficient
-    input:
-        s: simulated
-        o: observed
-    output:
-        corr: correlation coefficient
+    """Compute Pearson correlation coefficient.
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+
+    Returns:
+        float: Correlation coefficient, or ``nan`` when no valid pairs remain.
     """
     s, o = filter_nan(s, o)
     if s.size == 0:
@@ -188,16 +198,17 @@ def correlation(s, o):
 
 
 def index_agreement(s, o):
-    """
-    index of agreement
-    input:
-        s: simulated
-        o: observed
-    output:
-        ia: index of agreement
+    """Compute Willmott's index of agreement.
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+
+    Returns:
+        float: Index of agreement.
 
     Raises:
-        ValueError: if denominator is zero
+        ValueError: If the denominator is zero.
     """
     s, o = filter_nan(s, o)
     denom = np.sum((np.abs(s - np.mean(o)) + np.abs(o - np.mean(o)))**2)
@@ -208,29 +219,31 @@ def index_agreement(s, o):
 
 
 def squared_error(s, o):
-    """
-    squared error
-    input:
-        s: simulated
-        o: observed
-    output:
-        se: squared error
+    """Compute sum of squared errors.
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+
+    Returns:
+        float: Sum of squared errors.
     """
     s, o = filter_nan(s, o)
     return np.sum((s - o)**2)
 
 
 def coefficient_of_determination(s, o):
-    """
-    coefficient of determination (r-squared)
-    input:
-        s: simulated
-        o: observed
-    output:
-        r2: coefficient of determination
+    """Compute the coefficient of determination (R-squared).
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+
+    Returns:
+        float: Coefficient of determination.
 
     Raises:
-        ValueError: if observed values have zero variance
+        ValueError: If observed values have zero variance.
     """
     s, o = filter_nan(s, o)
     ss_res = np.sum((s - o)**2)
@@ -241,16 +254,18 @@ def coefficient_of_determination(s, o):
 
 
 def rsquared(s, o):
-    """
-    coefficient of determination (r-squared)
+    """Compute the coefficient of determination (R-squared).
 
-    Backward-compatible alias for coefficient_of_determination. Previously backed
-    by sklearn's r2_score; scikit-learn was dropped as a dependency since the two
-    are mathematically identical for well-conditioned inputs.
-    input:
-        s: simulated
-        o: observed
-    output:
-        r2: coefficient of determination
+    Backward-compatible alias for :func:`coefficient_of_determination`.
+    Previously backed by ``sklearn.metrics.r2_score``; scikit-learn was dropped
+    as a dependency since the two are mathematically identical for
+    well-conditioned inputs.
+
+    Args:
+        s (array-like): Simulated values.
+        o (array-like): Observed values.
+
+    Returns:
+        float: Coefficient of determination.
     """
     return coefficient_of_determination(s, o)
