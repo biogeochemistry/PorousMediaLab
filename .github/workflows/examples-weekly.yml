@@ -1,0 +1,72 @@
+name: Examples (weekly, full mode)
+
+# Runs every gallery example in full mode against the newest dependency releases,
+# with and without the [fast] extra. Informational only: no branch protection,
+# release or deployment depends on it, and publish.yml does not reference it.
+on:
+  schedule:
+    - cron: "0 4 * * 1"  # Mondays 04:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: examples-weekly
+  cancel-in-progress: false
+
+jobs:
+  gallery:
+    name: gallery (${{ matrix.extras }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        extras: ["export", "fast,export"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install package and docs dependencies
+        run: pip install -e ".[${{ matrix.extras }}]" -r docs/requirements.txt
+
+      - name: Record versions
+        run: python -c "import importlib.util as u, numpy, scipy, matplotlib, porousmedialab as p; print(p.__version__, numpy.__version__, scipy.__version__, matplotlib.__version__, 'numba' if u.find_spec('numba') else 'no numba')"
+
+      - name: Build documentation with the full gallery
+        timeout-minutes: 20
+        env:
+          MPLBACKEND: Agg
+          PML_BUILD_GALLERY: "1"
+          PML_EXAMPLE_MODE: full
+        run: sphinx-build -W --keep-going -b html -d docs/_build/doctrees docs docs/_build/html
+
+      - name: Timing table and budget
+        if: ${{ !cancelled() }}
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, sys
+          budget = 180.0
+          scripts = {p.stem for p in pathlib.Path("examples/gallery").rglob("plot_*.py")}
+          costs = {p.name.removesuffix(".cost.json"): json.loads(p.read_text())["time"]
+                   for p in pathlib.Path("docs/gallery").rglob("plot_*.cost.json")}
+          lines = [f"### Gallery, full mode, extras [{os.environ['EXTRAS']}]", "",
+                   "| Example | Time, s |", "| --- | ---: |"]
+          lines += [f"| {name} | {costs[name]:.1f} |" for name in sorted(costs)]
+          lines += [f"| total | {sum(costs.values()):.1f} |", ""]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          missing = sorted(scripts - set(costs))
+          slow = sorted(name for name, t in costs.items() if t > budget)
+          if missing or slow:
+              sys.exit(f"not executed: {missing}; over {budget:.0f} s: {slow}")
+          PY
+        env:
+          EXTRAS: ${{ matrix.extras }}

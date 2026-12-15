@@ -71,7 +71,7 @@ sphinx_gallery_conf = {
     "gallery_dirs": ["gallery"],
     "subsection_order": [
         f"{_gallery_src}/{name}"
-        for name in ("column", "flow", "calibration", "verification")
+        for name in ("column", "batch", "flow", "calibration", "verification")
     ],
     "within_subsection_order": "FileNameSortKey",
     "filename_pattern": re.escape(os.sep) + "plot_",

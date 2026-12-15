@@ -15,6 +15,7 @@
 # Virtual environments
 .venv/
 venv/
+.venv-docs/
 
 # Sphinx documentation build and generated artifacts
 docs/_build/
