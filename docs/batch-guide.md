@@ -436,6 +436,12 @@ stage matrix has a finite maximum absolute row sum,
 The first compiled call per reaction topology can take tens of seconds, and
 the result is cached on disk.
 
+Set `reaction_threads` above 1 to parallelize across nodes in operator-split
+runs. The serial dispatcher leaves Numba's thread pool uninitialized. Use the
+`spawn` or `forkserver` multiprocessing start method if the parent has used a
+threaded dispatcher or may be compiling a reaction kernel; `fork` requires a
+quiescent parent with no concurrent Numba compilation.
+
 ## Accessing Results
 
 Results are stored in species dictionaries:
@@ -626,6 +632,32 @@ After a run has started, `set_acid_base_constants()` refreshes pH and
 reaction bindings for the current profiles while preserving stored history.
 Pass pKa updates by total name, for example
 `batch.set_acid_base_constants(pKa={'DIC': [6.3, 10.2]})`.
+
+### Implicit pH coupling
+
+Pass `ph_coupling='implicit'` with `ode_method='batched_stiff'` on a
+`Batch`, `Column`, or `Column.from_grid()` when pH-dependent reactions
+turn over enough protons in one step to change the buffer appreciably.
+The NumPy and compiled engines solve charge balance at every reaction
+evaluation and differentiate through that equilibrium. Each evaluation
+costs more. The default `ph_coupling='operator_split'` holds pH and
+speciation fixed during each reaction stage.
+
+Implicit coupling requires at least one charged component, a total-form acid
+(`total=`) or read-only ion (`read_only=True`, including a background charge
+tracer). Use only non-redistributing acid-base components and keep the net
+reaction term for `pH` zero. Rates can read `pH`, registered water diagnostics
+and generated speciated concentrations. Temperature-dependent pKa and pKw can
+still be updated with `set_constants()`.
+
+In operator-split runs, implicit pH coupling operates within the reaction
+stage: transport and reactions still advance in separate stages, so the outer
+step size and diffusivity refresh schedule can affect the position of a shallow
+mineral front. For simultaneous transport, reactions, and implicit pH in 1D
+columns, use `coupling='monolithic'`. In the Storefjorden sediment case,
+implicit coupling removed the daily pH oscillation, while siderite
+precipitation with limited iron buffering could still produce a shallow high-pH
+plateau. The acceptance checks use cycle detection and conservation.
 
 ## Complete Example
 

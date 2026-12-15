@@ -1,12 +1,13 @@
 [tool.poetry]
 name = "porousmedialab"
 version = "4.30.0"
-description = "Toolbox for batch and 1D reactive transport modeling in porous media aimed on easiness of use for the user without computational background"
+description = "Batch and 1D reactive transport modelling in porous media: sediments, soils and aquifers"
 authors = ["Igor Markelov <is.markelov@gmail.com>"]
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/biogeochemistry/PorousMediaLab"
-keywords = ["modeling", "reactive", "transport", "diffusion", "advection"]
+documentation = "https://biogeochemistry.github.io/PorousMediaLab/"
+keywords = ["reactive transport", "early diagenesis", "sediment", "biogeochemistry", "porous media", "pH"]
 packages = [{include = "porousmedialab"}]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -21,6 +22,10 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Physics",
     "Topic :: Scientific/Engineering :: Chemistry",
 ]
+
+[tool.poetry.urls]
+Changelog = "https://github.com/biogeochemistry/PorousMediaLab/blob/master/CHANGELOG.md"
+Issues = "https://github.com/biogeochemistry/PorousMediaLab/issues"
 
 [tool.poetry.dependencies]
 python = "^3.10"
