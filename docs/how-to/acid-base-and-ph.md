@@ -109,3 +109,5 @@ Requirements and behavior:
 - Temperature-dependent `pKa` and `pKw` can still be updated between steps with `set_constants()`.
 - In operator-split runs (`coupling='operator_split'`), implicit pH coupling operates within the reaction stage: transport and reactions still advance in separate stages, so the outer step size and diffusivity refresh schedule can affect the position of a shallow mineral front. For simultaneous transport, reactions, and implicit pH in 1D columns, combine `ph_coupling='implicit'` with `coupling='monolithic'` (see {doc}`monolithic-and-reservoir`).
 - In the Storefjorden sediment benchmark, implicit coupling removed the daily pH oscillation, while siderite precipitation with limited iron buffering could still produce a shallow high-pH plateau; acceptance checks verify both cycle suppression and conservation.
+
+See also {ref}`sphx_glr_gallery_column_plot_carbonate_ph_implicit.py` for an executed monolithic implicit-pH sediment column with calcite dissolution.

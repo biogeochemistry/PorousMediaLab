@@ -25,3 +25,5 @@ When building a new biogeochemical model:
 3. **Grid refinement:** Halve `dx` (or reduce `dx_min` and `growth` in `stretched_grid`) and confirm that boundary fluxes and profile peaks converge within your scientific tolerance.
 4. **Time-step and splitting convergence:** Compare `dt` and `dt / 2` (and, where steep boundary layers exist, compare `coupling='operator_split'` against `coupling='monolithic'`) to quantify operator-splitting error.
 5. **Solver cross-check:** For stiff kinetics, compare `ode_method='batched_stiff'` against `ode_method='scipy'` with `scipy_method='BDF'` or `'Radau'` at tightened `rtol=1e-6, atol=1e-10`.
+
+See {ref}`sphx_glr_gallery_verification_plot_analytical_benchmarks.py` for an executed grid and time-step convergence study.

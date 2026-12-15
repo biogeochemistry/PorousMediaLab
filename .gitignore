@@ -19,4 +19,5 @@ venv/
 # Sphinx documentation build and generated artifacts
 docs/_build/
 docs/gallery/
+docs/sg_execution_times.rst
 docs/reference/api/generated/

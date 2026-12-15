@@ -8,135 +8,67 @@ light and dark 3-panel PNGs without mutating global Matplotlib rcParams.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
+import os
+import runpy
 from pathlib import Path
 
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 
-from porousmedialab import Column, NoFlux, Reservoir, TotalFlux, stretched_grid
-from porousmedialab.kinetics import inhibition, monod
-
 DEFAULT_OUT_DIR = Path(__file__).resolve().parents[1] / "_static" / "readme"
+# Contract with examples/gallery/column/plot_monolithic_reservoir_swi.py:
+# its full-mode run and module-level ``col`` and ``rec`` are the hero model.
+FLAGSHIP = (
+    Path(__file__).resolve().parents[2]
+    / "examples"
+    / "gallery"
+    / "column"
+    / "plot_monolithic_reservoir_swi.py"
+)
 
 
-def build_and_run():
-    """Run a 41-node monolithic sediment column under finite reservoirs."""
-    x = stretched_grid(15.0, 0.08, 0.9, 1.12, uniform_depth=0.8)
-    tend = 90.0
-    dt = 2.0
-    n_steps = int(round(tend / dt))
+def build_and_run(flagship: Path = FLAGSHIP):
+    """Run the monolithic reservoir gallery example in full mode."""
+    previous = os.environ.get("PML_EXAMPLE_MODE")
+    os.environ["PML_EXAMPLE_MODE"] = "full"
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            ns = runpy.run_path(
+                str(flagship), run_name="__pml_readme_figures__"
+            )
+    finally:
+        plt.close("all")
+        if previous is None:
+            os.environ.pop("PML_EXAMPLE_MODE", None)
+        else:
+            os.environ["PML_EXAMPLE_MODE"] = previous
 
-    col = Column.from_grid(
-        x,
-        tend=tend,
-        dt=dt,
-        w=5.5e-4,
-        porosity=lambda z: 0.75 + 0.15 * np.exp(-0.25 * z),
-        streaming=True,
-        ode_method="batched_stiff",
-        coupling="monolithic",
-        reaction_backend="numpy",
-        rtol=1e-5,
-        atol=1e-9,
-        units=dict(length="cm", time="d", concentration="mmol/L"),
-    )
-    col.add_species(
-        "O2",
-        D=1.01,
-        init_conc=0.28 * np.exp(-x / 1.5),
-        phase="aqueous",
-        top=Reservoir(height=60.0, conc=0.28, source=0.0),
-        bottom=NoFlux(),
-    )
-    col.add_species(
-        "NO3",
-        D=0.96,
-        init_conc=0.12 * np.exp(-x / 3.0),
-        phase="aqueous",
-        top=Reservoir(height=60.0, conc=0.12, source=0.0),
-        bottom=NoFlux(),
-    )
-    col.add_species(
-        "SO4",
-        D=0.52,
-        init_conc=1.20 + 0.30 * np.exp(-x / 5.0),
-        phase="aqueous",
-        top=Reservoir(height=60.0, conc=1.50, source=0.0),
-        bottom=NoFlux(),
-    )
-    col.add_species(
-        "OM",
-        D=0.041,
-        init_conc=18.0,
-        phase="solid",
-        top=TotalFlux(0.40),
-        bottom=NoFlux(),
-    )
-
-    col.constants.update(k=0.0045, Km_O2=0.02, Km_NO3=0.01, Km_SO4=0.15)
-    col.add_reaction(
-        "aerobic",
-        "OM + O2 ->",
-        "k * OM * " + monod("O2", "Km_O2"),
-        per="solid",
-    )
-    col.add_reaction(
-        "denit",
-        "OM + 4/5 NO3 ->",
-        "k * OM * " + monod("NO3", "Km_NO3") + " * " + inhibition("O2", "Km_O2"),
-        per="solid",
-    )
-    col.add_reaction(
-        "sulfate",
-        "OM + 1/2 SO4 ->",
-        "0.5 * k * OM * "
-        + monod("SO4", "Km_SO4")
-        + " * "
-        + inhibition("NO3", "Km_NO3")
-        + " * "
-        + inhibition("O2", "Km_O2"),
-        per="solid",
-    )
-
-    times = np.zeros(n_steps + 1)
-    o2_hist = np.zeros((col.N, n_steps + 1))
-    o2_hist[:, 0] = col.profiles["O2"]
-
-    res_o2 = np.zeros(n_steps + 1)
-    res_o2[0] = 0.28
-    res_no3 = np.zeros(n_steps + 1)
-    res_no3[0] = 0.12
-    swi_o2_uptake = np.zeros(n_steps)
-    t_mid = np.zeros(n_steps)
-
-    for idx in range(n_steps):
-        rep = col.step(dt)
-        times[idx + 1] = rep.t1
-        o2_hist[:, idx + 1] = col.profiles["O2"]
-        res_o2[idx + 1] = rep.reservoir_top["O2"]
-        res_no3[idx + 1] = rep.reservoir_top["NO3"]
-        # StepReport.top_flux is positive outward; negate for uptake into sediment.
-        swi_o2_uptake[idx] = -rep.top_flux["O2"] / rep.dt
-        t_mid[idx] = 0.5 * (rep.t0 + rep.t1)
-
-    mb = col.mass_balance()
-    if not mb.closes(1e-10):
-        raise RuntimeError(f"Hero model mass balance failed to close:\n{mb}")
-
+    col, rec = ns["col"], ns["rec"]
+    t0 = rec.ledger("t0")
+    t1 = rec.ledger("t1")
+    dt = rec.ledger("dt")
+    o2 = rec.concentration("O2")
+    no3 = rec.concentration("NO3")
     return {
         "x": col.x.copy(),
-        "times": times,
-        "t_mid": t_mid,
-        "o2_hist": o2_hist,
+        "times": rec.time,
+        "t_mid": 0.5 * (t0 + t1),
+        "o2_hist": o2,
         "final_o2": col.profiles["O2"].copy(),
         "final_no3": col.profiles["NO3"].copy(),
         "final_so4": col.profiles["SO4"].copy(),
-        "res_o2": res_o2,
-        "res_no3": res_no3,
-        "swi_o2_uptake": swi_o2_uptake,
+        "res_o2": np.concatenate(
+            ([o2[0, 0]], rec.ledger("reservoir_top", "O2"))
+        ),
+        "res_no3": np.concatenate(
+            ([no3[0, 0]], rec.ledger("reservoir_top", "NO3"))
+        ),
+        "swi_o2_uptake": -rec.ledger("top_flux", "O2") / dt,
         "n_nodes": col.N,
-        "n_steps": n_steps,
+        "n_steps": int(rec.ledger("step_index")[-1]),
     }
 
 

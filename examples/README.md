@@ -1,6 +1,16 @@
 # PorousMediaLab Examples
 
-This directory contains Jupyter notebooks demonstrating batch reactors, 1D reactive transport columns, acid-base equilibria, parameter calibration, and analytical benchmarks.
+This directory contains executable Sphinx-Gallery scripts and Jupyter notebooks demonstrating batch reactors, 1D reactive transport columns, acid-base equilibria, unsaturated flow, parameter calibration, and analytical benchmarks.
+
+## Example gallery
+
+| Example | Rendered page | Script | API shown |
+| --- | --- | --- | --- |
+| Sediment under a finite bottom-water reservoir | [HTML](https://biogeochemistry.github.io/PorousMediaLab/gallery/column/plot_monolithic_reservoir_swi.html) | [plot_monolithic_reservoir_swi.py](gallery/column/plot_monolithic_reservoir_swi.py) | `Column.from_grid`, `coupling="monolithic"`, `Reservoir`, `Recorder`, `plot` |
+| Pore-water pH and calcite dissolution in a lake sediment | [HTML](https://biogeochemistry.github.io/PorousMediaLab/gallery/column/plot_carbonate_ph_implicit.html) | [plot_carbonate_ph_implicit.py](gallery/column/plot_carbonate_ph_implicit.py) | `coupling="monolithic"`, `ph_coupling="implicit"`, `add_acid`, `Recorder`, `plot.panel` |
+| Infiltration into an unsaturated soil and a solute tracer | [HTML](https://biogeochemistry.github.io/PorousMediaLab/gallery/flow/plot_richards_infiltration.html) | [plot_richards_infiltration.py](gallery/flow/plot_richards_infiltration.py) | `RichardsModel`, `vg.SiltLoamGE3`, `to_column`, `set_water_flow`, `plot` |
+| Calibrating a rate constant on Roden (2008) incubation data | [HTML](https://biogeochemistry.github.io/PorousMediaLab/gallery/calibration/plot_roden_calibration.html) | [plot_roden_calibration.py](gallery/calibration/plot_roden_calibration.py) | `Batch`, `Calibrator`, `uncertainty`, `sensitivity`, `plot_final_results` |
+| Verification against analytical solutions | [HTML](https://biogeochemistry.github.io/PorousMediaLab/gallery/verification/plot_analytical_benchmarks.html) | [plot_analytical_benchmarks.py](gallery/verification/plot_analytical_benchmarks.py) | `ogata_banks`, `transport_equation_plot`, `reaction_equation_plot`, `Column`, `Batch` |
 
 ## Running the notebooks
 
@@ -18,7 +28,7 @@ pip install porousmedialab jupyter
 jupyter lab examples/
 ```
 
-## Notebook inventory
+## Legacy notebooks
 
 | Notebook | Topic | API shown | Notes |
 | --- | --- | --- | --- |
