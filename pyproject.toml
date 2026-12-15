@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "porousmedialab"
-version = "4.31.0"
+version = "4.32.0"
 description = "Batch and 1D reactive transport modelling in porous media: sediments, soils and aquifers"
 authors = ["Igor Markelov <is.markelov@gmail.com>"]
 license = "MIT"

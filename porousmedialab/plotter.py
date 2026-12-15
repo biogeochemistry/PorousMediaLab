@@ -1,3 +1,11 @@
+"""Legacy pyplot-based plotting helpers for Batch and Column models.
+
+When an explicit ``ax`` is passed to a single-figure legacy helper, that
+Axes is made current via ``plt.sca(ax)`` because legacy bodies draw through
+the pyplot state machine. For pure Axes-level plotting without global pyplot
+state, use :mod:`porousmedialab.plot`.
+"""
+
 import math
 import numpy as np
 import matplotlib.pyplot as plt
@@ -5,33 +13,69 @@ from porousmedialab.phcalc import Acid
 import seaborn as sns
 from matplotlib.colors import ListedColormap
 
-from porousmedialab.units import per
+from porousmedialab._plotutil import (  # noqa: F401
+    _concentration_unit,
+    _default_sample_indices,
+    _label,
+    _nearest_grid_index,
+    _rate_unit,
+    _unit,
+)
 
 
-def _label(base, unit, legacy):
-    """Return 'base, unit' for a declared unit, else the label used before units existed."""
-    return legacy if unit is None else f'{base}, {unit}'
+_STREAMING_HINT = (
+    ". Streaming models keep only the current profile: record the run with "
+    "porousmedialab.Recorder and plot it with porousmedialab.plot"
+)
 
 
-def _unit(lab, key, factor=1):
-    """Declared unit of an axis, or None when undeclared or rescaled by factor."""
-    return (getattr(lab, 'units', None) or {}).get(key) if factor == 1 else None
+def _require_history(lab, operation):
+    if getattr(lab, 'streaming', False):
+        raise RuntimeError(f"{operation}() requires streaming=False{_STREAMING_HINT}")
 
 
-def _concentration_unit(lab, element=None):
-    elements = element if isinstance(element, (list, tuple)) else (element,)
-    if any(name in ('Temperature', 'pH') for name in elements):
-        return None
-    return _unit(lab, 'concentration')
+def _reject_ax(kwargs, function):
+    if 'ax' in kwargs:
+        raise TypeError(f"{function}() draws one figure per item and does not accept ax")
 
 
-def _rate_unit(lab, element=None, factor=1):
-    return per(_concentration_unit(lab, element), _unit(lab, 'time', factor))
+def _series(lab, name):
+    """Stored (N, T) concentration of a species or an acid-base diagnostic."""
+    if name in lab.species:
+        return lab.species[name]['concentration']
+    diagnostics = vars(lab).get('diagnostics', {})
+    if name in diagnostics:
+        return diagnostics[name]['concentration']
+    raise KeyError(name)
 
 
-def custom_plot(lab, x, y, ttl='', y_lbl='', x_lbl=''):
-    plt.figure()
-    ax = plt.subplot(111)
+def _profile(lab, name):
+    """Current profile of a species, or the last stored column of a diagnostic."""
+    if name in lab.profiles:
+        return lab.profiles[name]
+    return _series(lab, name)[:, -1]
+
+
+def _target(ax):
+    """Open a new figure when ax is None, else make ax current; return the Axes."""
+    if ax is None:
+        plt.figure()
+        return plt.subplot(111)
+    plt.sca(ax)
+    return ax
+
+
+def _default_legacy_samples(grid):
+    lower = math.nextafter(grid[0], -math.inf)
+    upper = math.nextafter(grid[-1], math.inf)
+    legacy = (0, 1, 2, 3, 4)
+    if all(lower <= value <= upper for value in legacy):
+        return [(value, str(value)) for value in legacy]
+    return [(grid[i], format(grid[i], '.4g')) for i in _default_sample_indices(grid.size)]
+
+
+def custom_plot(lab, x, y, ttl='', y_lbl='', x_lbl='', *, ax=None):
+    ax = _target(ax)
     plt.plot(x, y, lw=3)
     plt.title(ttl)
     plt.xlim(x[0], x[-1])
@@ -42,28 +86,43 @@ def custom_plot(lab, x, y, ttl='', y_lbl='', x_lbl=''):
 
 
 def plot_batch_rates(batch, *args, **kwargs):
+    _require_history(batch, 'plot_batch_rates')
+    _reject_ax(kwargs, 'plot_batch_rates')
+    axes = []
     for rate in sorted(batch.estimated_rates):
         plt.figure()
-        plot_batch_rate(batch, rate, *args, **kwargs)
+        axes.append(plot_batch_rate(batch, rate, *args, **kwargs))
+    return axes
 
 
-def plot_batch_rate(batch, rate, time_factor=1, idx=0):
+def plot_batch_rate(batch, rate, time_factor=1, idx=0, *, ax=None):
+    _require_history(batch, 'plot_batch_rate')
+    if ax is not None:
+        plt.sca(ax)
     plt.plot(batch.time * time_factor,
              batch.estimated_rates[rate][idx] / time_factor, label=rate, lw=3)
     plt.ylabel(_label('Rate', _rate_unit(batch, factor=time_factor), r'Rate, $[\Delta C/\Delta T]$'))
     plt.xlabel(_label('Time', _unit(batch, 'time', time_factor), 'Time, [T]'))
     plt.legend(frameon=1)
     plt.grid(linestyle='-', linewidth=0.2)
+    return plt.gca()
 
 
 def plot_batch_deltas(batch, *args, **kwargs):
+    _require_history(batch, 'plot_batch_deltas')
+    _reject_ax(kwargs, 'plot_batch_deltas')
+    axes = []
     for element in sorted(batch.species):
         plt.figure()
-        plot_batch_delta(batch, element, *args, **kwargs)
+        axes.append(plot_batch_delta(batch, element, *args, **kwargs))
+    return axes
 
 
 def _species_deltas(lab, element, selection=slice(None)):
     # Interval deltas use the timestamp at the end of each step.
+    if element not in lab.species:
+        concentration = _series(lab, element)
+        return ((concentration[:, 1:] - concentration[:, :-1]) / lab.dt)[:, selection]
     species = lab.species[element]
     rates = species['rates']
     width = rates.shape[1]
@@ -79,8 +138,11 @@ def _species_deltas(lab, element, selection=slice(None)):
                      f"Expected {size - 1} or {size}.")
 
 
-def plot_batch_delta(batch, element, time_factor=1, idx=0):
+def plot_batch_delta(batch, element, time_factor=1, idx=0, *, ax=None):
+    _require_history(batch, 'plot_batch_delta')
     deltas = _species_deltas(batch, element)
+    if ax is not None:
+        plt.sca(ax)
     plt.plot(batch.time[1:] * time_factor, deltas[idx] / time_factor,
              label=element, lw=3)
     plt.ylabel(_label('Rate of change', _rate_unit(batch, element, time_factor),
@@ -88,52 +150,79 @@ def plot_batch_delta(batch, element, time_factor=1, idx=0):
     plt.xlabel(_label('Time', _unit(batch, 'time', time_factor), 'Time, [T]'))
     plt.legend(frameon=1)
     plt.grid(linestyle='-', linewidth=0.2)
+    return plt.gca()
 
 
-def saturation_index_countour(lab, elem1, elem2, Ks, labels=False):
-    plt.figure()
-    plt.title('Saturation index %s%s' % (elem1, elem2))
+def saturation_index_countour(lab, elem1, elem2, Ks, labels=False, *, ax=None):
+    _require_history(lab, 'saturation_index_contour')
     resolution = 100
     n = math.ceil(lab.time.size / resolution)
-    plt.xlabel(_label('Time', _unit(lab, 'time'), 'Time'))
-    z = np.log10((lab.species[elem1]['concentration'][:, ::n] + 1e-8) * (
-        lab.species[elem2]['concentration'][:, ::n] + 1e-8) / lab.constants[Ks])
+    z = np.log10((_series(lab, elem1)[:, ::n] + 1e-8) * (
+        _series(lab, elem2)[:, ::n] + 1e-8) / lab.constants[Ks])
     lim = np.max(abs(z))
     lim = np.linspace(-lim - 0.1, +lim + 0.1, 51)
     X, Y = np.meshgrid(lab.time[::n], -lab.x)
+    ax = _target(ax)
+    plt.title('Saturation index %s%s' % (elem1, elem2))
+    plt.xlabel(_label('Time', _unit(lab, 'time'), 'Time'))
     CS = plt.contourf(X, Y, z, 20, cmap=ListedColormap(sns.color_palette(
         "RdBu_r", 101)), origin='lower', levels=lim, extend='both')
     if labels:
         plt.clabel(CS, inline=1, fontsize=10, colors='w')
     cbar = plt.colorbar(CS)
     plt.ylabel(_label('Depth', _unit(lab, 'length'), 'Depth'))
-    ax = plt.gca()
     ax.ticklabel_format(useOffset=False)
     cbar.ax.set_ylabel('Saturation index %s%s' % (elem1, elem2))
     return ax
 
 
+saturation_index_contour = saturation_index_countour
+
+
+def _species_fraction(lab, component, name, idx, total):
+    record = lab.species[name]
+    if 'alpha' in record:
+        return record['alpha'][idx]
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return record['concentration'][idx] / total
+
+
 def plot_fractions(lab, idx=0):
+    """Plot acid-base speciation fractions over time at cell or node index ``idx``."""
+    _require_history(lab, 'plot_fractions')
+    axes = []
     for component in lab.acid_base_components:
-        if isinstance(component['pH_object'], Acid):
-            plt.figure()
-            for name in component.get('diagnostics', ()):
-                plt.plot(lab.time, lab.diagnostics[name]['alpha'][idx], label=name)
-            for name in component['species']:
-                plt.plot(lab.time, lab.species[name]['alpha'][idx], label=name)
-            plt.ylabel('Fraction')
-            plt.xlabel(_label('Time', _unit(lab, 'time'), 'Time'))
-            plt.legend(frameon=1)
-            plt.grid(linestyle='-', linewidth=0.2)
+        if not isinstance(component['pH_object'], Acid):
+            continue
+        plt.figure()
+        for name in component.get('diagnostics', ()):
+            plt.plot(lab.time, lab.diagnostics[name]['alpha'][idx], label=name)
+        sp_names = component['species']
+        total = None
+        if sp_names and any('alpha' not in lab.species[name] for name in sp_names):
+            total = sum(lab.species[name]['concentration'][idx] for name in sp_names)
+        for name in sp_names:
+            plt.plot(lab.time, _species_fraction(lab, component, name, idx, total), label=name)
+        plt.ylabel('Fraction')
+        plt.xlabel(_label('Time', _unit(lab, 'time'), 'Time'))
+        plt.legend(frameon=1)
+        plt.grid(linestyle='-', linewidth=0.2)
+        axes.append(plt.gca())
+    return axes
 
 
 def all_plot_depth_index(lab, *args, **kwargs):
+    _require_history(lab, 'all_plot_depth_index')
+    _reject_ax(kwargs, 'all_plot_depth_index')
+    axes = []
     for element in sorted(lab.species):
         plt.figure()
-        plot_depth_index(lab, element, *args, **kwargs, ax=None)
+        axes.append(plot_depth_index(lab, element, *args, **kwargs, ax=None))
+    return axes
 
 
 def plot_depth_index(lab, element, idx=0, time_to_plot=False, time_factor=1, ax=None):
+    _require_history(lab, 'plot_depth_index')
     if ax is None:
         ax = plt.subplot(111)
     if element == 'Temperature':
@@ -151,55 +240,54 @@ def plot_depth_index(lab, element, idx=0, time_to_plot=False, time_factor=1, ax=
     t = lab.time[-num_of_elem:] * time_factor
     ax.set_xlabel(_label('Time', _unit(lab, 'time', time_factor), 'Time'))
     if isinstance(element, str):
-        ax.plot(t, lab.species[element]['concentration']
-                [idx][-num_of_elem:], lw=3, label=element)
-        ax.set_title(element + ' concentration')
+        ax.plot(t, _series(lab, element)[idx][-num_of_elem:], lw=3, label=element)
+        if element not in ('Temperature', 'pH'):
+            ax.set_title(element + ' concentration')
     elif isinstance(element, (list, tuple)):
         for e in element:
-            ax.plot(t, lab.species[e]['concentration']
-                    [idx][-num_of_elem:], lw=3, label=e)
+            ax.plot(t, _series(lab, e)[idx][-num_of_elem:], lw=3, label=e)
     ax.legend(frameon=1)
     ax.grid(linestyle='-', linewidth=0.2)
     return ax
 
 
-def _nearest_grid_index(grid, value, coordinate):
-    lower, upper = grid[0], grid[-1]
-    # Allow the rounding error in values such as 0.1 + 0.2 at the upper bound.
-    lower_limit = math.nextafter(lower, -math.inf)
-    upper_limit = math.nextafter(upper, math.inf)
-    if not lower_limit <= value <= upper_limit:
-        raise ValueError(f"{coordinate} {value} is outside [{lower}, {upper}]")
-    return np.argmin(np.abs(grid - value))
-
-
-def plot_depths(lab, element, depths=(0, 1, 2, 3, 4), time_to_plot=False):
-    plt.figure()
-    ax = plt.subplot(111)
+def plot_depths(lab, element, depths=None, time_to_plot=False, *, ax=None):
+    _require_history(lab, 'plot_depths')
+    conc = _series(lab, element)
+    if depths is None:
+        samples = _default_legacy_samples(lab.x)
+    else:
+        samples = [(depth, str(depth)) for depth in depths]
+    indexed = [(_nearest_grid_index(lab.x, depth, 'Depth'), lbl) for depth, lbl in samples]
+    if time_to_plot:
+        num_of_elem = int(time_to_plot / lab.dt)
+    else:
+        num_of_elem = len(lab.time)
+    t = lab.time[-num_of_elem:]
+    ax = _target(ax)
     if element == 'Temperature':
         plt.title('Temperature at specific depths')
         plt.ylabel('Temperature, C')
     else:
         plt.title(element + ' concentration at specific depths')
         plt.ylabel(_label('Concentration', _concentration_unit(lab, element), 'Concentration'))
-    if time_to_plot:
-        num_of_elem = int(time_to_plot / lab.dt)
-    else:
-        num_of_elem = len(lab.time)
-    t = lab.time[-num_of_elem:]
     plt.xlabel(_label('Time', _unit(lab, 'time'), 'Time'))
-    for depth in depths:
-        idx = _nearest_grid_index(lab.x, depth, 'Depth')
-        plt.plot(t, lab.species[element]['concentration'][idx, -num_of_elem:],
-                 lw=3, label=str(depth))
+    for idx, lbl in indexed:
+        plt.plot(t, conc[idx, -num_of_elem:], lw=3, label=lbl)
     ax.legend(loc='center left', bbox_to_anchor=(1, 0.5))
     ax.grid(linestyle='-', linewidth=0.2)
     return ax
 
 
-def plot_times(lab, element, time_slices=(0, 1, 2, 3, 4)):
-    plt.figure()
-    ax = plt.subplot(111)
+def plot_times(lab, element, time_slices=None, *, ax=None):
+    _require_history(lab, 'plot_times')
+    conc = _series(lab, element)
+    if time_slices is None:
+        slices = [value for value, _ in _default_legacy_samples(lab.time)]
+    else:
+        slices = list(time_slices)
+    indexed = [(_nearest_grid_index(lab.time, tms, 'Time'), tms) for tms in slices]
+    ax = _target(ax)
     if element == 'Temperature':
         plt.title('Temperature profile')
         plt.xlabel('Temperature, C')
@@ -207,24 +295,23 @@ def plot_times(lab, element, time_slices=(0, 1, 2, 3, 4)):
         plt.title(element + ' concentration')
         plt.xlabel(_label('Concentration', _concentration_unit(lab, element), 'Concentration'))
     plt.ylabel(_label('Depth', _unit(lab, 'length'), 'Depth, cm'))
-    for tms in time_slices:
+    for idx, tms in indexed:
         lbl = 'at time: %.2f ' % (tms)
-        idx = _nearest_grid_index(lab.time, tms, 'Time')
-        plt.plot(lab.species[element]['concentration'][:, idx],
-                 -lab.x, lw=3, label=lbl)
+        plt.plot(conc[:, idx], -lab.x, lw=3, label=lbl)
     ax.legend(loc='center left', bbox_to_anchor=(1, 0.5), ncol=2)
     ax.grid(linestyle='-', linewidth=0.2)
     return ax
 
 
 def plot_profiles(lab):
-    for element in sorted(lab.species):
-        plot_profile(lab, element)
+    return [plot_profile(lab, element) for element in sorted(lab.species)]
 
 
-def plot_profile(lab, element):
-    plt.figure()
-    plt.plot(lab.profiles[element], -lab.x,
+def plot_profile(lab, element, *, ax=None):
+    profile = _profile(lab, element)
+    created = ax is None
+    ax = _target(ax)
+    plt.plot(profile, -lab.x,
              sns.xkcd_rgb["denim blue"], lw=3, label=element)
     if element == 'Temperature':
         plt.title('Temperature profile')
@@ -236,17 +323,18 @@ def plot_profile(lab, element):
         plt.title('%s concentration' % (element, ))
         plt.xlabel(_label('Concentration', _concentration_unit(lab, element), 'Concentration'))
     plt.ylabel(_label('Depth', _unit(lab, 'length'), 'Depth'))
-    ax = plt.gca()
     ax.ticklabel_format(useOffset=False)
     ax.grid(linestyle='-', linewidth=0.2)
     plt.legend()
-    plt.tight_layout()
+    if created:
+        plt.tight_layout()
     return ax
 
 
 def plot_contourplots(lab, **kwargs):
-    for element in sorted(lab.species):
-        contour_plot(lab, element, **kwargs)
+    _require_history(lab, 'plot_contourplots')
+    _reject_ax(kwargs, 'plot_contourplots')
+    return [contour_plot(lab, element, **kwargs) for element in sorted(lab.species)]
 
 
 def _contour_time_slice(time, last_year):
@@ -262,14 +350,15 @@ def _contour_time_slice(time, last_year):
     return slice(start, None, math.ceil(count / 100))
 
 
-def contour_plot(lab, element, labels=False, days=False, last_year=False):
+def contour_plot(lab, element, labels=False, days=False, last_year=False, *, ax=None):
+    _require_history(lab, 'contour_plot')
     selection = _contour_time_slice(lab.time, last_year)
     time = lab.time[selection]
     if days:
         time = time * 365
     X, Y = np.meshgrid(time, -lab.x)
-    z = lab.species[element]['concentration'][:, selection]
-    plt.figure()
+    z = _series(lab, element)[:, selection]
+    ax = _target(ax)
     plt.title(element + ' concentration')
     plt.xlabel(_label('Time', _unit(lab, 'time', 365 if days else 1), 'Time'))
     CS = plt.contourf(X, Y, z, 51, cmap=ListedColormap(
@@ -278,7 +367,6 @@ def contour_plot(lab, element, labels=False, days=False, last_year=False):
         plt.clabel(CS, inline=1, fontsize=10, colors='w')
     cbar = plt.colorbar(CS)
     plt.ylabel(_label('Depth', _unit(lab, 'length'), 'Depth'))
-    ax = plt.gca()
     ax.ticklabel_format(useOffset=False)
     cbar.ax.set_ylabel(_label(element, _concentration_unit(lab, element), '%s [M/V]' % element))
     if element == 'Temperature':
@@ -291,16 +379,17 @@ def contour_plot(lab, element, labels=False, days=False, last_year=False):
 
 
 def plot_contourplots_of_rates(lab, **kwargs):
-    rate = sorted(lab.estimated_rates)
-    for r in rate:
-        contour_plot_of_rates(lab, r, **kwargs)
+    _require_history(lab, 'plot_contourplots_of_rates')
+    _reject_ax(kwargs, 'plot_contourplots_of_rates')
+    return [contour_plot_of_rates(lab, r, **kwargs) for r in sorted(lab.estimated_rates)]
 
 
-def contour_plot_of_rates(lab, r, labels=False, last_year=False):
+def contour_plot_of_rates(lab, r, labels=False, last_year=False, *, ax=None):
+    _require_history(lab, 'contour_plot_of_rates')
     selection = _contour_time_slice(lab.time, last_year)
     z = lab.estimated_rates[r][:, selection]
     X, Y = np.meshgrid(lab.time[selection], -lab.x)
-    plt.figure()
+    ax = _target(ax)
     plt.title('{}'.format(r))
     plt.xlabel(_label('Time', _unit(lab, 'time'), 'Time'))
     CS = plt.contourf(X, Y, z, 20, cmap=ListedColormap(
@@ -309,28 +398,31 @@ def contour_plot_of_rates(lab, r, labels=False, last_year=False):
         plt.clabel(CS, inline=1, fontsize=10, colors='w')
     cbar = plt.colorbar(CS)
     plt.ylabel(_label('Depth', _unit(lab, 'length'), 'Depth'))
-    ax = plt.gca()
     ax.ticklabel_format(useOffset=False)
     cbar.ax.set_ylabel(_label('Rate %s' % r, _rate_unit(lab), 'Rate %s [M/V/T]' % r))
     return ax
 
 
 def plot_contourplots_of_deltas(lab, **kwargs):
+    _require_history(lab, 'plot_contourplots_of_deltas')
+    _reject_ax(kwargs, 'plot_contourplots_of_deltas')
     elements = sorted(lab.species)
     if 'Temperature' in elements:
         elements.remove('Temperature')
-    for element in elements:
-        contour_plot_of_delta(lab, element, **kwargs)
+    return [contour_plot_of_delta(lab, element, **kwargs) for element in elements]
 
 
-def contour_plot_of_delta(lab, element, labels=False, last_year=False):
+def contour_plot_of_delta(lab, element, labels=False, last_year=False, *, ax=None):
+    _require_history(lab, 'contour_plot_of_delta')
     time = lab.time[1:]
     selection = _contour_time_slice(time, last_year)
     z = _species_deltas(lab, element, selection)
-    lim = np.max(np.abs(z))
-    lim = np.linspace(-lim - 0.1, +lim + 0.1, 51)
+    peak = float(np.max(np.abs(z)))
+    if peak == 0.0:
+        peak = 1e-30
+    lim = np.linspace(-peak, peak, 51)
     X, Y = np.meshgrid(time[selection], -lab.x)
-    plt.figure()
+    ax = _target(ax)
     plt.title('Rate of %s consumption/production' % element)
     plt.xlabel(_label('Time', _unit(lab, 'time'), 'Time'))
     CS = plt.contourf(X, Y, z, 20, cmap=ListedColormap(sns.color_palette(
@@ -339,7 +431,6 @@ def contour_plot_of_delta(lab, element, labels=False, last_year=False):
         plt.clabel(CS, inline=1, fontsize=10, colors='w')
     cbar = plt.colorbar(CS)
     plt.ylabel(_label('Depth', _unit(lab, 'length'), 'Depth'))
-    ax = plt.gca()
     ax.ticklabel_format(useOffset=False)
     cbar.ax.set_ylabel(_label('Rate of %s change' % element, _rate_unit(lab, element),
                               r'Rate of %s change $[\Delta/T]$' % element))

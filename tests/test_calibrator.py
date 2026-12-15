@@ -482,3 +482,44 @@ class TestCalibrationRobustness:
         assert np.isfinite(penalty) and penalty > 1
         assert 'TIME' not in lab.species
         assert calibrator.min_function([1.0]) < 0.01
+
+
+# --- Issue #167 plot_final_results contract tests (C1-C2) ---
+
+
+def test_c1_plot_final_results_before_run_raises():
+    lab = Batch(tend=0.2, dt=0.1)
+    lab.add_species('A', 1.0)
+    lab.constants['k'] = 1.0
+    lab.dcdt['A'] = '-k * A'
+    calibrator = Calibrator(lab)
+    calibrator.add_parameter('k', 0.1, 10.0)
+    calibrator.add_measurement('A', [0.9, 0.8], [0.1, 0.2])
+
+    with pytest.raises(RuntimeError, match=r'^Call run\(\) before plot_final_results\(\)$'):
+        calibrator.plot_final_results()
+
+
+def test_c2_plot_final_results_delegates_to_plot_fit(monkeypatch):
+    from porousmedialab import plot
+
+    lab = Batch(tend=0.2, dt=0.1, ode_method='rk4')
+    lab.add_species('A', 1.0)
+    lab.constants['k'] = 1.0
+    lab.dcdt['A'] = '-k * A'
+    calibrator = Calibrator(lab)
+    calibrator.add_parameter('k', 0.1, 10.0)
+    calibrator.add_measurement('A', np.exp(-np.array([0.1, 0.2])), [0.1, 0.2])
+    calibrator.run(method='least_squares')
+
+    recorded = []
+    sentinel = ('fig', 'axes')
+
+    def fake_fit(cal, *, species=None, residuals=True, ncols=2, axes=None):
+        recorded.append((cal, species, residuals, ncols, axes))
+        return sentinel
+
+    monkeypatch.setattr(plot, 'fit', fake_fit)
+    result = calibrator.plot_final_results(species='A', residuals=False, ncols=1, axes=None)
+    assert result is sentinel
+    assert recorded == [(calibrator, 'A', False, 1, None)]

@@ -49,19 +49,24 @@ def ogata_banks(x, t, w, D, c0=1.0) -> np.ndarray:
     return np.asarray(c0 * (0.5 * (special.erfc(a) + second)))
 
 
-def _plot_comparison(coordinate, numerical, analytical, stride):
+def _plot_comparison(coordinate, numerical, analytical, stride, *, show=True, ax=None):
     import matplotlib.pyplot as plt
 
-    plt.figure()
-    plt.plot(coordinate, analytical, 'k', label='Analytical solution')
-    plt.scatter(coordinate[::stride], numerical[::stride], marker='x', label='Numerical')
-    plt.xlim([coordinate[0], coordinate[-1]])
-    ax = plt.gca()
+    created = ax is None
+    if created:
+        plt.figure()
+        ax = plt.gca()
+    ax.plot(coordinate, analytical, 'k', label='Analytical solution')
+    ax.scatter(coordinate[::stride], numerical[::stride], marker='x', label='Numerical')
+    ax.set_xlim([coordinate[0], coordinate[-1]])
     ax.ticklabel_format(useOffset=False)
     ax.grid(linestyle='-', linewidth=0.2)
-    plt.legend()
-    plt.tight_layout()
-    plt.show()
+    ax.legend()
+    if created:
+        ax.figure.tight_layout()
+    if show:
+        plt.show()
+    return ax
 
 
 def _transport_comparison(length, bottom_boundary, plot):
@@ -81,27 +86,33 @@ def _transport_comparison(length, bottom_boundary, plot):
     return x, numerical, analytical
 
 
-def transport_equation_boundary_effect(*, plot=True) -> Comparison:
+def transport_equation_boundary_effect(*, plot=True, show=True, ax=None) -> Comparison:
     """Compare profiles and report the error on the upstream half of the column."""
+    if not plot and ax is not None:
+        raise ValueError("ax requires plot=True")
     x, numerical, analytical = _transport_comparison(30, 'flux', plot)
     upstream = x <= x[-1] / 2
     error = float(np.max(np.abs(numerical[upstream] - analytical[upstream])))
     if plot:
-        _plot_comparison(x, numerical, analytical, stride=10)
+        _plot_comparison(x, numerical, analytical, stride=10, show=show, ax=ax)
     return Comparison(x, numerical, analytical, error)
 
 
-def transport_equation_plot(*, plot=True) -> Comparison:
+def transport_equation_plot(*, plot=True, show=True, ax=None) -> Comparison:
     """Compare the numerical transport profile with the semi-infinite solution."""
+    if not plot and ax is not None:
+        raise ValueError("ax requires plot=True")
     x, numerical, analytical = _transport_comparison(100, 'dirichlet', plot)
     error = float(np.max(np.abs(numerical - analytical)))
     if plot:
-        _plot_comparison(x, numerical, analytical, stride=10)
+        _plot_comparison(x, numerical, analytical, stride=10, show=show, ax=ax)
     return Comparison(x, numerical, analytical, error)
 
 
-def reaction_equation_plot(*, plot=True) -> Comparison:
+def reaction_equation_plot(*, plot=True, show=True, ax=None) -> Comparison:
     """Compare RK4 with the exact first-order decay solution."""
+    if not plot and ax is not None:
+        raise ValueError("ax requires plot=True")
     C0 = {'C': 1}
     coef = {'k': 2}
     rates = {'R': 'k*C'}
@@ -118,5 +129,5 @@ def reaction_equation_plot(*, plot=True) -> Comparison:
     exact = np.exp(-coef['k'] * time)
     error = float(np.max(np.abs(num_sol - exact)))
     if plot:
-        _plot_comparison(time, num_sol, exact, stride=100)
+        _plot_comparison(time, num_sol, exact, stride=100, show=show, ax=ax)
     return Comparison(time, num_sol, exact, error)
