@@ -1,0 +1,213 @@
+# Species and Reactions
+
+Define `Batch` and `Column` models, register dissolved, solid, and immobile species, declare stoichiometric reactions with automatic phase conversion, and configure reaction ODE solver settings.
+
+## Creating a Batch or Column
+
+### Batch reactor
+
+The `Batch` class simulates 0D closed systems with one or more independent reaction cells (`N >= 1`) and no spatial transport.
+
+```python
+from porousmedialab import Batch
+
+batch = Batch(tend=40, dt=1, units=dict(time="d", concentration="mmol/L"))
+```
+
+**Constructor parameters (`Batch`):**
+
+- `tend` (float): End time of simulation.
+- `dt` (float): Timestep for integration, or nominal width in streaming mode.
+- `ode_method` (str): Reaction solver: `'scipy'` (default), `'scipy_sequential'`, `'batched_stiff'`, `'rk4'`, or `'butcher5'`.
+- `N` (int): Number of independent reaction cells (default `1`), fixed at construction.
+- `tstart` (float): Start time of simulation (default `0`).
+- `rtol`, `atol` (float): Relative (`1e-3`) and absolute (`1e-6`) tolerances for `'scipy'`, `'scipy_sequential'`, and `'batched_stiff'`.
+- `scipy_method` (str): Integrator for `'scipy'` and the `'batched_stiff'` fallback: `'LSODA'` (default), `'BDF'`, `'Radau'`, `'RK45'`, `'RK23'`, or `'DOP853'`. `'scipy_sequential'` supports `'LSODA'` only.
+- `ode_max_substeps` (int): Maximum attempts per node in a batched reaction call, including rejected steps (default `4096`).
+- `non_negative_rates` (bool): `True` (default) clamps negative reaction rates to zero; `False` preserves both signs for reversible kinetics.
+- `negative_policy` (str): `'clip'` (default), `'raise'`, or `'allow'`. See {doc}`checks-and-mass-balance`.
+- `negative_tol` (float or None): Absolute negative threshold in concentration units. `None` uses solver tolerances and species scale.
+- `streaming` (bool): Keep a two-slot rolling window for caller-controlled `step(dt)` calls (default `False`).
+- `reaction_backend` (str): `'numpy'` (default) or `'compiled'` for `'batched_stiff'`.
+- `reaction_threads` (int): Compiled reaction workers (default `1`).
+- `units` (mapping or None): Declared `time` and `concentration` units. A `length` key raises `ValueError`.
+- `ph_coupling` (str): `'operator_split'` (default) or `'implicit'` charge balance inside `'batched_stiff'`.
+
+#### Many independent cells with `Batch(N=...)`
+
+```python
+batch = Batch(1.0, 0.01, "batched_stiff", N=3)
+batch.add_species("O2", [0.1, 0.2, 0.3])
+batch.add_species("CH4", 0.001)
+batch.constants["k"] = 0.5
+batch.add_reaction("oxidation", "O2 + CH4 ->", "k * O2 * CH4")
+batch.solve(verbose=False)
+batch.plot("O2", idx=2)
+```
+
+For `N > 1`, each initial concentration is a scalar (broadcast to all cells) or a length-`N` array. Stored concentrations, fractions, and estimated rates have shape `(N, T)`. Use `'batched_stiff'` or `'scipy_sequential'` when independent per-cell adaptive step control matters.
+
+### 1D column
+
+```python
+from porousmedialab import Column, Fixed, TotalFlux
+
+column = Column(length=25, dx=0.2, tend=1, dt=0.001, w=0.2, porosity=0.9)
+```
+
+**Constructor parameters (`Column` and `Column.from_grid`):**
+
+In addition to all `Batch` solver, tolerance, policy, streaming, backend, and `ph_coupling` options (`N` is set by the grid), `Column` accepts:
+
+- `length`, `dx` (float): Domain length and uniform grid spacing (for `Column(...)`), or explicit node array `x` (for `Column.from_grid(x, tend, dt, **kwargs)`).
+- `w` (float): Default downward advection velocity / burial rate (default `0`).
+- `porosity` (float, length-`N` array, callable, or None): Pore volume fraction in `(0, 1]`. A callable `f(x)` receives a copy of the depth grid and runs once.
+- `time_weight` (float): Implicit transport weight in `[0.5, 1.0]`, from Crank-Nicolson (`0.5`, default) to backward Euler (`1.0`).
+- `advection` (str): `'central'` (default), `'upwind'`, or `'auto'`.
+- `numexpr_threads` (int or None): Optional process-wide numexpr thread count for `'rk4'`, `'butcher5'`, and their rate reconstruction.
+- `splitting` (str): `'lie'` (default) or `'strang'`. Ignored under `coupling='monolithic'`.
+- `coupling` (str): `'operator_split'` (default) or `'monolithic'` coupled transport-reaction-pH integration. Requires `streaming=True` and `ode_method='batched_stiff'`.
+- `max_step` (float or None): Optional maximum internal sub-step width in model time units for `coupling='monolithic'`.
+- `units` (mapping or None): Declared `length`, `time`, and `concentration` units.
+
+## Adding species
+
+### Batch species
+
+```python
+batch.add_species(name="O2", init_conc=0.2, atol=1e-9, negative_policy="raise")
+```
+
+- `name` (str): Species identifier (`'TIME'` is reserved by the solver).
+- `init_conc` (float or array): Scalar or length-`N` array.
+- `negative_policy` (str or None): Overrides model policy (`'clip'`, `'raise'`, or `'allow'`).
+- `allow_negative` (bool or None): Legacy alias for `negative_policy='allow'`. `'Temperature'` is signed by default.
+- `atol` (float or None): Per-species absolute tolerance in concentration units.
+
+### Column species (dissolved, solid, and immobile)
+
+```python
+column.add_species("O2", D=368, init_conc=0, top=Fixed(0.231))
+column.add_species("OM", D=20, init_conc=10, phase="solid", top=TotalFlux(100))
+column.add_species("N2_sink", init_conc=0.0, mobile=False)
+```
+
+- `name` (str): Species identifier.
+- `D` (float or length-`N` array): Positive effective diffusivity at the grid nodes.
+- `init_conc` (float or length-`N` array): Initial concentration profile.
+- `phase` (str or None): `'aqueous'` uses column porosity $\phi$ (default when `theta` is omitted); `'solid'` uses $1 - \phi$ and requires $\phi < 1$ everywhere.
+- `theta` (float or length-`N` array): Explicit volume fraction. Supply `theta` when the column has no `porosity` or when a species uses its own carrier.
+- `density` (float, length-`N` array, or None): Solid density (mass per solid volume). Requires `phase='solid'`; capacity becomes $\kappa = \theta \rho$.
+- `top`, `bottom`: Boundary objects (`Fixed`, `Flux`, `TotalFlux`, `NoFlux`, or `Reservoir` at top under monolithic coupling). Omitted sides default to `NoFlux()`.
+- `w`, `time_weight`, `advection`: Optional per-species transport overrides.
+- `mobile` (bool or None): Set `False` for immobile species and omit `D`, `w`, and boundaries. `int_transport` is the legacy alias.
+- `negative_policy`, `allow_negative`, `atol`: Same semantics as `Batch`.
+
+If you supply both `theta` and `phase` on a column with porosity, `theta` must match the phase fraction at every node. Species of the same declared phase must share identical `theta` arrays.
+
+#### Legacy positional form
+
+A non-string first positional argument selects the legacy signature:
+
+```python
+column.add_species(0.9, "O2", 368, 0, 0.231, "dirichlet", 0, "flux")
+```
+
+Mixing `bc_*` keyword fields with boundary objects (`Fixed`, `Flux`, `TotalFlux`, `NoFlux`, `Reservoir`) raises `ValueError`.
+
+## Declaring reactions with `add_reaction`
+
+Use `add_reaction(name, equation, rate, per=...)` to derive per-species derivatives directly from stoichiometry and apply automatic cross-phase scaling:
+
+```python
+from porousmedialab import Column, TotalFlux
+
+column = Column(length=1, dx=0.1, tend=0.1, dt=0.01,
+                porosity=lambda x: 0.7 + 0.2 * (1 - x))
+column.add_species("A", D=0.1, init_conc=1, top=TotalFlux(0), bottom=TotalFlux(0))
+column.add_species("S", init_conc=0.1, mobile=False, phase="solid", density=2.65)
+
+column.add_reaction("precipitation", "A -> S", "0.5 * A", per="aqueous")
+column.add_reaction("dissolution", "S -> A", "0.2 * S", per="S")
+print(column.reaction_table())
+column.solve(verbose=False)
+total_inventory = column.inventory("A") + column.inventory("S")
+```
+
+Register species and constants before calling `add_reaction`. Equation rules:
+
+- Separate terms with `+` and sides with `->`. Either side may be empty for a source or sink.
+- Separate stoichiometric coefficients from species names with a space. Coefficients can be numbers, fractions (`1/4`), or parenthesized expressions of model constants (`(yield_A) A -> S`).
+- A mapping such as `{"A": -2, "S": 1}` is equivalent to `"2 A -> S"`.
+- In a `Batch`, `per` must be `None` (one volume basis per cell).
+
+| `per` | Rate carrier basis |
+| --- | --- |
+| `None` (default) | Common capacity of all participating species; raises if capacities differ. |
+| `'aqueous'` or `'solid'` | Pore-water or solid volume fraction. At least one species must declare that phase. |
+| A species name | That species' carrier capacity (including solid mass if `density` is set). |
+
+Phase names take precedence over species names. Call `model.reaction_table()` to inspect equations, rates, carriers, and stoichiometry before phase conversion, and `model.effective_dcdt()` to inspect the final derivative expressions used by the solver.
+
+### Monod and inhibition helpers
+
+Build readable rate expressions with `porousmedialab.kinetics`:
+
+```python
+from porousmedialab.kinetics import inhibition, monod
+
+rate = "k * OM * " + monod("NO3", "Km_NO3") + " * " + inhibition("O2", "Km_O2")
+```
+
+### Manual rates and `add_rate`
+
+You can combine `add_reaction` with manual `add_rate(name, expression, per=...)` and `dcdt[species]` entries:
+
+- `column.add_rate(name, expression, per='aqueous')` registers a rate on a declared carrier basis and converts it automatically whenever it appears linearly in `dcdt`.
+- Plain `model.rates[name] = expression` or `add_rate(..., per=None)` stores an unscaled rate.
+- With `F = theta_solid / theta_aqueous`, a pore-water rate written into a solid target scales as `R / F`, a solid rate into a pore-water target scales as `R * F`, and any other differing pair scales as `R * (kappa_rate / kappa_target)`.
+- Converted rates may appear in sums, unary signs, products with non-converted coefficients, or division numerators. Nonlinear uses (`R**2`, `1/R`, `exp(R)`) raise an error when conversion is needed.
+
+## Constants and updating constants between steps
+
+Store scalar or length-`N` array parameters in `model.constants`:
+
+```python
+batch.constants["k1"] = 0.1
+batch.constants["Km"] = 0.001
+```
+
+Use `set_constants()` to update existing constants between steps without rebuilding the solver:
+
+```python
+def run_with_forcing(Nz, tend, dt, Tz, day_frac):
+    wc = Batch(tend, dt, "batched_stiff", N=Nz)
+    wc.add_species("DOC", 1.0)
+    wc.constants.update(T=20.0, DayFrac=1.0, k=0.1)
+    wc.rates["decay"] = "k * 1.07**(T - 20) * DayFrac * DOC"
+    wc.dcdt["DOC"] = "-decay"
+    wc.reset()
+    for i in range(1, wc.time.size):
+        wc.set_constants(T=Tz[:, i - 1], DayFrac=day_frac[i - 1])
+        wc.integrate_one_timestep(i)
+    return wc
+```
+
+`set_constants()` also accepts acid-base updates (`pKa=...`, `pKw=...`, `conc_to_molar=...`) and validates the full update before mutating state. After updating constants mid-run, `reconstruct_rates()` warns that it evaluates stored concentrations using the current constants.
+
+## Rate expressions and `TIME`
+
+Portable operators and functions supported across all five reaction solvers:
+
+- **Operators:** `+`, `-`, `*`, `/`, `**`
+- **Functions:** `exp`, `log`, `log10`, `sqrt`, `sin`, `cos`, `tan`, `abs`, `where`
+- **Model time:** Reference `TIME` in `functions`, `rates`, or `dcdt` across all ODE methods, Lie and Strang splitting, history and streaming runs, and `reconstruct_rates()`. When `TIME` is referenced, the solver registers an internal untransported `TIME` variable initialized to `tstart` with `d(TIME)/dt = 1`; it is excluded from `state`, `mass_balance()`, and exports.
+
+`'scipy'`, `'scipy_sequential'`, and `'batched_stiff'` also accept `np.<function>` and legacy step-local `t` (emitting a `FutureWarning`; scheduled for removal in 5.0). `'rk4'` and `'butcher5'` accept additional numexpr functions such as `tanh`, excluding array reductions (`max`, `min`, `sum`, `prod`). Use `where(a > b, a, b)` for elementwise maximum. Invalid names raise `ExpressionError` before the run, and unused rates or constants trigger `UnusedNameWarning`.
+
+## Solver tolerances, reversible rates, and `batched_stiff`
+
+- **Trace species:** The default `atol=1e-6` can be too coarse for trace species. Lower `atol` on the model or pass `add_species(..., atol=...)` per species (never recompiles Numba kernels). When a species has explicit `atol`, effective `negative_policy='raise'`, and positive `negative_tol`, `atol <= negative_tol` is required.
+- **Reversible kinetics:** Set `non_negative_rates=False` to keep signed rates such as `k * (Omega - 1)`. Multiply dissolution branches by a smooth factor such as `M` or `M / (M + eps)` so dissolution vanishes as the solid phase `M` approaches zero. To clamp a single rate while others stay signed, write `where(x > 0, x, 0)`.
+- **Known limitation (`batched_stiff`):** With `non_negative_rates=True`, a forward-only clamped rate with a stiff negative dependence on another species can carry a brief reverse flux if a step starts active with the reactant below `atol` and crosses the clamp kink inside the step. Use `ode_method='scipy'`, smaller `dt`, or a reactant floor above `atol`.
+- **LSODA limits:** Avoid `rtol < 100 * eps` or `atol <= 1e-155` when any component starts at zero. For stiff trace sinks starting far below `atol`, prefer `'batched_stiff'` or `'scipy'` over `'scipy_sequential'`.

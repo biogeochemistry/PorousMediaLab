@@ -420,12 +420,12 @@ class Calibrator:
         self._metric_fun = norm_rmse
 
     def add_parameter(self, name, lower_boundary, upper_boundary):
-        """ add parameter to calibrate
+        """Register a scalar model constant to calibrate.
 
-        Arguments:
-            name {str} -- name of the parameter matching name in model
-            lb {float} -- lower boundary
-            ub {float} -- upper boundary
+        Args:
+            name (str): Name of the constant matching ``model.constants``.
+            lower_boundary (float or None): Lower bound for optimization.
+            upper_boundary (float or None): Upper bound for optimization.
         """
         self.parameters[name] = DotDict({})
         self.parameters[name]['lower_boundary'] = lower_boundary

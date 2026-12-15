@@ -1,0 +1,41 @@
+# Errors and Warnings
+
+Complete catalog of PorousMediaLab exceptions and warnings with their exact import paths. Classes not re-exported from the top-level `porousmedialab` package list their defining submodule explicitly.
+
+## Exceptions
+
+| Exception | Base class | Exact import path | When raised |
+| --- | --- | --- | --- |
+| `ExpressionError` | `ValueError` | `from porousmedialab import ExpressionError` | Invalid syntax, unsupported function, or unknown symbol in `rates`, `dcdt`, or `functions`. |
+| `NegativeConcentrationError` | `ValueError` | `from porousmedialab import NegativeConcentrationError` | Concentration falls below negative tolerance under `negative_policy='raise'`. Reports species, node/depth, stage, step, time, tolerance, and violation count. |
+| `NumericalInstabilityError` | `RuntimeError` | `from porousmedialab import NumericalInstabilityError` | Non-finite floating-point value (`NaN`/`Inf`) encountered during transport or reaction integration. |
+| `MonolithicSolverError` | `NumericalInstabilityError` | `from porousmedialab import MonolithicSolverError` | Step failure in `coupling='monolithic'` (`attempt_limit`, `underflow`, `nonfinite`, `singular`, or `ph_root`). Always rolls back to the pre-step state. |
+| `RichardsConvergenceError` | `RuntimeError` | `from porousmedialab.richardsmodel import RichardsConvergenceError` | `RichardsModel.solve()` exhausts `dt_min` or `max_steps` on a difficult retention curve or boundary transient. |
+| `ODESolverError` | `RuntimeError` | `from porousmedialab.desolver import ODESolverError` | Underlying SciPy ODE solver (`solve_ivp` or `scipy.integrate.ode`) fails to converge across a reaction step. |
+| `InvalidBoundaryConditionError` | `ValueError` | `from porousmedialab.desolver import InvalidBoundaryConditionError` | Invalid boundary condition type string or malformed boundary specification. |
+| `EquationError` | `ValueError` | `from porousmedialab.stoichiometry import EquationError` | Malformed chemical equation or invalid stoichiometric expression passed to `add_reaction()`. |
+
+## Warnings
+
+| Warning | Base class | Exact import path | Meaning |
+| --- | --- | --- | --- |
+| `NumericalStabilityWarning` | `UserWarning` | `from porousmedialab import NumericalStabilityWarning` | Base class for numerical stability warnings. |
+| `TransportStabilityWarning` | `NumericalStabilityWarning` | `from porousmedialab import TransportStabilityWarning` | Loss of implicit transport positivity, anti-diffusive central boundary rows ($\text{Pe} > 2$), or explicit nonlocal exchange weight exceeding the sign-preservation bound. |
+| `ReactionStepWarning` | `NumericalStabilityWarning` | `from porousmedialab import ReactionStepWarning` | Explicit reaction solver (`rk4` / `butcher5`) step size exceeds the local Jacobian stability estimate. |
+| `UnusedNameWarning` | `UserWarning` | `from porousmedialab import UnusedNameWarning` | One or more declared `constants`, `rates`, or `functions` are never referenced by any active expression. |
+| `CalibrationWarning` | `UserWarning` | `from porousmedialab import CalibrationWarning` | Bound-active parameter, unidentifiable parameter, or undefined sensitivity in `Calibrator.uncertainty()` / `Calibrator.sensitivity()`. |
+| `ReactionFallbackWarning` | `UserWarning` | `from porousmedialab.desolver import ReactionFallbackWarning` | `ode_method='batched_stiff'` fell back to the configured `scipy_method` (unsupported expression, constant binding, or non-finite analytical Jacobian). |
+| `ReactionBackendWarning` | `ReactionFallbackWarning` | `from porousmedialab.desolver import ReactionBackendWarning` | `reaction_backend='compiled'` was requested but could not run (for example Numba absent or unsupported topology); operator-split solver ran NumPy ROS3 instead. |
+
+## Filtering warnings in Python
+
+Use the exact import path when catching or filtering submodule-only warnings:
+
+```python
+import warnings
+from porousmedialab.desolver import ReactionBackendWarning, ReactionFallbackWarning
+
+with warnings.catch_warnings():
+    warnings.simplefilter("error", ReactionFallbackWarning)
+    model.solve(verbose=False)
+```

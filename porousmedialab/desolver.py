@@ -1086,8 +1086,8 @@ def factorize_transport_matrix(AL):
 
     ``AL`` is constant between ``create_template_AL_AR`` rebuilds (only the
     right-hand side ``B`` changes per timestep), so caching its LU factorization
-    and reusing ``.solve(B)`` replaces a full ``spsolve`` every step — about a
-    10x speedup on the tridiagonal systems used here.
+    and reusing ``.solve(B)`` replaces a full ``spsolve`` every step, giving
+    roughly a 10x speedup on the tridiagonal systems used here.
 
     Returns:
         A SuperLU object whose ``.solve(B)`` applies the cached factorization.
