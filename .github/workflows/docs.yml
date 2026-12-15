@@ -6,12 +6,16 @@ on:
       - master
     paths:
       - 'docs/**'
+      - 'README.md'
+      - 'tools/check_readme_snippets.py'
       - '.github/workflows/docs.yml'
   pull_request:
     branches:
       - master
     paths:
       - 'docs/**'
+      - 'README.md'
+      - 'tools/check_readme_snippets.py'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
@@ -46,6 +50,27 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v5
 
+  readme-snippets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install package
+        run: pip install .
+
+      - name: Check README Python snippets
+        env:
+          MPLBACKEND: Agg
+        run: python tools/check_readme_snippets.py README.md --timeout 10
+
   deploy:
     if: github.event_name != 'pull_request'
     permissions:
@@ -56,7 +81,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
-    needs: build
+    needs: [build, readme-snippets]
     steps:
       - name: Deploy to GitHub Pages
         id: deployment

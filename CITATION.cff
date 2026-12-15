@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+title: PorousMediaLab
+message: "If you use PorousMediaLab in your work, please cite the software and thesis below."
+type: software
+authors:
+  - given-names: Igor
+    family-names: Markelov
+    email: is.markelov@gmail.com
+repository-code: "https://github.com/biogeochemistry/PorousMediaLab"
+url: "https://biogeochemistry.github.io/PorousMediaLab/"
+license: MIT
+keywords:
+  - reactive transport
+  - early diagenesis
+  - sediment
+  - biogeochemistry
+  - porous media
+  - pH
+identifiers:
+  - type: url
+    value: "https://zenodo.org/badge/latestdoi/78385496"
+    description: "Zenodo software archive (latest release)"
+preferred-citation:
+  type: thesis
+  title: "Modelling Biogeochemical Cycles Across Scales: From Whole-Lake Phosphorus Dynamics to Microbial Reaction Systems"
+  authors:
+    - given-names: Igor
+      family-names: Markelov
+  year: 2020
+  institution:
+    name: University of Waterloo
+  url: "http://hdl.handle.net/10012/15513"

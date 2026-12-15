@@ -19,7 +19,7 @@ build:
 # Show the GitHub Release publishing instructions
 publish release:
 	@echo 'Publish a matching version tag as a GitHub Release to trigger PyPI Trusted Publishing.'
-	@echo 'See the README release instructions for the one-time setup.'
+	@echo 'See CONTRIBUTING.md for the one-time release setup.'
 
 # Clean build artifacts
 clean:
