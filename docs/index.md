@@ -52,10 +52,11 @@ Governing equations, finite-volume discretization, solver algorithms, canonical 
 Complete Python API documentation generated from package docstrings, exact exception and warning import paths, and troubleshooting tips.
 :::
 
-:::{grid-item-card} Example gallery (preview)
-:link: https://github.com/biogeochemistry/PorousMediaLab/blob/master/examples/README.md
+:::{grid-item-card} Example gallery
+:link: gallery/index
+:link-type: doc
 
-An executable Sphinx-Gallery showcase is scheduled for an upcoming release. Browse the current example index and runnable Jupyter notebooks on GitHub.
+Executed examples: sediment under a bottom-water reservoir, implicit pH, Richards infiltration, calibration and analytical verification. Download each as a script or notebook.
 :::
 
 ::::
@@ -73,6 +74,7 @@ If you use PorousMediaLab in published work, cite the thesis and software releas
 
 getting-started/index
 tutorials/index
+gallery/index
 how-to/index
 science/index
 reference/index

@@ -1,6 +1,7 @@
 """Sphinx configuration for PorousMediaLab documentation."""
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -27,9 +28,8 @@ extensions = [
     "sphinx.ext.viewcode",
     "sphinx_copybutton",
     "sphinx_design",
+    "sphinx_gallery.gen_gallery",
 ]
-if _build_gallery:
-    extensions.append("sphinx_gallery.gen_gallery")
 
 myst_enable_extensions = [
     "dollarmath",
@@ -65,13 +65,25 @@ _pin = (
     if _sha
     else f"porousmedialab=={release}"
 )
+_gallery_src = "../examples/gallery"
 sphinx_gallery_conf = {
-    "examples_dirs": ["../examples/gallery"],
+    "examples_dirs": [_gallery_src],
     "gallery_dirs": ["gallery"],
-    "filename_pattern": r"/plot_",
+    "subsection_order": [
+        f"{_gallery_src}/{name}"
+        for name in ("column", "flow", "calibration", "verification")
+    ],
+    "within_subsection_order": "FileNameSortKey",
+    "filename_pattern": re.escape(os.sep) + "plot_",
+    "ignore_pattern": r"(__init__|conftest)\.py$",
     "plot_gallery": _build_gallery,
     "abort_on_example_error": True,
-    "reset_modules": ("matplotlib",),
+    "only_warn_on_example_error": False,
+    "reset_modules": ("matplotlib", "seaborn"),
+    "reset_modules_order": "both",
+    "capture_repr": (),
+    "matplotlib_animations": False,
+    "remove_config_comments": True,
     "first_notebook_cell": (
         f'%pip install -q "porousmedialab @ {_pin}"'
         if _sha

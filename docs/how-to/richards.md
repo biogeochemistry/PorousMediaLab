@@ -132,3 +132,5 @@ Water-flow-bound species require default species transport settings (`time_weigh
 ## Reference
 
 Celia, M. A., Bouloutas, E. T., and Zarba, R. L. (1990). A general mass-conservative numerical solution for the unsaturated flow equation. *Water Resources Research*, 26(7), 1483-1496. [doi:10.1029/WR026i007p01483](https://doi.org/10.1029/WR026i007p01483).
+
+See also {ref}`sphx_glr_gallery_flow_plot_richards_infiltration.py` for an executed infiltration and bromide tracer example.

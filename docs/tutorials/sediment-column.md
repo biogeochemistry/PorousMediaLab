@@ -262,8 +262,8 @@ following profiles at $t = 1\;\text{yr}$:
 The static reference figures below still come from the legacy `F = 0.6`
 benchmark run (where solid-phase rates were scaled 5.4x larger, placing the
 `Fe2`, `CH4`, and `FeCO3` peaks shallower at 2.4, 4.0, and 3.2 cm). They will
-be replaced with freshly rendered figures from the `per="solid"` run in the
-upcoming Sphinx-Gallery slice.
+be replaced with freshly rendered figures from the `per="solid"` run when
+this tutorial is ported to the example gallery.
 ```
 
 ![CH4 concentration, depth vs time (legacy F = 0.6 reference)](../images/sediment-column-01.png)

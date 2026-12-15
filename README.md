@@ -121,6 +121,7 @@ assert col.mass_balance().closes(1e-10)
 ## Documentation and examples
 
 - [Documentation site](https://biogeochemistry.github.io/PorousMediaLab/): quickstart, batch, column, Richards flow, and calibration guides.
+- [Example gallery](https://biogeochemistry.github.io/PorousMediaLab/gallery/index.html): executed examples with downloadable scripts and notebooks.
 - [Examples index](https://github.com/biogeochemistry/PorousMediaLab/blob/master/examples/README.md): inventory of Jupyter notebooks and run instructions.
 - [Changelog](https://github.com/biogeochemistry/PorousMediaLab/blob/master/CHANGELOG.md): release history and migration notes.
 
