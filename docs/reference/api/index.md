@@ -38,6 +38,7 @@ Public classes, functions, exceptions, and submodules of PorousMediaLab.
 .. autosummary::
    :toctree: generated
 
+   Recorder
    StepReport
    StepState
    ReactionTable
@@ -86,6 +87,7 @@ See {doc}`../errors-and-warnings` for exact import paths including submodule-onl
 .. autosummary::
    :toctree: generated
 
+   export
    richardsmodel
    vg
    kinetics

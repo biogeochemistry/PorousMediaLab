@@ -1466,7 +1466,7 @@ class Lab:
         attributes = {f'units_{key}': str(value) for key, value in self.units.items()}
         saver.save_dict_to_hdf5(results, filename, attrs=attributes)
 
-    def to_xarray(self):
+    def to_xarray(self, *, cf_metadata=False, include_grid=False):
         """Return the stored results as an xarray.Dataset (requires xarray).
 
         One variable per species, acid-base diagnostic and estimated rate,
@@ -1474,21 +1474,71 @@ class Lab:
         Batch(N > 1) and ('time',) for Batch(N=1). Values are copies of the
         stored arrays. Adaptive solvers store zero rates until
         reconstruct_rates(). Constants and declared units are attributes.
+
+        Args:
+            cf_metadata (bool): If True, append CF-style coordinate metadata
+                (``axis='T'`` on ``time``; ``axis='Z'``, ``positive='down'``,
+                ``standard_name='depth'`` on ``x``) and ``pml_version`` on
+                dataset attributes. No ``Conventions`` attribute is written
+                because model time has no reference epoch (CF-style, not
+                strictly CF-compliant).
+            include_grid (bool): If True on a Column, attach ``porosity``
+                (when defined) and ``control_volumes`` as non-dimension
+                coordinates on ``x``. Raises ValueError on Batch.
+
+        Returns:
+            xarray.Dataset: Copy of stored model results.
         """
         self._require_history("to_xarray")
         from porousmedialab import export
-        return export.to_xarray(self)
+        return export.to_xarray(self, cf_metadata=cf_metadata, include_grid=include_grid)
 
-    def to_dataframe(self, species=None, *, x=None, time=None):
-        """Return stored concentrations as a long pandas.DataFrame (requires pandas).
+    def to_dataframe(self, species=None, *, x=None, time=None, include='species', units=False):
+        """Return stored results as a long pandas.DataFrame (requires pandas).
 
-        Columns: time, x (Column) or cell (Batch with N > 1), species, value.
-        x and time select the nearest grid nodes; the x and time columns
-        hold the coordinates actually used.
+        Default columns (``include='species'``, ``units=False``) are
+        ``time``, ``x`` (Column) or ``cell`` (Batch with N > 1), ``species``,
+        and ``value``. ``x`` and ``time`` select the nearest grid nodes; the
+        coordinate columns hold the coordinates actually used.
+
+        Args:
+            species (str | Iterable[str] | None): Optional subset of names to
+                include, preserving requested order.
+            x (float | Sequence[float] | None): Nearest depth node selector
+                (Column only).
+            time (float | Sequence[float] | None): Nearest time node selector.
+            include (str): ``'species'`` (concentrations and diagnostics),
+                ``'rates'`` (estimated rates with a ``kind`` column), or
+                ``'all'`` (concentrations and rates with a ``kind`` column).
+            units (bool): If True, append a trailing ``unit`` column matching
+                the ``units`` attribute of ``to_xarray()`` (or None).
+
+        Returns:
+            pandas.DataFrame: Long-format table of stored results.
         """
         self._require_history("to_dataframe")
         from porousmedialab import export
-        return export.to_dataframe(self, species, x=x, time=time)
+        return export.to_dataframe(self, species, x=x, time=time, include=include, units=units)
+
+    def to_netcdf(self, path, **kwargs):
+        """Write stored results to a NetCDF file (requires xarray and h5netcdf).
+
+        Exports ``self.to_xarray(cf_metadata=True)`` using ``engine='h5netcdf'``
+        by default so int64 coordinates are preserved exactly in a deterministic
+        NETCDF4/HDF5 container. Pass an explicit ``engine`` keyword argument
+        (for example ``engine='scipy'``) to use another xarray backend.
+
+        Args:
+            path (str | os.PathLike): Destination NetCDF path.
+            **kwargs: Extra keyword arguments forwarded to
+                ``xarray.Dataset.to_netcdf()``.
+
+        Returns:
+            None: Matches ``xarray.Dataset.to_netcdf()`` for path targets.
+        """
+        self._require_history("to_netcdf")
+        from porousmedialab import export
+        return export.to_netcdf(self, path, **kwargs)
 
     def _export_axis(self):
         """Name and coordinate values of the node axis, or (None, None) for one cell."""
