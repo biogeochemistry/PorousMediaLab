@@ -21,6 +21,7 @@ def _require_backend(backend):
 
 
 def _native_rhs_jac(prog, y, constants):
+    assert y.shape == (len(prog.ir.dcdt), prog.size)
     low = reaction_lowering.lower(prog)
     numba = pytest.importorskip('numba')
     run = reaction_backend._dispatcher(numba, low, False)
@@ -36,6 +37,7 @@ def _native_rhs_jac(prog, y, constants):
 
 
 def _eval_rhs_jac(prog, y, constants, backend):
+    assert y.shape == (len(prog.ir.dcdt), prog.size)
     if backend == 'compiled':
         return _native_rhs_jac(prog, y, constants)
     return prog.rhs_jac(y, constants, np.arange(prog.size))
@@ -519,17 +521,23 @@ def test_t10_implicit_ph_dissolution_at_depleted_mineral(monkeypatch, backend):
     prog_off = _compile_with_switch(monkeypatch, False, lambda: _compile_model_program(model_off))
 
     consts = model_on._reaction_constants()
-    # M = 0, supersaturated (Ca * CO3 / K > 1).
-    y = np.array([[1.0], [1.0], [0.0], [1.5], [8.0]])
+    # M = 0, supersaturated (Ca * CO3 / K > 1); match compiled species order (includes TIME).
+    names = list(model_on.species)
+    y = np.array([[info['concentration'][0, 0]] for info in model_on.species.values()], dtype=float)
+    f_np, j_np = prog_on.rhs_jac(y, consts, np.arange(prog_on.size))
     f_on, j_on = _eval_rhs_jac(prog_on, y, consts, backend)
     f_off, j_off = _eval_rhs_jac(prog_off, y, consts, backend)
+    _assert_bitwise(f_on, f_np)
+    _assert_bitwise(j_on, j_np)
     _assert_bitwise(f_on, f_off)
-    # Column 2 is M: dissolution Rd at M=0, Omega > 1 must give zero tangent.
-    assert_array_equal(j_on[0, :, 2], 0.0)
-    assert float(j_off[0, 2, 2]) > 0.0
+    m_col = names.index('M')
+    # Dissolution Rd at M = 0, Omega > 1 must give zero tangent in the M column.
+    assert_array_equal(j_on[0, :, m_col], 0.0)
+    assert float(j_off[0, m_col, m_col]) > 0.0
     # Non-M columns (including implicit pH feedback from Rph) equal the switch-off program.
-    for col in (0, 1, 3, 4):
-        _assert_bitwise(j_on[0, :, col], j_off[0, :, col])
+    for col in range(len(names)):
+        if col != m_col:
+            _assert_bitwise(j_on[0, :, col], j_off[0, :, col])
 
 
 # T11: Column smoke with S1 reactions (N = 5, 'raise', batched_stiff)
