@@ -25,7 +25,9 @@ from porousmedialab.diagnostics import (
 )
 from porousmedialab.dotdict import DotDict
 import porousmedialab.saver as saver
-from porousmedialab import _argument_floor, _implicit_ph, expressions, phase, reaction_backend, reaction_ir, rosenbrock
+from porousmedialab import (
+    _argument_floor, _implicit_ph, _monolithic, expressions, phase, reaction_backend, reaction_ir, rosenbrock,
+)
 from porousmedialab import stoichiometry
 from porousmedialab import units as _units_module
 
@@ -37,7 +39,11 @@ _RESERVED_SPECIES_NAMES = frozenset((*expressions.GENERATED_LOCALS, 'TIME')).uni
 # Lab.dynamic_functions entries owned by create_dynamic_functions.
 _LEGACY_ODE_FUNCTION_KEYS = ('dydt_str', 'dydt', 'solver', 'depth_constants',
                              'dydt_vectorized_str', 'dydt_vectorized')
-_BATCHED_FUNCTION_KEYS = ('batched_stiff', 'batched_stiff_fallback', 'reaction_lowering', 'reaction_params')
+_BATCHED_FUNCTION_KEYS = (
+    'batched_stiff', 'batched_stiff_fallback', 'reaction_lowering', 'reaction_params',
+    'monolithic_lowering', 'monolithic_workspace', 'monolithic_scc',
+    'monolithic_banded_solver', 'monolithic_uniform_grid',
+)
 _ODE_FUNCTION_KEYS = _LEGACY_ODE_FUNCTION_KEYS + _BATCHED_FUNCTION_KEYS
 _ACID_BASE_CONSTANT_KEYS = frozenset(('pKa', 'pKw', 'conc_to_molar'))
 _NEGATIVE_POLICIES = ('clip', 'raise', 'allow')
@@ -64,6 +70,16 @@ class NumericalInstabilityError(RuntimeError):
 
     def __reduce__(self):
         return type(self), (str(self),), self.__dict__
+
+
+class MonolithicSolverError(NumericalInstabilityError):
+    """Raised when the monolithic coupled solver fails to complete a step."""
+
+    def __init__(self, message, *, reason=None, time=None, step_size=None,
+                 species=None, node=None):
+        super().__init__(message, species=species, node=node, time=time)
+        self.reason = reason
+        self.step_size = step_size
 
 
 class NegativeConcentrationError(ValueError):
@@ -106,6 +122,13 @@ class _ClampTally:
                           floor_lifts=self.floor_lifts, ceiling_clips=self.ceiling_clips)
 
 
+_EMPTY_MAPPING = MappingProxyType({})
+
+
+def _empty_mapping():
+    return _EMPTY_MAPPING
+
+
 @dataclass(frozen=True, eq=False)
 class StepReport:
     """Inventory and time-integrated exchanges for one committed step."""
@@ -128,6 +151,10 @@ class StepReport:
     clamp_count: int
     clamp_counts: ClampCount
     reaction_solver_stats: rosenbrock.ReactionSolverStats | None
+    rate_amounts: Mapping[str, float] = field(default_factory=_empty_mapping)
+    monolithic_solver_stats: _monolithic.MonolithicSolverStats | None = None
+    reservoir_top: Mapping[str, float] | None = None
+    reservoir_delta: Mapping[str, float] | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -150,6 +177,7 @@ class StepState:
     reaction_solver_stats: rosenbrock.ReactionSolverStats | None
     clamp_counts: ClampCount | None
     boundary: dict
+    monolithic_solver_stats: _monolithic.MonolithicSolverStats | None = None
 
 
 _SLOT_FIELDS = ('concentration', 'rates', 'alpha')
@@ -276,6 +304,8 @@ class _StepLedger:
         self.clamp_amounts = np.zeros(shape)
         self.henry_amounts = np.zeros(shape)
         self.acid_base_amounts = np.zeros(shape)
+        self.rate_amounts = None
+        self.monolithic_solver_stats = None
 
     def inventory(self, profiles, N):
         rows = np.asarray([profiles[name] for name in self.names]).reshape(len(self.names), N)
@@ -317,6 +347,11 @@ class _StepLedger:
             fluxes = [MappingProxyType({})] * 5
         counts = model.clamp_count
         counts = replace(counts, by_species=MappingProxyType(counts.by_species))
+        extra = {}
+        if self.rate_amounts is not None:
+            extra['rate_amounts'] = MappingProxyType(self.rate_amounts)
+        if self.monolithic_solver_stats is not None:
+            extra['monolithic_solver_stats'] = self.monolithic_solver_stats
         return StepReport(
             t0, float(model.time[1]), width, model.step_index + 1,
             _reported_amounts(names, self.initial),
@@ -326,7 +361,7 @@ class _StepLedger:
             _reported_amounts(names, self.clamp_amounts),
             _reported_amounts(names, self.henry_amounts),
             _reported_amounts(names, self.acid_base_amounts),
-            counts.total, counts, model.reaction_solver_stats)
+            counts.total, counts, model.reaction_solver_stats, **extra)
 
 
 def _positive_finite(value, name):
@@ -387,6 +422,7 @@ class Lab:
     _non_negative_rates = True
     _ode_max_substeps = 4096
     _reaction_solver_stats = None
+    _monolithic_solver_stats = None
     _negative_policy = 'clip'
     _negative_tol = None
     _clamp_tally = None
@@ -631,6 +667,8 @@ class Lab:
             _checkpoint_real(state.current_time),
             state.reaction_solver_stats is None
             or isinstance(state.reaction_solver_stats, rosenbrock.ReactionSolverStats),
+            state.monolithic_solver_stats is None
+            or isinstance(state.monolithic_solver_stats, _monolithic.MonolithicSolverStats),
             state.clamp_counts is None or (isinstance(state.clamp_counts, ClampCount)
                                           and isinstance(state.clamp_counts.by_species, Mapping)),
             self._valid_checkpoint_ph(state.ph_state, state.acid_base_ready),
@@ -682,7 +720,8 @@ class Lab:
             _copy_slots(self.species), _copy_slots(self.diagnostics),
             {name: rate.copy() for name, rate in self.estimated_rates.items()},
             {name: value.copy() for name, value in self._acid_base_bindings.items()},
-            ph_state, self._reaction_solver_stats, None if tally is None else tally.snapshot(), boundary)
+            ph_state, self._reaction_solver_stats, None if tally is None else tally.snapshot(),
+            boundary, self.__dict__.get('_monolithic_solver_stats'))
 
     def get_state(self) -> StepState:
         """Capture a checkpoint without advancing the model."""
@@ -755,6 +794,7 @@ class Lab:
         self._last_step_width = state.last_width
         self._stream_started, self._acid_base_ready = state.started, state.acid_base_ready
         self._reaction_solver_stats = state.reaction_solver_stats
+        self._monolithic_solver_stats = state.monolithic_solver_stats
         self._clamp_tally = _merge_clamp_counts(None, state.clamp_counts)
 
     def _restore_stream_ph(self, saved, copy_solution):
@@ -863,7 +903,8 @@ class Lab:
         requested = self._negative_policies()
         checked = {name: row for name, row in rows.items() if requested[name] == 'raise'}
         slot = int(self._stream_started)
-        self._check_negative('input', slot, checked, self.profiles)
+        if getattr(self, 'coupling', 'operator_split') != 'monolithic':
+            self._check_negative('input', slot, checked, self.profiles)
         with self._stream_transaction():
             for name, row in rows.items():
                 concentration = self.species[name]['concentration']
@@ -899,6 +940,7 @@ class Lab:
         """Advance by a positive finite width and report all discrete exchanges."""
         self._require_streaming('step')
         self._validate_ph_coupling()
+        self._validate_coupling()
         if self._step_active:
             raise RuntimeError("step() is already in progress")
         width = _positive_finite(dt, 'dt')
@@ -919,7 +961,7 @@ class Lab:
                 try:
                     self.time[:] = t0, t1
                     self.dt = width
-                    self._reaction_solver_stats = self._clamp_tally = None
+                    self._reaction_solver_stats = self._monolithic_solver_stats = self._clamp_tally = None
                     self._prepare_stream_inputs(t0, t1)
                     try:
                         with np.errstate(invalid='raise'):
@@ -969,6 +1011,8 @@ class Lab:
         self._last_step_width, self._stream_started = report.dt, True
         self._reaction_solver_stats = _merge_reaction_stats(
             saved.reaction_solver_stats, self._reaction_solver_stats)
+        self._monolithic_solver_stats = _monolithic.merge_monolithic_stats(
+            saved.monolithic_solver_stats, self._monolithic_solver_stats)
         tally = self._clamp_tally
         self._clamp_tally = _merge_clamp_counts(
             saved.clamp_counts, None if tally is None else tally.snapshot())
@@ -1114,6 +1158,9 @@ class Lab:
                 or not _is_zero_dcdt(self.dcdt.get('pH', 0))):
             raise ValueError("ph_coupling='implicit' requires dcdt['pH'] to be zero")
 
+    def _validate_coupling(self, *, dt=None):
+        pass
+
     @property
     def reaction_backend(self):
         """Engine for the batched stiff reaction stage."""
@@ -1124,7 +1171,9 @@ class Lab:
         if not isinstance(value, str) or value not in ('numpy', 'compiled'):
             raise ValueError(f"reaction_backend must be 'numpy' or 'compiled', got {value!r}")
         self._reaction_backend = value
-        self._drop_compiled(('reaction_lowering', 'reaction_params'))
+        self._drop_compiled(('reaction_lowering', 'reaction_params',
+                             'monolithic_lowering', 'monolithic_workspace',
+                             'monolithic_scc'))
 
     @property
     def reaction_threads(self):
@@ -1141,6 +1190,11 @@ class Lab:
         if self.ode_method == 'batched_stiff':
             return self._reaction_solver_stats
         return None
+
+    @property
+    def monolithic_solver_stats(self):
+        """Cumulative work for monolithic coupled steps since reset."""
+        return self.__dict__.get('_monolithic_solver_stats')
 
     @property
     def non_negative_rates(self):
@@ -1518,12 +1572,13 @@ class Lab:
         except ValueError:
             raise ValueError("dt must be a positive finite number") from None
         self._validate_ph_coupling()
+        self._validate_coupling(dt=dt)
         self._reaction_atol()
         with warnings.catch_warnings(record=True), np.errstate(all='ignore'):
             warnings.simplefilter('always')
             snapshot = self._reaction_setup_snapshot()
             unused = snapshot._expression_check()
-            if self.ph_coupling == 'implicit':
+            if self.ph_coupling == 'implicit' or getattr(self, 'coupling', 'operator_split') == 'monolithic':
                 snapshot._compile_reaction_program(snapshot._reaction_dcdt())
             items = tuple(self._transport_check_items(dt))
             reaction = self._reaction_check_item(dt)
@@ -2785,7 +2840,7 @@ class Lab:
             program = self._compile_reaction_program(dcdt)
             classification = None
         except reaction_ir.UnsupportedReaction as exc:
-            if self.ph_coupling == 'implicit':
+            if self.ph_coupling == 'implicit' or getattr(self, 'coupling', 'operator_split') == 'monolithic':
                 raise
             program, classification = None, (exc.reason, exc.location, str(exc))
         self.dynamic_functions['batched_stiff'] = key, program, classification
@@ -2839,6 +2894,7 @@ class Lab:
         """Restore the initial profiles and per-step rate arrays."""
         self._run_ledger = None
         self._reaction_solver_stats = None
+        self._monolithic_solver_stats = None
         self._clamp_tally = None
         self._acid_base_ready = False
         if self.streaming:
@@ -2859,9 +2915,11 @@ class Lab:
         self._assert_setup()
         self._require_step_stage('pre_run_methods')
         self._validate_ph_coupling()
+        self._validate_coupling()
         self._refresh_implicit_ph_bindings()
         self._reaction_atol()
-        self._check_initial_negative()
+        if getattr(self, 'coupling', 'operator_split') != 'monolithic':
+            self._check_initial_negative()
         self._constants_changed_in_run = False
         self._validate_acid_base_names()
         with self._stream_initialization():

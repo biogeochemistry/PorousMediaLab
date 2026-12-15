@@ -123,6 +123,11 @@ def _jacobian_entries(graph):
             for (row, column), index in sorted(graph.jac.items())]
 
 
+def _rate_jacobian_entries(graph):
+    return [(row, column, *graph.nodes[index][1][:2])
+            for (row, column), index in sorted(graph.rate_jac.items())]
+
+
 def _frontier(nodes, variant, roots, reachable):
     operands, bitwise = set(), set()
     for index in reachable:
@@ -249,7 +254,8 @@ def _check_operations(nodes, variant, roots, species):
         bad = unsupported.intersection(ir._reachable(nodes, (root,)))
         if bad:
             op = nodes[min(bad)][0]
-            raise ir.UnsupportedReaction('unsupported_compiled_expression', f'dcdt[{species[row]!r}]',
+            location = row if isinstance(row, str) else f'dcdt[{species[row]!r}]'
+            raise ir.UnsupportedReaction('unsupported_compiled_expression', location,
                                          f'unsupported scalar operation {op!r}')
 
 
@@ -493,6 +499,85 @@ class _Source:
         for row, column, mask, partial in entries:
             yield f'    J[{row}, {column}] = _where({self.ref(mask)}, {value_of(partial)}, 0.0)'
 
+    def _guard_block_header(self, tests, guard_lines):
+        lines = ['    _ok = True']
+        for start in range(0, len(tests), 12):
+            lines.append('    _ok = _ok & ' + ' & '.join(tests[start:start + 12]))
+        lines.append('    if not np.all(_ok):')
+        lines.extend('    ' + gl for gl in guard_lines)
+        return lines
+
+    def _guarded_dr_lines(self, rate_entries, guarded_dr):
+        affected = {row for row, _, _, _ in guarded_dr}
+        lines = [f'        dr[{row}] = 0.0' for row in sorted(affected)]
+        for row, col, mask, partial in rate_entries:
+            if row in affected:
+                ref = self.ref(partial)
+                val = f'_guard({ref}, {self.guards[partial]})' if partial in self.guards else ref
+                lines.append(f'        dr[{row}] += _where({self.ref(mask)}, {val}, 0.0) * v[{col}]')
+        return lines
+
+    def _guarded_roots(self, roots):
+        return [(i, root) for i, root in enumerate(roots) if root in self.guards]
+
+    def _guard_prefix(self, guarded_roots, guarded_entries, guard_lines, checked, hoist_used):
+        if not (guarded_roots or guarded_entries):
+            return None
+        tests = self._guard_tests(guarded_roots, guarded_entries, checked, hoist_used)
+        return self._guard_block_header(tests, guard_lines) if tests else None
+
+    def _lazy_rates_guard_lines(self, rate_roots, rate_entries, guard_lines, checked, hoist_used):
+        guarded_r = self._guarded_roots(rate_roots)
+        guarded_dr = [e for e in (rate_entries or ()) if e[3] in self.guards]
+        lines = self._guard_prefix(guarded_r, guarded_dr, guard_lines, checked, hoist_used)
+        if lines is None:
+            return []
+        lines.extend(f'        r[{i}] = _guard(r[{i}], {self.guards[r]})' for i, r in guarded_r)
+        if guarded_dr:
+            lines.extend(self._guarded_dr_lines(rate_entries, guarded_dr))
+        return lines
+
+    def _lazy_rhs_rates_guards(self, rhs_roots, rate_roots, guard_lines, checked, hoist_used):
+        guarded_f = self._guarded_roots(rhs_roots)
+        guarded_r = self._guarded_roots(rate_roots)
+        lines = self._guard_prefix(guarded_f + guarded_r, (), guard_lines, checked, hoist_used)
+        if lines is None:
+            return []
+        lines.extend(f'        f[{i}] = _guard(f[{i}], {self.guards[root]})' for i, root in guarded_f)
+        lines.extend(f'        r[{i}] = _guard(r[{i}], {self.guards[root]})' for i, root in guarded_r)
+        return lines
+
+    def rhs_rates_kernel(self, rhs_roots, rate_roots, ph_root=None):
+        extra = () if ph_root is None else (ph_root,)
+        reachable = ir._reachable(self.nodes, (*rhs_roots, *rate_roots, *extra))
+        val_lines, guard_lines, checked, hoist_used = self._body_split(reachable)
+        lines = ['def _rhs_rates(y, p, pg, f, r):', *val_lines]
+        value_of = self.ref if self._dedup else self.root
+        lines.extend(f'    f[{i}] = {value_of(root)}' for i, root in enumerate(rhs_roots))
+        lines.extend(f'    r[{i}] = {value_of(root)}' for i, root in enumerate(rate_roots))
+        if self._dedup:
+            lines.extend(self._lazy_rhs_rates_guards(rhs_roots, rate_roots, guard_lines, checked, hoist_used))
+        if ph_root is not None:
+            lines.extend([f'    if np.isnan(v{ph_root}):', '        f[:] = np.nan', '        r[:] = np.nan'])
+        if len(lines) == 1:
+            lines.append('    pass')
+        return '\n'.join(lines)
+
+    def rates_jvp_kernel(self, rate_roots, rate_entries, ph_root=None):
+        reachable = self._kernel_reachable(rate_roots, rate_entries, ph_root)
+        val_lines, guard_lines, checked, hoist_used = self._body_split(reachable)
+        lines = ['def _rates_jvp(y, v, p, pg, r, dr):', *val_lines]
+        value_of = self.ref if self._dedup else self.root
+        lines.extend(f'    r[{i}] = {value_of(root)}' for i, root in enumerate(rate_roots))
+        lines.append('    dr[:] = 0.0')
+        for row, col, mask, partial in rate_entries:
+            lines.append(f'    dr[{row}] += _where({self.ref(mask)}, {value_of(partial)}, 0.0) * v[{col}]')
+        if self._dedup:
+            lines.extend(self._lazy_rates_guard_lines(rate_roots, rate_entries, guard_lines, checked, hoist_used))
+        if ph_root is not None:
+            lines.extend([f'    if np.isnan(v{ph_root}):', '        r[:] = np.nan', '        dr[:] = np.nan'])
+        return '\n'.join(lines)
+
 
 def _poison_lines(ph_root, with_jacobian):
     lines = [f'    if np.isnan(v{ph_root}):', '        f[:] = np.nan']
@@ -501,14 +586,23 @@ def _poison_lines(ph_root, with_jacobian):
     return lines
 
 
-def lower(program, species=None):
+def _located_roots(graph, entries, rate_entries):
+    located = [*enumerate(graph.dcdt), *((row, i) for row, _, mask, partial in entries for i in (mask, partial))]
+    if rate_entries is not None:
+        located.extend((f'rates[{r}]', root) for r, root in enumerate(graph.rates))
+        located.extend((f'rates[{r}]', i) for r, _, mask, partial in rate_entries for i in (mask, partial))
+    if graph.ph_root is not None:
+        located.append((0, graph.ph_root))
+    return located
+
+
+def lower(program, species=None, *, include_rates=False):
     """Lower a NumPy reaction program without retaining it or importing Numba."""
     graph, names = program.ir, program.constant_names
     nodes, rhs = graph.nodes, graph.dcdt
     variant, entries = _variant_nodes(nodes), _jacobian_entries(graph)
-    located = [*enumerate(rhs), *((row, i) for row, _, mask, partial in entries for i in (mask, partial))]
-    if graph.ph_root is not None:
-        located.append((0, graph.ph_root))
+    rate_entries = _rate_jacobian_entries(graph) if include_rates else None
+    located = _located_roots(graph, entries, rate_entries)
     roots = [root for _, root in located]
     reachable = ir._reachable(nodes, roots)
     # Large scalar integers inside a hoisted expression keep Python semantics.
@@ -518,7 +612,7 @@ def lower(program, species=None):
     frontier, bool_required = _frontier(nodes, variant, roots, reachable)
     hoist, guards = _hoist(graph, frontier, names)
     emitter = _Source(nodes, variant, frontier, guards, integer_nodes)
-    source = _kernel_source(graph, emitter, entries)
+    source = _kernel_source(graph, emitter, entries, rate_entries=rate_entries)
     key = sha256(f'{_SCHEMA}\n{source}'.encode()).hexdigest()
     ph_params = _ph_params(graph)
     float_required = _float_requirements(nodes, variant, reachable, frontier, integer_nodes, ph_params)
@@ -533,10 +627,20 @@ def _ph_params(graph):
     return args[len(topology.components):]
 
 
-def _kernel_source(graph, emitter, entries):
+def _kernel_source(graph, emitter, entries, *, rate_entries=None):
     ph_root = graph.ph_root
-    source = (emitter.kernel(graph.dcdt, None, ph_root) + '\n\n'
-              + emitter.kernel(graph.dcdt, entries, ph_root) + '\n')
+    if rate_entries is not None:
+        parts = [
+            emitter.rhs_rates_kernel(graph.dcdt, graph.rates, ph_root),
+            emitter.kernel(graph.dcdt, entries, ph_root),
+            emitter.rates_jvp_kernel(graph.rates, rate_entries, ph_root),
+        ]
+    else:
+        parts = [
+            emitter.kernel(graph.dcdt, None, ph_root),
+            emitter.kernel(graph.dcdt, entries, ph_root),
+        ]
+    source = '\n\n'.join(parts) + '\n'
     if ph_root is not None:
         source += '\n' + _implicit_ph.scalar_source(graph.nodes[ph_root][2]) + '\n'
     return source

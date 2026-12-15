@@ -7,9 +7,10 @@ try:
     __version__ = _version('porousmedialab')
 except _PackageNotFoundError:
     # Keep the source-tree fallback in sync with pyproject.toml.
-    __version__ = '4.28.1'
+    __version__ = '4.29.0'
 
 __all__ = ['Batch', 'CalibrationWarning', 'Calibrator', 'Column', 'ExpressionError', 'Fixed', 'Flux', 'MassBalance',
+           'MonolithicSolverError', 'MonolithicSolverStats',
            'NegativeConcentrationError', 'NoFlux', 'NumericalCheck', 'NumericalInstabilityError',
            'NumericalStabilityWarning', 'ParameterSensitivity', 'ParameterUncertainty',
            'ReactionStepWarning', 'ReactionTable', 'StepReport', 'StepState',
@@ -18,7 +19,8 @@ _EXPORT_MODULES = {
     'Batch': '.batch', 'CalibrationWarning': '.calibrator',
     'Calibrator': '.calibrator', 'Column': '.column',
     'ExpressionError': '.expressions', 'Fixed': '.boundary', 'Flux': '.boundary',
-    'MassBalance': '.diagnostics', 'NegativeConcentrationError': '.lab', 'NoFlux': '.boundary',
+    'MassBalance': '.diagnostics', 'MonolithicSolverError': '.lab', 'MonolithicSolverStats': '._monolithic',
+    'NegativeConcentrationError': '.lab', 'NoFlux': '.boundary',
     'NumericalCheck': '.diagnostics', 'NumericalInstabilityError': '.lab',
     'NumericalStabilityWarning': '.desolver',
     'ParameterSensitivity': '.calibrator', 'ParameterUncertainty': '.calibrator',

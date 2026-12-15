@@ -2,12 +2,19 @@
 
 import ast
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 import numpy as np
 
 from porousmedialab import _argument_floor, _implicit_ph, desolver
+
+
+_EMPTY_MAPPING = MappingProxyType({})
+
+
+def _empty_mapping():
+    return _EMPTY_MAPPING
 
 
 _CLIP_MIN = desolver.CONCENTRATION_CLIP_MIN
@@ -56,6 +63,7 @@ class ReactionIR:
     dcdt: tuple
     jac: MappingProxyType
     ph_root: int | None = None
+    rate_jac: MappingProxyType = field(default_factory=_empty_mapping)
 
 
 class _Graph:
@@ -498,7 +506,7 @@ class _Tangents:
             self.add('le', raw, self.graph.lit(hi)))
         return {col: (kind, self.one)}
 
-    def jacobian(self, seeds, outputs, ph_root=None):
+    def jacobian(self, seeds, outputs, ph_root=None, *, extra_outputs=None):
         self._unsafe_mask = _unsafe_mask_nodes(self.graph.nodes)
         previous, masks = [], {}
         for index, (op, args, payload) in enumerate(tuple(self.graph.nodes)):
@@ -507,9 +515,19 @@ class _Tangents:
             else:
                 previous.append(self._derive(index, op, args, previous))
         if ph_root is not None:
-            return self._implicit_jacobian(outputs, previous, masks, ph_root)
+            partials = dict(self._ph_partials(ph_root))
+            entries = self._implicit_jacobian(outputs, previous, masks, partials)
+            if extra_outputs is None:
+                return entries
+            return entries, self._implicit_jacobian(extra_outputs, previous, masks, partials)
         # Each column carries at most one tangent; positive-floor alias terms
         # are masked with masks[col, 1] when merged into a zero-floor tangent.
+        entries = self._direct_jacobian(outputs, previous, masks)
+        if extra_outputs is None:
+            return entries
+        return entries, self._direct_jacobian(extra_outputs, previous, masks)
+
+    def _direct_jacobian(self, outputs, previous, masks):
         entries = {}
         for i, index in enumerate(outputs):
             derivatives = previous[index]
@@ -548,8 +566,7 @@ class _Tangents:
             feedback = self.add('where', active, feedback, self.zero)
         return feedback if direct is None else self.add('add', direct, feedback)
 
-    def _implicit_jacobian(self, outputs, previous, masks, ph_root):
-        partials = dict(self._ph_partials(ph_root))
+    def _implicit_jacobian(self, outputs, previous, masks, partials):
         always = self.graph.lit(True)
         entries = {}
         for i, index in enumerate(outputs):
@@ -910,7 +927,7 @@ def _append_guards(body, guards, roots, guard_lines, checked):
         body.extend(f'        v{i} = np.where({guards[i]}, v{i}, np.nan)' for i in guard_roots)
 
 
-def _emit_kernel(ir, name, keys, roots, tail, *, split_guards=False):
+def _emit_kernel(ir, name, keys, roots, tail, *, split_guards=False, params='Y, K'):
     if ir.ph_root is not None:
         roots = (*roots, ir.ph_root)
     guard_lines, checked = ([], []) if split_guards else (None, None)
@@ -918,7 +935,20 @@ def _emit_kernel(ir, name, keys, roots, tail, *, split_guards=False):
     _append_guards(body, guards, roots, guard_lines, checked)
     if ir.ph_root is not None:
         body.append(f'    invalid_ph = np.isnan(v{ir.ph_root})')
-    return '\n'.join([f'def {name}(Y, K):', *body, *tail])
+    return '\n'.join([f'def {name}({params}):', *body, *tail])
+
+
+def _rates_jvp_storage(ir):
+    roots, lines = [], []
+    for (r, j), index in ir.rate_jac.items():
+        _, (condition, partial, _), _ = ir.nodes[index]
+        roots.append(partial)
+        if ir.ph_root is not None:
+            lines.append(f'    dR[{r}] += v{partial} * V[{j}]')
+        else:
+            roots.append(condition)
+            lines.append(f'    dR[{r}] += np.where(v{condition}, v{partial}, 0.0) * V[{j}]')
+    return tuple(roots), lines
 
 
 def _jacobian_storage(ir):
@@ -939,6 +969,24 @@ def _jacobian_storage(ir):
         lines.extend(f'    J[:, {i}, {j}] = np.where(v{condition}, v{partial}, 0.0)'
                      for i, j, condition, partial in mixed)
     return (*partials, *masks.values(), *(entry[2] for entry in mixed)), lines
+
+
+def _compile_rates_jvp(ir, keys, split, base_scope):
+    n_rates = len(ir.rates)
+    jvp_roots, jvp_storage = _rates_jvp_storage(ir)
+    jvp_tail = [f'    R = np.empty(({n_rates}, Y.shape[1]))',
+                f'    dR = np.zeros(({n_rates}, Y.shape[1]))']
+    jvp_tail.extend(f'    R[{i}] = v{index}' for i, index in enumerate(ir.rates))
+    jvp_tail.extend(jvp_storage)
+    if ir.ph_root is not None:
+        jvp_tail.append('    R[:, invalid_ph] = np.nan')
+        jvp_tail.append('    dR[:, invalid_ph] = np.nan')
+    jvp_source = _emit_kernel(
+        ir, 'rates_jvp', keys, (*ir.rates, *jvp_roots),
+        [*jvp_tail, '    return R, dR'], split_guards=split, params='Y, V, K')
+    scope = dict(base_scope)
+    exec(compile(jvp_source, '<pml-reactions-jvp>', 'exec'), scope)
+    return scope['rates_jvp']
 
 
 def _compile_kernels(ir, keys):
@@ -965,7 +1013,8 @@ def _compile_kernels(ir, keys):
     if ir.ph_root is not None:
         scope.update(_ph=_implicit_ph, PH=ir.nodes[ir.ph_root][2])
     exec(compile(source, '<pml-reactions>', 'exec'), scope)
-    return source, scope['rhs'], scope['rhs_jac'], scope['rates']
+    rates_jvp = _compile_rates_jvp(ir, keys, split, scope)
+    return source, scope['rhs'], scope['rhs_jac'], scope['rates'], rates_jvp
 
 
 @dataclass(frozen=True)
@@ -979,6 +1028,7 @@ class ReactionProgram:
     _rhs: object
     _rhs_jac: object
     _rates: object
+    _rates_jvp: object
 
     def __deepcopy__(self, memo):
         return self
@@ -996,6 +1046,11 @@ class ReactionProgram:
 
     def rates(self, Y, C, nodes):
         return self._evaluate(self._rates, Y, C, nodes)
+
+    def rates_jvp(self, Y, V, C, nodes):
+        bound = tuple(_constant_at(C[key], nodes, self.size) for key in self.constant_names)
+        with np.errstate(all='ignore'):
+            return self._rates_jvp(Y, V, bound)
 
 
 def validate_constants(constants, size):
@@ -1091,8 +1146,9 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
         _lower(graph, bindings, assigned, 'dcdt', name, plan.dcdt[name],
                display=dcdt[name], origins=plan.origins)
         for name in species)
-    jacobian = _Tangents(graph).jacobian(seeds, outputs, ph_root)
-    return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs, MappingProxyType(jacobian), ph_root)
+    jacobian, rate_jac = _Tangents(graph).jacobian(seeds, outputs, ph_root, extra_outputs=rate_ids)
+    return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs,
+                      MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac))
 
 
 def compile_reactions(species, functions, constants, rates, dcdt, *, N,

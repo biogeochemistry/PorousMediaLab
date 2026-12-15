@@ -994,6 +994,85 @@ takes a read-only copy of the input. To detach, first change any
 `inflow_concentration` boundaries to standard kinds and call
 `column.set_water_flow(None, species='Cl')` to release all bound species.
 
+## Monolithic coupled transport-reaction-pH solver
+
+By default, `Column` uses operator splitting (`coupling='operator_split'`).
+When fast reactions deplete a solute inside the top boundary layer within
+a single outer step, operator splitting can under-predict boundary fluxes
+unless the outer step is subdivided. Pass `coupling='monolithic'` to
+`Column` or `Column.from_grid()` to integrate transport, kinetic
+reactions, and implicit pH simultaneously with an adaptive 3rd-order
+L-stable Rodas3 method inside each `step()` call:
+
+```python
+from porousmedialab import Column, Fixed, NoFlux, reaction_backend
+
+column = Column.from_grid(
+    x, tend=1.0, dt=1 / 365,
+    streaming=True,
+    ode_method='batched_stiff',
+    ph_coupling='implicit',
+    coupling='monolithic',
+    reaction_backend='compiled',  # or 'numpy'
+    rtol=1e-4, atol=1e-8,
+    max_step=None,                # optional sub-step cap in model time units
+)
+```
+
+Requirements and behavior under `coupling='monolithic'`:
+
+- Requires `streaming=True`, `ode_method='batched_stiff'`, and
+  `reaction_threads=1`. If an acid-base system is registered,
+  `ph_coupling='implicit'` is required. Henry/partition equilibria,
+  water flow, and dynamic callable or table boundary/exchange values
+  that differ between the start and end of a step are rejected with
+  `ValueError`. Piecewise-constant boundary schedules resolve per step
+  using the same rule as `operator_split`, and updating values between
+  steps via `set_boundary()` is supported.
+- `coupling` is read-only after construction. `max_step` accepts `None`
+  or a positive finite number in model time units and can be adjusted
+  between steps. `splitting` and `time_weight` are ignored (`check()`
+  reports an informational note).
+- There is no silent fallback to operator splitting or another backend.
+  Step failures (`attempt_limit`, `underflow`, `nonfinite`, `singular`,
+  `ph_root`) raise `MonolithicSolverError` (a subclass of
+  `NumericalInstabilityError`) and leave the model at the pre-step
+  state.
+- Under `negative_policy='raise'`, each species gets a per-species
+  positivity floor fixed once from its opening state
+  `min(-min(negative_tol, 10 * atol), min(0, min_n C_0))`: opening or
+  imported negative concentrations below `-negative_tol` are accepted
+  unless the step drives any active node of that species below its
+  opening minimum, and are counted in
+  `MonolithicSolverStats.negative_policy_events`. Because Rodas3 is not
+  positivity-preserving, setting `negative_tol=0.0` disables the
+  in-step positivity guard (preventing substep stalls) while still
+  raising `NegativeConcentrationError` if an active node commits with a
+  truncation-level undershoot ahead of a front entering zero; prefer
+  `negative_tol=None` (default) or a positive `negative_tol` under
+  `coupling='monolithic'`.
+- Each `StepReport` populates exact discrete boundary fluxes,
+  `nonlocal_`, `reaction_amounts`, `clamp_amounts`, per-reaction bulk
+  amounts `rate_amounts` (weighted by carrier capacity `w_r(x)`: the
+  common species capacity for default `add_reaction(..., per=None)`,
+  the declared phase volume fraction or species capacity for explicit
+  `per=...`, and `1.0` for plain `add_rate(..., per=None)` and dict
+  rates), and per-step `monolithic_solver_stats`
+  (`MonolithicSolverStats`). Matching `Column.mass_balance()`,
+  `reaction_amounts` integrates over all grid nodes (with Dirichlet
+  boundary fluxes including the matching boundary-cell reaction term)
+  and `clamp_amounts` is positive when negative concentrations are
+  lifted to zero, so
+  `dI = -top_flux - bottom_flux - nonlocal_ + reaction_amounts + clamp_amounts`
+  closes to roundoff. Cumulative statistics are available on
+  `column.monolithic_solver_stats` and saved in `StepState` checkpoints.
+- Use `reaction_backend.prepare(column)` to warm the compiled Numba
+  dispatcher before stepping. Updating diffusion, constants, or boundary
+  values between steps causes zero recompilations.
+- `StepState` checkpoints carry a `'monolithic'` schema marker so
+  checkpoints cannot be restored across `operator_split` and `monolithic`
+  columns.
+
 ## Tips
 
 1. **Transport schemes.** Set column defaults at construction. Each transported

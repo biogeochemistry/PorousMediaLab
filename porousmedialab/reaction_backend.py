@@ -22,6 +22,7 @@ from porousmedialab.desolver import ODESolverError
 
 
 _CACHE = OrderedDict()
+_MONO_CACHE = OrderedDict()
 _FAILED_BUILDS = OrderedDict()
 _CACHE_SIZE = 8
 _MAX_ATTEMPTS = np.iinfo(np.int64).max
@@ -182,6 +183,15 @@ def _power_digest():
     return sha256(source).hexdigest()
 
 
+@lru_cache(maxsize=1)
+def _mono_la_digest():
+    try:
+        source = resources.files('porousmedialab').joinpath('_monolithic_numba.py').read_bytes()
+    except (OSError, RuntimeError, TypeError):
+        return None
+    return sha256(source).hexdigest()
+
+
 @lru_cache(maxsize=_CACHE_SIZE)
 def _template_digest(template):
     return sha256(template.encode()).hexdigest()
@@ -295,6 +305,130 @@ def _dispatcher(numba, lowering, parallel):
                                disk_cache=power_digest is not None)
 
 
+def _monolithic_signature(numba):
+    t = numba.types
+    f1 = t.float64[::1]
+    f2 = t.float64[:, ::1]
+    f3 = t.float64[:, :, ::1]
+    i1 = t.int64[::1]
+    i2 = t.int64[:, ::1]
+    b1 = t.boolean[::1]
+    b2 = t.boolean[:, ::1]
+    u2 = t.uint8[:, ::1]
+    f0 = t.float64
+    i0 = t.int64
+    return (
+        f2, f0, f0, f0, f2, u2, i0,          # Y, dt, t0, max_step, P, PG, ph_row
+        f2, f2, f2, f2, b2,                  # diag_t, sub_t, sup_t, rhs_const, pinned
+        f2, f1, f2,                          # masses, volumes, rate_theta
+        b1, i1, i1, f1, f1,                  # is_transported, bc_top_kind, bc_bot_kind, bc_top_val, bc_bot_val
+        f2, f2, f1, f1, f2, f1,              # L_face, R_face, q_top, q_bot, exch_weight, exch_c0
+        f0, f1, f1, i0,                      # rtol, atol, floor, max_attempts
+        i1, i1, i1, i1, i1,                  # perm_y, comp_starts, comp_sizes, blk_offsets, single_idx
+        i1, i1, i1, i1, i1,                  # up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig
+        f1, f1, i2, f2, f2, f2, f2, f2, f2,  # LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, Up_blk, x_perm
+        f2, f2, f2, f2, f2, f2,              # F0, Fc0, Fc2, Fc3, F2, F3
+        f2, f2, f2,                          # Y2, Y3, Ynew
+        f2, f2, f2, f2, f2, f2, f2,          # K0, K1, K2, K3, w_vec, Cbar, rhs_tmp
+        f3, f2, f2, f2, f2,                  # J_chem, R0, R2, R3, dRw
+        f1, f1, f1, f1, f1, f1, f1,          # top_flux, top_adv, bot_flux, bot_adv, nonlocal_out, rxn_amounts, rate_amounts
+        i1, f1,                              # counters, step_info
+    )
+
+
+def _build_monolithic_dispatcher(numba, key, source, *, disk_cache):
+    name = f'pml_mono_{key}'
+    path = _cache_file(name, source) if disk_cache else None
+    locations = (path, None) if path is not None else (None,)
+    sig = _monolithic_signature(numba)
+    for location in locations:
+        try:
+            module = _module(numba, name, source, location, {})
+            run = module.monolithic_integrate
+            run.compile(sig)
+            compiled_now = True if location is None else (sum(run.stats.cache_misses.values()) > 0)
+            return module, run, compiled_now
+        except BaseException as exc:
+            sys.modules.pop(name, None)
+            if location is None or not isinstance(exc, OSError):
+                raise
+
+
+def _cached_monolithic_dispatcher(key):
+    with _CACHE_LOCK:
+        module = _MONO_CACHE.get(key)
+        if module is not None:
+            _MONO_CACHE.move_to_end(key)
+            return module.monolithic_integrate
+        failed = _FAILED_BUILDS.get(('monolithic', key))
+    if failed is not None:
+        raise _Unavailable('backend_compile_failed', failed)
+    return None
+
+
+def _compile_monolithic_cached(numba, lowering, key, template, *, disk_cache):
+    run = _cached_monolithic_dispatcher(key)
+    if run is not None:
+        return run, False
+    kernels = (lowering.source
+               .replace('def _rhs', '@jit\ndef _rhs')
+               .replace('def _rates', '@jit\ndef _rates'))
+    source = template + '\n' + kernels
+    try:
+        module, run, compiled_now = _build_monolithic_dispatcher(
+            numba, key, source, disk_cache=disk_cache)
+    except OSError as exc:
+        raise _Unavailable('backend_compile_failed', str(exc)) from exc
+    except (numba.core.errors.NumbaError, RuntimeError) as exc:
+        with _CACHE_LOCK:
+            _FAILED_BUILDS['monolithic', key] = str(exc)
+            if len(_FAILED_BUILDS) > _CACHE_SIZE:
+                _FAILED_BUILDS.popitem(last=False)
+        raise _Unavailable('backend_compile_failed', str(exc)) from exc
+    with _CACHE_LOCK:
+        _MONO_CACHE[key] = module
+        _MONO_CACHE.move_to_end(key)
+        if len(_MONO_CACHE) > _CACHE_SIZE:
+            stale = _MONO_CACHE.popitem(last=False)[1]
+            sys.modules.pop(stale.__name__, None)
+    return run, compiled_now
+
+
+def _monolithic_tableau_digest():
+    from porousmedialab import _monolithic
+    return (_monolithic.GAMMA, _monolithic.A, _monolithic.C, _monolithic.M_VEC, _monolithic.B_VEC)
+
+
+def _monolithic_dispatcher(numba, lowering):
+    """Compile or retrieve the cached monolithic Rodas3 Numba dispatcher."""
+    from porousmedialab import _monolithic_numba
+    template = _monolithic_numba.MONOLITHIC_DRIVER_SOURCE
+    la_digest = _mono_la_digest()
+    power_digest = _power_digest()
+    key = sha256(repr(('monolithic', lowering.key, _template_digest(template),
+                       _monolithic_tableau_digest(), la_digest, power_digest)).encode()).hexdigest()
+    run = _cached_monolithic_dispatcher(key)
+    if run is not None:
+        return run, key, False
+    with _CACHE_LOCK:
+        lock = _BUILD_LOCKS.get(('mono', key))
+        if lock is None:
+            lock = _BUILD_LOCKS[('mono', key)] = Lock()
+    with lock:
+        run, compiled_now = _compile_monolithic_cached(
+            numba, lowering, key, template,
+            disk_cache=(power_digest is not None and la_digest is not None))
+        return run, key, compiled_now
+
+
+def _monolithic_lowering(model, program):
+    cached = model.dynamic_functions.get('monolithic_lowering')
+    if cached is None or cached[0] is not program:
+        cached = program, reaction_lowering.lower(program, tuple(model.species), include_rates=True)
+        model.dynamic_functions['monolithic_lowering'] = cached
+    return cached[1]
+
+
 def _lowering(model, program):
     cached = model.dynamic_functions.get('reaction_lowering')
     if cached is None or cached[0] is not program:
@@ -304,18 +438,24 @@ def _lowering(model, program):
 
 
 def prepare(model) -> None:
-    """Warm the configured ROS3 dispatcher without advancing the model."""
+    """Warm the configured ROS3 or monolithic dispatcher without advancing the model."""
     model._validate_ph_coupling()
+    model._validate_coupling()
+    monolithic = getattr(model, 'coupling', 'operator_split') == 'monolithic'
     try:
-        numba = None if model.ph_coupling == 'implicit' else _import_numba()
+        numba = None if (model.ph_coupling == 'implicit' and not monolithic) else _import_numba()
         snapshot = model._reaction_setup_snapshot()
         snapshot._expression_check()
         program = snapshot._compile_reaction_program(snapshot._reaction_dcdt())
         constants = snapshot._reaction_constants()
         reaction_ir.validate_constants(constants, snapshot.N)
-        lowering = reaction_lowering.lower(program, tuple(snapshot.species))
+        lowering = reaction_lowering.lower(program, tuple(snapshot.species), include_rates=monolithic)
         lowering.params(constants, snapshot.N)
-        _dispatcher(numba or _import_numba(), lowering, snapshot.reaction_threads > 1)
+        if monolithic:
+            _, key, _ = _monolithic_dispatcher(numba or _import_numba(), lowering)
+            model._monolithic_last_dispatcher_key = key
+        else:
+            _dispatcher(numba or _import_numba(), lowering, snapshot.reaction_threads > 1)
     except _Unavailable as exc:
         raise RuntimeError(str(exc)) from None
 
