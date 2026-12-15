@@ -67,8 +67,14 @@ jobs:
           file: ./coverage.xml
           fail_ci_if_error: false
 
-  test-fast:
+  test-fast-shard:
+    name: test-fast (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
 
     steps:
       - uses: actions/checkout@v7
@@ -97,5 +103,47 @@ jobs:
       - name: Verify the optional engine
         run: poetry run python -c "from porousmedialab import reaction_backend; assert reaction_backend.available() is True"
 
-      - name: Run tests
-        run: poetry run pytest tests/
+      - name: Run tests (shard ${{ matrix.shard }}/4)
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL_SHARDS: 4
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          shard = int(os.environ["SHARD"]) - 1
+          total = int(os.environ["TOTAL_SHARDS"])
+          if not (0 <= shard < total):
+              raise SystemExit(f"Invalid shard index {shard + 1}/{total}")
+
+          paths = sorted(p.as_posix() for p in pathlib.Path("tests").rglob("test_*.py"))
+          selected = [p for i, p in enumerate(paths) if i % total == shard]
+          if not selected:
+              raise SystemExit(f"No test files selected for shard {shard + 1}/{total}")
+
+          print(f"Shard {shard + 1}/{total}: {len(selected)}/{len(paths)} test files", flush=True)
+          for path in selected:
+              print(f"  {path}", flush=True)
+
+          result = subprocess.run(["poetry", "run", "pytest", *selected], check=False)
+          sys.exit(result.returncode)
+          PY
+
+  test-fast:
+    name: test-fast
+    needs: [test-fast-shard]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Verify all test-fast shards passed
+        env:
+          SHARD_RESULT: ${{ needs.test-fast-shard.result }}
+        run: |
+          if [ "$SHARD_RESULT" != "success" ]; then
+            echo "test-fast-shard finished with result: $SHARD_RESULT" >&2
+            exit 1
+          fi
