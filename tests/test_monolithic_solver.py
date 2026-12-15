@@ -11,6 +11,8 @@ from scipy.linalg import expm
 from porousmedialab import (
     Column,
     Fixed,
+    MonolithicSolverError,
+    NegativeConcentrationError,
     NoFlux,
     TotalFlux,
     _monolithic,
@@ -964,3 +966,330 @@ def test_monolithic_cache_key_includes_rodas3_tableau(monkeypatch):
     monkeypatch.setattr(_monolithic, 'GAMMA', _monolithic.GAMMA + 1e-6)
     _, key2, _ = reaction_backend._monolithic_dispatcher(None, low)
     assert key1 != key2
+
+
+def _r4_coupled_problem(seed=101):
+    """Small 2-SCC coupled problem (upstream singleton 0 -> 2x2 block {1, 2}) for R4 LA tests."""
+    rng = np.random.default_rng(seed)
+    N, S_tot = 6, 3
+    active_idx = np.array([0, 1, 2], dtype=np.int64)
+    jac_keys = [(0, 0), (1, 0), (1, 1), (1, 2), (2, 1), (2, 2)]
+    J_chem = np.zeros((N, S_tot, S_tot), dtype=np.float64)
+    for n in range(N):
+        for r, c in jac_keys:
+            J_chem[n, r, c] = rng.normal(scale=1.5)
+        for s in range(S_tot):
+            J_chem[n, s, s] -= 4.0
+    diag_t = -rng.uniform(0.5, 2.0, size=(S_tot, N))
+    sub_t = rng.uniform(0.1, 0.5, size=(S_tot, N - 1))
+    sup_t = rng.uniform(0.1, 0.5, size=(S_tot, N - 1))
+    pinned = np.zeros((S_tot, N), dtype=np.bool_)
+    pinned[0, 0] = True
+    rhs = rng.normal(size=(N, S_tot))
+    rhs[pinned.T] = 0.0
+    return N, S_tot, active_idx, jac_keys, J_chem, diag_t, sub_t, sup_t, pinned, rhs
+
+
+@pytest.mark.skipif(not _HAS_NUMBA, reason='Numba not installed')
+def test_compiled_block_solver_factor_copies_jchem():
+    """R4-L2a: mutating J_chem in place after factor() must not alter solve()."""
+    N, S_tot, active_idx, jac_keys, J_chem, diag_t, sub_t, sup_t, pinned, rhs = _r4_coupled_problem(101)
+    plan = _monolithic.build_scc_plan(active_idx, jac_keys)
+    solver = _monolithic.CompiledBlockSolver(plan, S_tot, N, diag_t, sub_t, sup_t, pinned)
+    assert solver.factor(J_chem, 0.05)
+    x_before = solver.solve(rhs)
+    J_chem[:, 1, 0] += 50.0
+    x_after = solver.solve(rhs)
+    np.testing.assert_array_equal(x_after, x_before)
+
+
+@pytest.mark.parametrize('backend', _BACKENDS)
+def test_factor_bordered_copies_c(backend):
+    """R4-L2b: mutating C in place after factor_bordered() must not alter solve_bordered()."""
+    N, S_tot, active_idx, jac_keys, J_chem, diag_t, sub_t, sup_t, pinned, rhs = _r4_coupled_problem(102)
+    rng = np.random.default_rng(102)
+    m = 2
+    B = rng.normal(size=(N, S_tot, m))
+    B[pinned.T, :] = 0.0
+    C = rng.normal(size=(m, N, S_tot))
+    Dz = np.eye(m) * 8.0 + rng.normal(scale=0.2, size=(m, m))
+    rhs_z = rng.normal(size=(m,))
+    if backend == 'compiled':
+        plan = _monolithic.build_scc_plan(active_idx, jac_keys)
+        solver = _monolithic.CompiledBlockSolver(plan, S_tot, N, diag_t, sub_t, sup_t, pinned)
+    else:
+        solver = _monolithic.BandedLinearSolver(S_tot, N, active_idx, diag_t, sub_t, sup_t, pinned)
+    assert solver.factor(J_chem, 0.05)
+    assert solver.factor_bordered(B, C, Dz)
+    x0, z0 = solver.solve_bordered(rhs, rhs_z)
+    C += 25.0
+    x1, z1 = solver.solve_bordered(rhs, rhs_z)
+    np.testing.assert_array_equal(x1, x0)
+    np.testing.assert_array_equal(z1, z0)
+
+
+@pytest.mark.skipif(not _HAS_NUMBA, reason='Numba not installed')
+def test_compiled_block_solver_update_transport():
+    """R4-L2c: CompiledBlockSolver.update_transport copies, validates shapes, drops factors, matches fresh."""
+    N, S_tot, active_idx, jac_keys, J_chem, diag_t, sub_t, sup_t, pinned, rhs = _r4_coupled_problem(103)
+    plan = _monolithic.build_scc_plan(active_idx, jac_keys)
+    solver = _monolithic.CompiledBlockSolver(plan, S_tot, N, diag_t, sub_t, sup_t, pinned)
+    assert solver.factor(J_chem, 0.05)
+
+    diag2 = diag_t * 1.7 - 0.3
+    sub2 = sub_t * 0.6
+    sup2 = sup_t * 1.4
+    pin2 = pinned.copy()
+    pin2[2, -1] = True
+    rhs2 = rhs.copy()
+    rhs2[pin2.T] = 0.0
+
+    with pytest.raises(ValueError, match='shape'):
+        solver.update_transport(diag2[:, :-1], sub2, sup2, pin2)
+    with pytest.raises(ValueError, match='shape'):
+        solver.update_transport(diag2, sub2[:, :-1], sup2, pin2)
+    with pytest.raises(ValueError, match='shape'):
+        solver.update_transport(diag2, sub2, sup2, pin2[:, :-1])
+
+    diag2_orig = diag2.copy()
+    sub2_orig = sub2.copy()
+    sup2_orig = sup2.copy()
+    pin2_orig = pin2.copy()
+    solver.update_transport(diag2, sub2, sup2, pin2)
+    with pytest.raises(RuntimeError, match='factor'):
+        solver.solve(rhs2)
+    # Mutating caller arrays after update_transport must not affect the solver
+    diag2[:] = np.nan
+    sub2[:] = np.nan
+    sup2[:] = np.nan
+    pin2[:] = False
+    assert solver.factor(J_chem, 0.05)
+    x_upd = solver.solve(rhs2)
+
+    fresh = _monolithic.CompiledBlockSolver(plan, S_tot, N, diag2_orig, sub2_orig, sup2_orig, pin2_orig)
+    assert fresh.factor(J_chem, 0.05)
+    x_ref = fresh.solve(rhs2)
+    np.testing.assert_array_equal(x_upd, x_ref)
+
+
+@pytest.mark.skipif(not _HAS_NUMBA, reason='Numba not installed')
+@pytest.mark.parametrize('bad_val', [np.nan, np.inf, -np.inf])
+def test_lu_inplace_rejects_upper_nonfinite(bad_val):
+    """R4-L3a: _lu_inplace returns False when U row k holds NaN/Inf with zero column below."""
+    from porousmedialab import _monolithic_numba
+    mat = np.array([[1.0, bad_val], [0.0, 1.0]], dtype=np.float64)
+    piv = np.empty(2, dtype=np.int64)
+    assert not _monolithic_numba._lu_inplace(mat, piv)
+
+
+@pytest.mark.parametrize('backend', _BACKENDS)
+def test_factor_bordered_rejects_upper_nonfinite_dz(backend):
+    """R4-L3a: factor_bordered with zero C and upper-triangular NaN in Dz returns False on both backends."""
+    N, S_tot, active_idx, jac_keys, J_chem, diag_t, sub_t, sup_t, pinned, _ = _r4_coupled_problem(104)
+    B = np.zeros((N, S_tot, 2), dtype=np.float64)
+    C = np.zeros((2, N, S_tot), dtype=np.float64)
+    Dz = np.array([[1.0, np.nan], [0.0, 1.0]], dtype=np.float64)
+    if backend == 'compiled':
+        plan = _monolithic.build_scc_plan(active_idx, jac_keys)
+        solver = _monolithic.CompiledBlockSolver(plan, S_tot, N, diag_t, sub_t, sup_t, pinned)
+    else:
+        solver = _monolithic.BandedLinearSolver(S_tot, N, active_idx, diag_t, sub_t, sup_t, pinned)
+    assert solver.factor(J_chem, 0.05)
+    assert not solver.factor_bordered(B, C, Dz)
+
+
+@pytest.mark.parametrize('backend', _BACKENDS)
+def test_factor_block_rejects_nonfinite_up_blk(backend):
+    """R4-L3b: 2-species core block with sup_t = NaN and sub_t = 0 returns False on both backends."""
+    N, S_tot = 4, 2
+    active_idx = np.array([0, 1], dtype=np.int64)
+    jac_keys = [(0, 0), (0, 1), (1, 0), (1, 1)]
+    J_chem = np.zeros((N, S_tot, S_tot), dtype=np.float64)
+    for n in range(N):
+        J_chem[n] = np.array([[-2.0, 0.5], [0.4, -3.0]])
+    diag_t = -np.ones((S_tot, N), dtype=np.float64)
+    sub_t = np.zeros((S_tot, N - 1), dtype=np.float64)
+    sup_t = np.zeros((S_tot, N - 1), dtype=np.float64)
+    sup_t[0, 1] = np.nan
+    pinned = np.zeros((S_tot, N), dtype=np.bool_)
+    if backend == 'compiled':
+        plan = _monolithic.build_scc_plan(active_idx, jac_keys)
+        solver = _monolithic.CompiledBlockSolver(plan, S_tot, N, diag_t, sub_t, sup_t, pinned)
+    else:
+        solver = _monolithic.BandedLinearSolver(S_tot, N, active_idx, diag_t, sub_t, sup_t, pinned)
+    assert not solver.factor(J_chem, 0.05)
+
+
+@pytest.mark.skipif(not _HAS_NUMBA, reason='Numba not installed')
+def test_compiled_block_solver_update_transport_shape_mismatch():
+    """CompiledBlockSolver.update_transport rejects mismatched transport array shapes."""
+    S_tot, N = 2, 4
+    active_idx = np.arange(S_tot, dtype=np.int64)
+    plan = _monolithic.build_scc_plan(active_idx, [(0, 0), (0, 1), (1, 0), (1, 1)])
+    diag_t = np.full((S_tot, N), -1.0)
+    sub_t = np.full((S_tot, N - 1), 0.5)
+    sup_t = np.full((S_tot, N - 1), 0.5)
+    pinned = np.zeros((S_tot, N), dtype=np.bool_)
+    solver = _monolithic.CompiledBlockSolver(plan, S_tot, N, diag_t, sub_t, sup_t, pinned)
+
+    with pytest.raises(ValueError, match='shape'):
+        solver.update_transport(diag_t, sub_t, np.zeros((S_tot, N)), pinned)
+    with pytest.raises(ValueError, match='shape'):
+        solver.update_transport(np.zeros((S_tot, N + 1)), sub_t, sup_t, pinned)
+    with pytest.raises(ValueError, match='shape'):
+        solver.update_transport(diag_t, np.zeros((S_tot, N)), sup_t, pinned)
+    with pytest.raises(ValueError, match='shape'):
+        solver.update_transport(diag_t, sub_t, sup_t, np.zeros((S_tot, N + 1), dtype=np.bool_))
+
+
+def test_positivity_floor_clamps_to_ten_atol():
+    """positivity_floor clamps base to -min(ntol, 10*atol) when negative_tol > 10*atol."""
+    col = Column(1.0, 0.25, 0.1, 0.01, streaming=True, ode_method='batched_stiff',
+                 coupling='monolithic', negative_policy='raise', negative_tol=1e-2,
+                 atol=1e-6, porosity=0.8)
+    col.add_species('A', D=1.0, init_conc=0.5, phase='aqueous', top=Fixed(0.5), bottom=NoFlux())
+    tr = _monolithic.build_transport(col, 0.01)
+    Y0 = np.asarray([col.profiles['A']], dtype=np.float64)
+    floor, commit_floor, ntols = _monolithic.positivity_floor(col, tr, Y0, col._negative_policies())
+    assert ntols[0] == pytest.approx(1e-2)
+    assert floor[0] == pytest.approx(-1e-5)
+    assert commit_floor[0] == pytest.approx(-1e-5)
+
+
+@pytest.mark.skipif(not _HAS_NUMBA, reason='Numba not installed')
+def test_implicit_ph_upstream_scc_compiled_parity():
+    """Compiled vs NumPy step parity when pH-dependent rate drives IFT upstream SCC coupling."""
+    x = np.linspace(0.0, 1.0, 6)
+    dt = 0.01
+
+    def _run(backend):
+        col = Column.from_grid(x, 0.1, dt, streaming=True, ode_method='batched_stiff',
+                               ph_coupling='implicit', coupling='monolithic',
+                               reaction_backend=backend, porosity=0.8, rtol=1e-6, atol=1e-10)
+        col.add_species('DIC', D=10.0, init_conc=1.2, phase='aqueous', top=Fixed(1.5), bottom=NoFlux())
+        col.add_species('Bg', D=10.0, init_conc=0.2, phase='aqueous', top=Fixed(0.2), bottom=NoFlux(),
+                        negative_policy='allow')
+        col.add_species('S', D=5.0, init_conc=0.4, phase='aqueous', top=Fixed(0.4), bottom=NoFlux())
+        col.add_acid(['H2CO3', 'HCO3', 'CO3'], pKa=[6.3, 10.3], charge=0, total='DIC')
+        col.add_background_charge('Bg')
+        col.constants.update(k_ph=5.0)
+        # S depends on DIC/Bg via H2CO3 (implicit pH IFT), while DIC/Bg do not depend on S -> upstream SCC edge
+        col.add_reaction('r_up', 'S -> ', 'k_ph * S * H2CO3 / (1e-6 + HCO3)')
+        rep = col.step(dt)
+        return col, rep
+
+    c_np, r_np = _run('numpy')
+    c_cp, r_cp = _run('compiled')
+    for nm in ('DIC', 'Bg', 'S', 'pH'):
+        np.testing.assert_allclose(c_cp.profiles[nm], c_np.profiles[nm], rtol=1e-6, atol=1e-10)
+    assert r_cp.top_flux['S'] == pytest.approx(r_np.top_flux['S'], rel=1e-6, abs=1e-12)
+
+
+@pytest.mark.parametrize('backend', _BACKENDS)
+def test_warm_negative_dirichlet_and_zero_tol_negative_opening(backend):
+    """Warm Fixed(-0.1) under raise fails; set_state negative opening + negative_tol=0.0 behaves."""
+    col = Column(1.0, 0.25, 0.1, 0.01, streaming=True, ode_method='batched_stiff',
+                 coupling='monolithic', reaction_backend=backend,
+                 negative_policy='raise', negative_tol=1e-6, atol=1e-8, porosity=0.8)
+    col.add_species('A', D=1.0, init_conc=0.5, phase='aqueous', top=Fixed(0.5), bottom=NoFlux())
+    col.step(0.01)
+    col.set_boundary('A', top=Fixed(-0.1))
+    with pytest.raises(NegativeConcentrationError):
+        col.step(0.01)
+
+    col0 = Column(1.0, 0.25, 0.1, 0.01, streaming=True, ode_method='batched_stiff',
+                  coupling='monolithic', reaction_backend=backend,
+                  negative_policy='raise', negative_tol=0.0, atol=1e-8, porosity=0.8)
+    col0.add_species('A', D=1.0, init_conc=0.5, phase='aqueous', top=Fixed(0.0), bottom=NoFlux())
+    opening = np.array([0.0, -1e-4, 0.2, 0.2, 0.2], dtype=np.float64)
+    col0.set_state({'A': opening})
+    # Pure diffusion lifts node 1 well above 0 (to ~+0.025), so strict commit floor passes
+    col0.step(0.01)
+    assert col0.profiles['A'][1] > 0.01
+    assert np.all(col0.profiles['A'] >= 0.0)
+
+
+@pytest.mark.parametrize('backend', _BACKENDS)
+def test_attempt_limit_reports_last_positivity_violation(backend):
+    """MonolithicSolverError('attempt_limit') reports species/node of last positivity violation."""
+    col = Column(1.0, 0.5, 0.1, 0.1, streaming=True, ode_method='batched_stiff',
+                 coupling='monolithic', reaction_backend=backend,
+                 negative_policy='raise', negative_tol=1e-8, atol=1e-2, rtol=1e-2,
+                 ode_max_substeps=3, non_negative_rates=False, porosity=1.0)
+    col.add_species('A', D=0.01, init_conc=0.0, phase='aqueous', top=NoFlux(), bottom=NoFlux())
+    col.constants['k_sink'] = 10.0
+    col.add_rate('drain', 'k_sink')
+    col.dcdt['A'] = '-drain'
+    with pytest.raises(MonolithicSolverError) as exc_info:
+        col.step(0.1)
+    assert exc_info.value.reason == 'attempt_limit'
+    assert exc_info.value.species == 'A'
+    assert exc_info.value.node == 0
+
+
+@pytest.mark.parametrize('backend', _BACKENDS)
+def test_time_dependent_rate_restart_determinism(backend):
+    """TIME-dependent rate under monolithic is deterministic across checkpoint restart."""
+    def _make():
+        col = Column(1.0, 0.25, 0.2, 0.02, streaming=True, ode_method='batched_stiff',
+                     coupling='monolithic', reaction_backend=backend,
+                     porosity=0.8, rtol=1e-6, atol=1e-10)
+        col.add_species('A', D=1.0, init_conc=1.0, phase='aqueous', top=Fixed(1.0), bottom=NoFlux())
+        col.constants['k0'] = 2.0
+        col.add_reaction('r_t', 'A -> ', 'k0 * (1.0 + TIME) * A')
+        return col
+
+    c_full = _make()
+    c_full.step(0.02)
+    c_full.step(0.02)
+    c_full.step(0.02)
+
+    c_split = _make()
+    c_split.step(0.02)
+    st = pickle.loads(pickle.dumps(c_split.get_state()))
+    c_restored = _make()
+    c_restored.set_state(st)
+    c_restored.step(0.02)
+    c_restored.step(0.02)
+    np.testing.assert_array_equal(c_restored.profiles['A'], c_full.profiles['A'])
+
+
+@pytest.mark.skipif(not _HAS_NUMBA, reason='Numba not installed')
+def test_compiled_implicit_ph_raise_kink_where_lowering():
+    """Combined ph_coupling='implicit' + negative_policy='raise' + #155 kink + lazy where()."""
+    x = np.linspace(0.0, 1.0, 4)
+    col = Column.from_grid(x, 0.1, 0.01, streaming=True, ode_method='batched_stiff',
+                           ph_coupling='implicit', coupling='monolithic',
+                           reaction_backend='compiled', negative_policy='raise',
+                           porosity=0.8, rtol=1e-6, atol=1e-10)
+    col.add_species('A', D=5.0, init_conc=0.5, phase='aqueous', top=Fixed(0.5), bottom=NoFlux())
+    col.add_species('B', D=5.0, init_conc=0.2, phase='aqueous', top=Fixed(0.2), bottom=NoFlux())
+    col.add_species('DIC', D=5.0, init_conc=1.5, phase='aqueous', top=Fixed(1.5), bottom=NoFlux())
+    col.add_species('Bg', D=5.0, init_conc=0.0, phase='aqueous', top=NoFlux(), bottom=NoFlux(),
+                    negative_policy='allow')
+    col.add_acid(['H2CO3', 'HCO3', 'CO3'], pKa=[6.3, 10.3], charge=0, total='DIC')
+    col.add_background_charge('Bg')
+    col.constants.update(k1=3.0, k2=2.0)
+    col.add_reaction('r_kink_ph', 'A -> B', 'k1 * (A - B) * (H2CO3 / (1e-6 + HCO3))')
+    col.add_reaction('r_where_ph', 'B -> ', 'where(A > 0.1, k2 * B * HCO3, 0.0)')
+    col._refresh_implicit_ph_bindings()
+    snap, prog, consts, mod, P_T, PG_T = _compiled_monolithic_module(col)
+    Y = np.asarray([snap.profiles[nm] for nm in snap.species], dtype=np.float64)
+    Y[0, 1] = 0.2  # A == B kink at node 1
+    Y[0, 2] = 0.05  # A <= 0.1 inactive where branch at node 2
+    V = np.ones_like(Y)
+    V[-1, :] = 0.0
+    F_ref, J_ref = prog.rhs_jac(Y, consts, np.arange(snap.N))
+    R_ref, dR_ref = prog.rates_jvp(Y, V, consts, np.arange(snap.N))
+    S = len(snap.species)
+    F_lo = np.empty((S, snap.N))
+    J_lo = np.empty((snap.N, S, S))
+    R_lo = np.empty_like(R_ref)
+    dR_lo = np.empty_like(dR_ref)
+    for n in range(snap.N):
+        mod._rhs_jac(Y[:, n], P_T[n], PG_T[n], F_lo[:, n], J_lo[n])
+        mod._rates_jvp(Y[:, n], V[:, n], P_T[n], PG_T[n], R_lo[:, n], dR_lo[:, n])
+    np.testing.assert_allclose(F_lo[:-1], F_ref[:-1], rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(J_lo[:, :-1, :-1], J_ref[:, :-1, :-1], rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(R_lo, R_ref, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(dR_lo, dR_ref, rtol=1e-13, atol=1e-14)

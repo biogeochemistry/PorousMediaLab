@@ -1073,6 +1073,89 @@ Requirements and behavior under `coupling='monolithic'`:
   checkpoints cannot be restored across `operator_split` and `monolithic`
   columns.
 
+### Finite well-mixed top reservoir (`Reservoir`)
+
+Under `coupling='monolithic'`, aqueous transported species can couple their top
+boundary to a finite well-mixed overlying water reservoir of height `H = V_contact / A_sed`
+(in model length units) with optional constant source `S` (amount per bulk area
+per model time, negative values allowed):
+
+```python
+from porousmedialab import Column, Fixed, NoFlux, Reservoir
+
+column.add_species(
+    'O2', D=120.0, init_conc=0.1, phase='aqueous',
+    top=Reservoir(height=377.89, conc=0.112, source=0.0),
+    bottom=NoFlux(),
+)
+# Daily update between steps (height, one-shot reset conc, source):
+column.set_boundary('O2', top=Reservoir(377.89, conc=0.108, source=0.0))
+```
+
+Governing balance (inward-to-sediment positive `J`):
+
+```text
+H * dC_top/dt = -J_top - J_irr + S
+```
+
+Because `Column` uses a vertex-centred grid, node 0 has half control volume
+`V0` and capacity `m0 = V0 * kappa_0`. Continuity `C_0 = C_top` lumps the
+reservoir and node-0 half cell into one unknown `z = C_top = C_0` with capacity
+`H + m0`, solved implicitly inside the same Rodas3 step and implicit pH system.
+In the limit `H -> inf`, trajectories and `top_flux` converge to `Fixed(C0)` at
+`O(1/H)`.
+
+Update semantics and requirements:
+
+- **One-shot `conc` reset vs continuity.** Passing `Reservoir(H, conc=C0, source=S)`
+  updates `H` and `S` and schedules a one-shot reset to `C0` for the next
+  `step()`. At step start, node 0 is conservatively equilibrated with the
+  reservoir without creating mass:
+  `Delta_bw = m0 * (C0_old - C0) / (H + m0)` and `C_eq = C0 + Delta_bw`.
+  Passing `conc=None` updates `H` and `S` while keeping the evolved `C_top`
+  (on first attach, starting from the current node-0 value with `Delta_bw = 0`).
+  Passing a plain number `set_boundary(name, top=v)` while the species is a
+  reservoir keeps `H` and `S` and schedules a reset to `float(v)`. Switching
+  to `Fixed`, `Flux`, `TotalFlux`, or `NoFlux` leaves reservoir mode and clears
+  the reservoir configuration and any pending reset.
+- **Discrete conservation identities.** When at least one reservoir is attached,
+  `StepReport.reservoir_top` and `StepReport.reservoir_delta` return read-only
+  mappings in registration order (`None` when no reservoir is attached).
+  `reservoir_delta` is accumulated directly from `H * (Delta_bw + sum dz)` to
+  avoid catastrophic cancellation at large `H`, and satisfies:
+  - Sediment (unchanged, `mass_balance()` closes untouched):
+    `dI_sed = -top_flux - bottom_flux - nonlocal_ + reaction_amounts + clamp_amounts`
+  - Reservoir:
+    `reservoir_delta = top_flux + nonlocal_ + S * dt`
+  - Combined:
+    `dI_sed + reservoir_delta = S * dt - bottom_flux + reaction_amounts + clamp_amounts`
+- **Positivity and uptake bound.** For `'raise'` (`negative_tol > 0`), `z` uses
+  the in-step and commit floor `min(-min(negative_tol, atol), min(0, C_eq))`;
+  for `'raise'` with `negative_tol=0.0`, the in-step positivity guard is off
+  and commit enforces the strict floor `min(0, C_eq)` at node 0; for `'clip'`,
+  `z` uses `min(-atol, min(0, C_eq))` and is never clipped at node 0 so the
+  reservoir identity closes exactly. Consequently, uptake satisfies
+  `-(top_flux + nonlocal_) <= H * (C_top_start + atol) + S * dt`. A negative
+  source `S < 0` that exceeds the reservoir inventory raises
+  `MonolithicSolverError('underflow')` and rolls back the step.
+- **Scope and free gases.** `Reservoir` is supported only on `Column` with
+  `coupling='monolithic'`, on the top boundary, for aqueous transported solutes,
+  and with `c0='top'` when nonlocal exchange is attached. Legacy
+  `bc_top_type='reservoir'`, `('reservoir', v)` tuples, and boundary schedules
+  are rejected with `ValueError`. A free gas declared with `phase='aqueous'`
+  (such as dissolved/ebullitive `CH4g` sharing pore-water porosity) cannot be
+  distinguished automatically and should stay on `Fixed(0.0)` by caller choice.
+- **Checkpoints and restarts.** `C_top` lives in `profiles[name][0]` with no
+  second copy; unconsumed `conc` resets are stored in
+  `StepState.reservoir_pending`. `reset()` restores the pre-first-step pending
+  reset while keeping `H` and `S`. When restoring a checkpoint and updating
+  daily forcing, follow **restore, then configure** (`set_state(checkpoint)`
+  before `set_boundary(...)`), because `set_state(StepState)` overwrites
+  `reservoir_pending` from the checkpoint whereas `set_state(mapping)` updates
+  profiles only and preserves any pending reset. Updating `H`, `conc`, `source`,
+  `D`, `alpha`, constants, or the set of reservoir species causes zero Numba
+  recompilations.
+
 ## Tips
 
 1. **Transport schemes.** Set column defaults at construction. Each transported

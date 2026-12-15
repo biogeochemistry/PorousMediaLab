@@ -319,10 +319,13 @@ def _monolithic_signature(numba):
     i0 = t.int64
     return (
         f2, f0, f0, f0, f2, u2, i0,          # Y, dt, t0, max_step, P, PG, ph_row
-        f2, f2, f2, f2, b2,                  # diag_t, sub_t, sup_t, rhs_const, pinned
+        f2, f2, f2, f2, b2, b2,              # diag_t, sub_t, sup_t, rhs_const, pinned, pinned_eff
         f2, f1, f2,                          # masses, volumes, rate_theta
         b1, i1, i1, f1, f1,                  # is_transported, bc_top_kind, bc_bot_kind, bc_top_val, bc_bot_val
         f2, f2, f1, f1, f2, f1,              # L_face, R_face, q_top, q_bot, exch_weight, exch_c0
+        i1, f1, f1, f1, f1, f1, f1,          # res_idx, res_S, res_m0, res_den, res_eps, res_Wsum, res_floor
+        f2, f2, f2, f2, f3, f3,              # res_alpha, res_Wirr, C_node0, C_diag, B_res, W_perm
+        f2, f2, i1, f1, f1, f1,              # Dz_res, Sc_res, scpiv_res, rhs_z, z_out, dz_accum
         f0, f1, f1, i0,                      # rtol, atol, floor, max_attempts
         i1, i1, i1, i1, i1,                  # perm_y, comp_starts, comp_sizes, blk_offsets, single_idx
         i1, i1, i1, i1, i1,                  # up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig

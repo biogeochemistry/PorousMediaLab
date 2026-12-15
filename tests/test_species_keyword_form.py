@@ -248,7 +248,8 @@ def test_conflict_precedence_uses_argument_order():
 @pytest.mark.parametrize('side,value', [('top', 0.231), ('top', 'flux'), ('bottom', ('dirichlet', 1))])
 def test_non_object_boundary_fails_before_theta_inference(side, value):
     _assert_rejected(_column(), TypeError,
-                     f"add_species('O2'): {side} must be Fixed, Flux, TotalFlux or NoFlux, got {value!r}",
+                     f"add_species('O2'): {side} must be Fixed, Flux, TotalFlux, NoFlux or Reservoir (top only), "
+                     f"got {value!r}",
                      'O2', **{side: value})
 
 

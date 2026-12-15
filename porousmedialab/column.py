@@ -35,7 +35,8 @@ _BOUNDARY_FIELDS = ('bc_top_value', 'bc_top_type', 'bc_bot_value', 'bc_bot_type'
 _BOUNDARY_ARGS = ('bc_top_type', 'bc_top_value', 'bc_bot_type', 'bc_bot_value')
 _BOUNDARY_SIDES = ('top', 'bottom')
 _EMPTY_BOUNDARY = (None, None)
-_BOUNDARY_UNDO = (*_BOUNDARY_ARGS, '_bc_inputs', '_bc_cache', '_bc_end', '_exchange_levels')
+_BOUNDARY_UNDO = (*_BOUNDARY_ARGS, '_bc_inputs', '_bc_cache', '_bc_end', '_exchange_levels',
+                  '_reservoir', '_reservoir_pending', '_reservoir_seed_pending')
 _LEGACY_SPECIES_ORDER = ('theta', 'name', 'D', 'init_conc', *_BOUNDARY_FIELDS, 'w',
                          'int_transport', 'allow_negative')
 
@@ -130,7 +131,7 @@ def _boundary_condition(name, side, value):
         return boundary.NoFlux()
     if isinstance(value, boundary._Condition):
         return value
-    raise TypeError(f"add_species({name!r}): {side} must be Fixed, Flux, TotalFlux or NoFlux, "
+    raise TypeError(f"add_species({name!r}): {side} must be Fixed, Flux, TotalFlux, NoFlux or Reservoir (top only), "
                     f"got {value!r}")
 
 
@@ -143,6 +144,16 @@ def _check_boundary_input(name, given, used, mobile):
                          f"(mobile=False); omit {', '.join(given)}")
 
 
+def _condition_pair_fields(name, sides):
+    top = _boundary_condition(name, 'top', sides[0])
+    bottom = _boundary_condition(name, 'bottom', sides[1])
+    if isinstance(bottom, boundary.Reservoir):
+        raise ValueError("Reservoir is supported only on the top boundary")
+    if isinstance(top, boundary.Reservoir):
+        return top, 'reservoir', bottom.value, bottom.kind
+    return top.value, top.kind, bottom.value, bottom.kind
+
+
 def _boundary_fields(name, sides, fields, *, legacy, mobile):
     """Resolve the object form to the four existing boundary fields."""
     given = [side for side, value in zip(_BOUNDARY_SIDES, sides) if value is not None]
@@ -152,9 +163,7 @@ def _boundary_fields(name, sides, fields, *, legacy, mobile):
         return fields
     if isinstance(mobile, (bool, np.bool_)) and not mobile:
         return fields
-    top = _boundary_condition(name, 'top', sides[0])
-    bottom = _boundary_condition(name, 'bottom', sides[1])
-    return top.value, top.kind, bottom.value, bottom.kind
+    return _condition_pair_fields(name, sides)
 
 
 def _check_phase(phase):
@@ -345,6 +354,8 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _validate_coupling(self, *, dt=None):
         if self.coupling != 'monolithic':
+            if any(self._is_active_reservoir(sp) for sp in self.species.values()):
+                raise ValueError("Reservoir top boundary requires coupling='monolithic'")
             return
         if not self.streaming:
             raise ValueError("coupling='monolithic' requires streaming=True")
@@ -353,9 +364,64 @@ class Column(ColumnPlottingMixin, Lab):
         if self.reaction_threads != 1:
             raise ValueError("coupling='monolithic' requires reaction_threads=1")
         self._validate_monolithic_features()
+        self._validate_all_reservoirs()
         self._reaction_atol()
         if dt is not None:
             self._validate_monolithic_boundary_plan(dt)
+
+    def _has_other_phased_species(self, species):
+        return any(sp.get('phase') is not None for sp in self.species.values() if sp is not species)
+
+    def _validate_reservoir_carrier(self, name, species):
+        if not species['int_transport']:
+            raise ValueError(
+                f"Reservoir top boundary needs a transported pore-water species; {name!r} is immobile")
+        if species.get('phase') == 'solid' or species.get('density') is not None:
+            raise ValueError(
+                f"Reservoir top boundary applies to pore-water solutes; {name!r} is a solid species")
+        if any(eq['gas'] == name for eq in self.henry_law_equations):
+            raise ValueError(
+                f"Reservoir top boundary applies to pore-water solutes; "
+                f"{name!r} is the gas or sorbed side of a partition equilibrium")
+        if species.get('phase') is None and self._has_other_phased_species(species):
+            raise ValueError(
+                f"Species {name!r} has no phase; in a model with declared phases only "
+                "phase='aqueous' species support Reservoir")
+
+    @staticmethod
+    def _is_active_reservoir(species):
+        if '_reservoir' in species:
+            return True
+        if species.get('bc_top_type') != 'reservoir':
+            return False
+        return not species.get('_bc_inputs', _EMPTY_BOUNDARY)[0]
+
+    def _check_reservoir_conc_negative(self, name, species, conc, *, new_species=False):
+        policy = species['negative_policy'] or self._negative_policy
+        if policy != 'raise' or species.get('allow_negative'):
+            return
+        values = np.full(self.N, np.nan)
+        values[0] = float(conc)
+        if new_species:
+            self._check_negative('input', 0, {name: values}, {name: species['concentration'][:, 0]},
+                                 species={name: species})
+        else:
+            self._check_negative('input', 1 if self._stream_started else 0, {name: values}, self.profiles)
+
+    def _validate_reservoir_species(self, name, species, res=None, *, new_species=False):
+        if self.coupling != 'monolithic':
+            raise ValueError("Reservoir top boundary requires coupling='monolithic'")
+        self._validate_reservoir_carrier(name, species)
+        if '_exchange_alpha' in species and species.get('_exchange_c0') is not None:
+            raise ValueError(f"Reservoir species {name!r} requires nonlocal exchange with c0='top'")
+        conc = res.conc if res is not None else species.get('_reservoir_pending')
+        if conc is not None:
+            self._check_reservoir_conc_negative(name, species, conc, new_species=new_species)
+
+    def _validate_all_reservoirs(self):
+        for name, sp in self.species.items():
+            if self._is_active_reservoir(sp):
+                self._validate_reservoir_species(name, sp)
 
     def _validate_monolithic_features(self):
         if self._has_acid_base() and self.ph_coupling != 'implicit':
@@ -598,6 +664,26 @@ class Column(ColumnPlottingMixin, Lab):
                                  f"{difference:.3g}). Omit theta to use the porosity, or omit phase")
         return theta, phase
 
+    def _parse_initial_reservoir(self, top, top_type, bot_type):
+        reservoir = top if isinstance(top, boundary.Reservoir) else None
+        top_kind = _lower_bc_type(top_type)
+        bot_kind = _lower_bc_type(bot_type)
+        if (reservoir is None and top_kind == 'reservoir') or bot_kind == 'reservoir':
+            raise ValueError(
+                "Legacy bc_top_type='reservoir' is not supported; pass "
+                "top=Reservoir(height=..., conc=..., source=...)")
+        return reservoir, 0.0 if reservoir is not None else top, top_kind, bot_kind
+
+    def _attach_initial_reservoir(self, name, species, reservoir):
+        if reservoir is None:
+            return
+        self._validate_reservoir_species(name, species, reservoir, new_species=True)
+        species['bc_top_value'] = (float(reservoir.conc) if reservoir.conc is not None
+                                   else float(species['concentration'][0, 0]))
+        species['_reservoir'] = replace(reservoir, conc=None)
+        species['_reservoir_pending'] = reservoir.conc
+        species['_reservoir_seed_pending'] = reservoir.conc
+
     def _register_species_fields(self, name, theta, D, init_conc, boundaries, w, int_transport,
                                  allow_negative, *, negative_policy, mobile, phase, density,
                                  time_weight, advection, atol=None):
@@ -611,9 +697,10 @@ class Column(ColumnPlottingMixin, Lab):
         scheme = self._species_transport_scheme(name, int_transport, time_weight, advection)
         signed, policy = self._species_negative_fields(name, allow_negative, negative_policy)
         top, top_type, bottom, bot_type = boundaries
+        reservoir, top_val, top_kind, bot_kind = self._parse_initial_reservoir(top, top_type, bot_type)
         species = DotDict(
-            bc_top_value=top, bc_top_type=_lower_bc_type(top_type),
-            bc_bot_value=bottom, bc_bot_type=_lower_bc_type(bot_type),
+            bc_top_value=top_val, bc_top_type=top_kind,
+            bc_bot_value=bottom, bc_bot_type=bot_kind,
             theta=np.ones(self.N) * theta, D=D, init_conc=init_conc,
             concentration=np.zeros((self.N, self.time.size)),
             rates=np.zeros((self.N, self.time.size)),
@@ -629,6 +716,7 @@ class Column(ColumnPlottingMixin, Lab):
             species['atol'] = atol
         self._init_boundary_budget(species)
         species['concentration'][:, 0] = init_conc
+        self._attach_initial_reservoir(name, species, reservoir)
         self._seed_boundary_inputs(name, species)
         self._register_column_species(name, species)
 
@@ -835,7 +923,7 @@ class Column(ColumnPlottingMixin, Lab):
         transported = species['int_transport']
         if transported:
             if self.streaming:
-                desolver._validate_bc_combination(species['bc_top_type'], species['bc_bot_type'])
+                self._bc_kinds(species)
                 self._validate_stream_boundary_values(species['bc_top_value'], species['bc_bot_value'])
                 species.update(_lu_cache=OrderedDict(), B=None)
                 self._pin_setup_profile(species)
@@ -1056,18 +1144,25 @@ class Column(ColumnPlottingMixin, Lab):
         if not species['int_transport']:
             return
         start = float(self.time[0])
-        inputs = self._fixed_boundary_inputs(name, tuple(species[key] for key in _BOUNDARY_ARGS), start)
+        raw_args = tuple(species[key] for key in _BOUNDARY_ARGS)
+        is_res = raw_args[0] == 'reservoir'
+        seed_args = ('dirichlet', *raw_args[1:]) if is_res else raw_args
+        inputs = self._fixed_boundary_inputs(name, seed_args, start)
         if not any(map(boundary.keep_input, inputs)):
             return
-        desolver._validate_bc_combination(species['bc_top_type'], species['bc_bot_type'])
+        desolver._validate_bc_combination(seed_args[0], seed_args[2])
         args, _, cache = self._boundary_levels(name, species, inputs, start, start)
         policy = species['negative_policy'] or self._negative_policy
         if policy == 'raise' and not species['allow_negative']:
             values = self._dirichlet_values(*args)
             self._check_negative('input', 0, {name: values}, {name: species['concentration'][:, 0]},
                                  species={name: species})
-        species.update(zip(_BOUNDARY_ARGS, args))
-        self._store_boundary_inputs(species, inputs, cache)
+        if is_res:
+            species.update(bc_bot_type=args[2], bc_bot_value=args[3])
+            self._store_boundary_inputs(species, (None, inputs[1]), (None, cache[1]))
+        else:
+            species.update(zip(_BOUNDARY_ARGS, args))
+            self._store_boundary_inputs(species, inputs, cache)
 
     @staticmethod
     def _reject_water_flow_source(name):
@@ -1102,7 +1197,11 @@ class Column(ColumnPlottingMixin, Lab):
     @staticmethod
     def _boundary_input_kinds(species, inputs):
         for key, entries in zip(_BOUNDARY_ARGS[::2], inputs):
-            yield dict.fromkeys(str(entry.kind).lower() for entry in entries) if entries else (species[key],)
+            if entries:
+                yield dict.fromkeys(str(entry.kind).lower() for entry in entries)
+            else:
+                kind = species[key]
+                yield ('dirichlet',) if kind == 'reservoir' else (kind,)
 
     def _validate_boundary_inputs(self, name, species, inputs):
         if species.get('_water_flow') and any(map(boundary.keep_input, inputs)):
@@ -1110,6 +1209,20 @@ class Column(ColumnPlottingMixin, Lab):
         parser = desolver._water_flow_bc_kinds if species.get('_water_flow') else desolver._validate_bc_combination
         for top, bottom in product(*self._boundary_input_kinds(species, inputs)):
             parser(top, bottom)
+
+    def _commit_standard_boundary(self, species, state, top, bottom, start):
+        inputs, cache = self._replace_boundary_inputs(species, state, (top, bottom), start)
+        self._validate_boundary_inputs(species, state, inputs)
+        if self.streaming and self._stream_started:
+            if top is not None and '_reservoir' in state:
+                self._clear_reservoir_fields(state)
+            self._store_boundary_inputs(state, inputs, cache, pending=True)
+            return
+        args, _, cache = self._boundary_levels(species, state, inputs, start, start, cache)
+        self._change_boundary_at_index(species, 0, args, False)
+        if top is not None and '_reservoir' in state:
+            self._clear_reservoir_fields(state)
+        self._store_boundary_inputs(state, inputs, cache)
 
     def set_boundary(self, species, *, top=None, bottom=None) -> None:
         """Set a side with a boundary object, value, (kind, value), or schedule.
@@ -1133,15 +1246,79 @@ class Column(ColumnPlottingMixin, Lab):
             raise ValueError(f"Species {species!r} is not transported (int_transport=False)")
         if top is None and bottom is None:
             return
+        if isinstance(bottom, boundary.Reservoir):
+            raise ValueError("Reservoir is supported only on the top boundary")
         start = self.current_time if self.streaming else float(self.time[0])
-        inputs, cache = self._replace_boundary_inputs(species, state, (top, bottom), start)
+        if self._is_reservoir_update(state, top):
+            self._apply_set_reservoir(species, state, top, bottom, start)
+            return
+        if self._is_reservoir_bottom_only(state, top):
+            bot_plan = self._prepare_reservoir_bottom(species, state, bottom, start)
+            self._commit_reservoir_bottom(species, state, *bot_plan)
+            return
+        self._commit_standard_boundary(species, state, top, bottom, start)
+
+    @staticmethod
+    def _is_reservoir_update(state, top):
+        if isinstance(top, boundary.Reservoir):
+            return True
+        return top is not None and boundary._real(top) and '_reservoir' in state
+
+    @staticmethod
+    def _is_reservoir_bottom_only(state, top):
+        return top is None and '_reservoir' in state
+
+    @staticmethod
+    def _clear_reservoir_fields(state):
+        state.pop('_reservoir', None)
+        state.pop('_reservoir_pending', None)
+        state.pop('_reservoir_seed_pending', None)
+        state.pop('_bc_kinds', None)
+
+    def _apply_set_reservoir(self, species, state, top, bottom, start):
+        res = (top if isinstance(top, boundary.Reservoir)
+               else replace(state['_reservoir'], conc=boundary._finite_real(top, 'conc')))
+        self._validate_reservoir_species(species, state, res)
+        bot_plan = (self._prepare_reservoir_bottom(species, state, bottom, start)
+                    if bottom is not None else None)
+        state['bc_top_type'] = 'reservoir'
+        state['_reservoir'] = replace(res, conc=None)
+        state['_reservoir_pending'] = res.conc
+        state.pop('_bc_kinds', None)
+        state.pop('_bc_end', None)
+        if not self._stream_started:
+            state['_reservoir_seed_pending'] = res.conc
+            state['bc_top_value'] = (float(self.profiles[species][0]) if res.conc is None
+                                     else float(res.conc))
+        old_in = state.get('_bc_inputs', _EMPTY_BOUNDARY)
+        old_ca = state.get('_bc_cache', _EMPTY_BOUNDARY)
+        self._store_boundary_inputs(state, (None, old_in[1]), (None, old_ca[1]), pending=self._stream_started)
+        if bot_plan is not None:
+            self._commit_reservoir_bottom(species, state, *bot_plan)
+
+    def _prepare_reservoir_bottom(self, species, state, bottom, start):
+        inputs, cache = self._replace_boundary_inputs(species, state, (None, bottom), start)
         self._validate_boundary_inputs(species, state, inputs)
         if self.streaming and self._stream_started:
-            self._store_boundary_inputs(state, inputs, cache, pending=True)
+            return inputs, cache, None
+        args, _, cache = self._boundary_levels(species, state, (None, inputs[1]), start, start, (None, cache[1]))
+        self._validate_stream_boundary_values(args[3])
+        self._check_boundary_negative(species, 0, 'flux', 0.0, args[2], args[3])
+        return inputs, cache, args
+
+    def _commit_reservoir_bottom(self, species, state, inputs, cache, args):
+        if args is None:
+            self._store_boundary_inputs(state, (None, inputs[1]), (None, cache[1]), pending=True)
             return
-        args, _, cache = self._boundary_levels(species, state, inputs, start, start, cache)
-        self._change_boundary_at_index(species, 0, args, False)
-        self._store_boundary_inputs(state, inputs, cache)
+        state.update(bc_bot_type=args[2], bc_bot_value=args[3])
+        state.pop('_bc_kinds', None)
+        self._pin_setup_profile(state)
+        self.profiles[species] = state['concentration'][:, 0]
+        state['concentration'][:, 1] = self.profiles[species]
+        seed = self._stream_seeds[species].copy()
+        self._pin_setup_profile(state, seed)
+        self._stream_seeds[species] = seed
+        self._store_boundary_inputs(state, (None, inputs[1]), (None, cache[1]))
 
     def _replace_boundary_inputs(self, name, species, specs, start):
         inputs = list(species.get('_bc_inputs', _EMPTY_BOUNDARY))
@@ -1173,6 +1350,10 @@ class Column(ColumnPlottingMixin, Lab):
         if species.get('_immobile_declared'):
             raise ValueError(f"Species {element!r} is immobile (mobile=False) and takes no boundary conditions")
         args = (_lower_bc_type(bc_top_type), bc_top_value, _lower_bc_type(bc_bot_type), bc_bot_value)
+        if args[0] == 'reservoir' or args[2] == 'reservoir':
+            raise ValueError(
+                "Legacy bc_top_type='reservoir' is not supported; use "
+                "set_boundary(..., top=Reservoir(height=..., conc=..., source=...))")
         water_flow = species.get('_water_flow')
         if water_flow and any(map(boundary.source_form, args[1::2])):
             self._reject_water_flow_source(element)
@@ -1184,6 +1365,7 @@ class Column(ColumnPlottingMixin, Lab):
         self._validate_boundary_inputs(element, species, inputs)
         args, _, cache = self._boundary_levels(element, species, inputs, start, start)
         self._change_boundary_at_index(element, i, args, verbose)
+        self._clear_reservoir_fields(species)
         self._store_boundary_inputs(species, inputs, cache)
 
     def _change_boundary_at_index(self, element, i, args, verbose):
@@ -1252,6 +1434,10 @@ class Column(ColumnPlottingMixin, Lab):
         if profile is None:
             profile = species['concentration'][:, 0]
         top, bottom = self._bc_kinds(species)
+        if species.get('bc_top_type') == 'reservoir':
+            if bottom is _DIRICHLET:
+                profile[-1] = species['bc_bot_value']
+            return
         if self._grid is None:
             desolver._apply_boundary_values(
                 None, profile, top, species['bc_top_value'],
@@ -1264,7 +1450,9 @@ class Column(ColumnPlottingMixin, Lab):
                 self._capacity(species), self.dt, rhs=False)
 
     def _check_boundary_negative(self, name, i, top_type, top, bottom_type, bottom):
-        if self._negative_policies()[name] == 'raise':
+        species = self.species[name]
+        policy = species['negative_policy'] or self._negative_policy
+        if policy == 'raise' and not species.get('allow_negative') and not species.get('_signed_state'):
             values = self._dirichlet_values(top_type, top, bottom_type, bottom)
             self._check_negative('input', i, {name: values}, self.profiles)
 
@@ -1365,7 +1553,8 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _transport_stencil(self, species, D, width, capacity, kinds):
         w = species['w']
-        arguments = (capacity, D, w, species['bc_top_type'], species['bc_bot_type'], width, self.dx)
+        top_type = 'dirichlet' if species['bc_top_type'] == 'reservoir' else species['bc_top_type']
+        arguments = (capacity, D, w, top_type, species['bc_bot_type'], width, self.dx)
         exchange, number = self._operator_exchange(species, capacity, kinds, width)
         lam, advection = species.get('_transport_scheme', _DEFAULT_TRANSPORT_SCHEME)
         AL, AR, beta = desolver._assemble_operator(
@@ -1432,6 +1621,7 @@ class Column(ColumnPlottingMixin, Lab):
         return None
 
     def _transport_check_items(self, dt):
+        self._validate_all_reservoirs()
         if self.coupling == 'monolithic':
             yield CheckItem(None, 'coupling', np.nan, np.nan, 'info', None, None, None,
                             note="coupling='monolithic': splitting and time_weight are not used")
@@ -1441,6 +1631,10 @@ class Column(ColumnPlottingMixin, Lab):
         for name, species in self.species.items():
             if not species.get('int_transport'):
                 continue
+            res = species.get('_reservoir')
+            if res is not None:
+                yield CheckItem(name, 'reservoir', res.height, np.nan, 'info', None, None, None,
+                                note=f"top reservoir H={res.height:g}, source={res.source:g}")
             if species.get('_water_flow'):
                 yield self._water_flow_check_item(name, species)
             elif self._grid is None:
@@ -1546,6 +1740,14 @@ class Column(ColumnPlottingMixin, Lab):
         exchange[active] = capacity[active] * alpha[active]
         return exchange, float(np.max(alpha[active], initial=0.0) * width)
 
+    def _parse_exchange_c0(self, species, entry, c0, start):
+        if isinstance(c0, str) and c0 == 'top':
+            return None
+        if '_reservoir' in entry:
+            raise ValueError(f"Reservoir species {species!r} requires nonlocal exchange with c0='top'")
+        value = boundary.parse_value(c0, f"{species!r} c0", self._boundary_span(start))
+        return boundary.Entry(-np.inf, None, value)
+
     def add_nonlocal_exchange(self, species, alpha, *, c0='top') -> None:
         """Register or replace implicit pore-water exchange for a transported solute.
 
@@ -1557,10 +1759,7 @@ class Column(ColumnPlottingMixin, Lab):
         self._validate_exchange_species(species, entry)
         alpha = self._exchange_alpha(alpha)
         start = self.current_time if self.streaming else float(self.time[0])
-        source = None
-        if not (isinstance(c0, str) and c0 == 'top'):
-            value = boundary.parse_value(c0, f"{species!r} c0", self._boundary_span(start))
-            source = boundary.Entry(-np.inf, None, value)
+        source = self._parse_exchange_c0(species, entry, c0, start)
         if self.streaming:
             entry.update(_exchange_alpha=alpha, _exchange_c0=source)
             return
@@ -1692,6 +1891,7 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _prepare_monolithic_transport(self, transported):
         self._validate_monolithic_step_boundaries()
+        self._monolithic_res_step = {}
         for species in self.species.values():
             species.pop('_bc_end', None)
         volumes = (desolver._control_volume_weights(self.N, self.dx)
@@ -1715,12 +1915,42 @@ class Column(ColumnPlottingMixin, Lab):
         for name, species in transported:
             self._apply_due_pins(name, species, first)
 
-    def _apply_monolithic_due_pins(self, name, species, volumes):
+    def _equilibrate_reservoir(self, name, species, volumes):
+        res = species['_reservoir']
+        c0_pending = species.get('_reservoir_pending')
+        profile = self.profiles[name]
+        c0_old = float(profile[0])
+        if c0_pending is not None:
+            self._check_boundary_negative(name, 1, 'dirichlet', c0_pending, 'flux', 0.0)
+            m0 = float(volumes[0] * self._capacity(species)[0])
+            H = res.height
+            delta_bw = m0 * (c0_old - c0_pending) / (H + m0)
+            c_eq = c0_pending + delta_bw
+            updated = profile.copy()
+            updated[0] = c_eq
+            self.profiles[name] = updated
+            species['concentration'][:, 1] = updated
+            species['_boundary_pending'][0] += H * delta_bw
+            species['_reservoir_pending'] = None
+        else:
+            delta_bw = 0.0
+            c_eq = c0_old
+        species['bc_top_value'] = c_eq
+        self._monolithic_res_step[name] = delta_bw
+
+    def _resolve_monolithic_pin_kinds(self, name, species, volumes):
         top, bottom = self._bc_kinds(species)
+        if species.get('bc_top_type') == 'reservoir':
+            self._equilibrate_reservoir(name, species, volumes)
+            top = None
+        return top, bottom
+
+    def _apply_monolithic_due_pins(self, name, species, volumes):
+        top, bottom = self._resolve_monolithic_pin_kinds(name, species, volumes)
         profile = self.profiles[name]
         top_val, bot_val = species['bc_top_value'], species['bc_bot_value']
         if top is _DIRICHLET or bottom is _DIRICHLET:
-            self._check_boundary_negative(name, 1, top.value, top_val, bottom.value, bot_val)
+            self._check_boundary_negative(name, 1, 'flux' if top is None else top.value, top_val, bottom.value, bot_val)
         pin_top = top is _DIRICHLET and profile[0] != top_val
         pin_bot = bottom is _DIRICHLET and profile[-1] != bot_val
         if not (pin_top or pin_bot):
@@ -1752,7 +1982,8 @@ class Column(ColumnPlottingMixin, Lab):
         if cached is None or cached[0] != key:
             parser = (desolver._water_flow_bc_kinds if species.get('_water_flow')
                       else desolver._validate_bc_combination)
-            cached = (key, parser(*key))
+            top_key = 'dirichlet' if key[0] == 'reservoir' else key[0]
+            cached = (key, parser(top_key, key[1]))
             if cache:
                 species['_bc_kinds'] = cached
         return cached[1]
@@ -1895,6 +2126,11 @@ class Column(ColumnPlottingMixin, Lab):
         self._water_flow_locked = False
         for element, species in self.species.items():
             self._init_boundary_budget(species)
+            if '_reservoir' in species:
+                seed_pending = species.get('_reservoir_seed_pending', None)
+                species['_reservoir_pending'] = seed_pending
+                species['bc_top_value'] = (float(self.profiles[element][0]) if seed_pending is None
+                                           else float(seed_pending))
             if species.get('int_transport'):
                 self._update_transport_rhs(element)
 
@@ -2003,7 +2239,12 @@ class Column(ColumnPlottingMixin, Lab):
         if not np.any(species['_exchange_alpha']):
             return
         source = species['_exchange_c0']
-        kind = desolver._parse_bc_type(top, 'top')
+        if top == 'reservoir':
+            if source is not None:
+                raise ValueError(f"Reservoir species {name!r} requires nonlocal exchange with c0='top'")
+            kind = _DIRICHLET
+        else:
+            kind = desolver._parse_bc_type(top, 'top')
         if source is None and kind is not _DIRICHLET:
             raise ValueError(f"Nonlocal exchange of {name!r} uses c0='top' but the top boundary "
                              f"is {top!r} in the step ending at t={t1!r}; pass c0= explicitly")
@@ -2046,7 +2287,7 @@ class Column(ColumnPlottingMixin, Lab):
     def _stream_transaction(self):
         saved = [(species, {key: species[key] for key in _BOUNDARY_UNDO if key in species})
                  for species in self.species.values()
-                 if '_bc_inputs' in species or '_exchange_alpha' in species]
+                 if '_bc_inputs' in species or '_exchange_alpha' in species or '_reservoir' in species]
         with super()._stream_transaction() as snapshot:
             try:
                 yield snapshot
@@ -2172,7 +2413,8 @@ class Column(ColumnPlottingMixin, Lab):
             return solver
         return cached[1]
 
-    def _monolithic_run_compiled(self, tr, prog, consts, rate_theta, Y0, width, t0, atol, floor):
+    def _monolithic_run_compiled(self, tr, res, prog, consts, rate_theta, Y0, width, t0,
+                                 atol, floor, res_floor):
         try:
             numba = reaction_backend._import_numba()
             low = reaction_backend._monolithic_lowering(self, prog)
@@ -2184,16 +2426,16 @@ class Column(ColumnPlottingMixin, Lab):
         P, PG = reaction_backend._live_params(self, low, consts, tr.N)
         plan, ws = self._monolithic_scc_and_workspace(tr, prog, rate_theta.shape[0])
         sig_before = len(run.signatures)
-        res = _monolithic.integrate_compiled(
-            run, ws, plan, tr, Y0, width, t0, self.max_step,
+        out = _monolithic.integrate_compiled(
+            run, ws, plan, tr, res, Y0, width, t0, self.max_step,
             np.ascontiguousarray(P.T), np.ascontiguousarray(PG.T),
-            rate_theta, float(self.rtol), atol, floor,
+            rate_theta, float(self.rtol), atol, floor, res_floor,
             int(self.ode_max_substeps), recomp_pre, MonolithicSolverError)
         sig_delta = max(0, len(run.signatures) - sig_before)
         self._monolithic_last_dispatcher_key = key
         if sig_delta:
-            res = replace(res, stats=replace(res.stats, recompiles=res.stats.recompiles + sig_delta))
-        return res
+            out = replace(out, stats=replace(out.stats, recompiles=out.stats.recompiles + sig_delta))
+        return out
 
     def _monolithic_step(self, width):
         if not self.species:
@@ -2209,23 +2451,36 @@ class Column(ColumnPlottingMixin, Lab):
         policies = self._negative_policies()
         prog, consts = self._monolithic_program(policies)
         tr = _monolithic.build_transport(self, width)
+        res = _monolithic.build_reservoir(self, tr)
         rate_names, rate_theta = _monolithic.build_rate_weights(self)
         Y0 = np.asarray([self.profiles[name] for name in tr.names], dtype=np.float64)
         Y0 = Y0.reshape(tr.S_tot, tr.N).copy()
         atol = self._reaction_atol()
         floor, commit_floor, ntols = _monolithic.positivity_floor(self, tr, Y0, policies)
+        res_floor, commit_res_floor = _monolithic.reservoir_floor(self, tr, Y0, res, policies, ntols)
         if self.reaction_backend == 'compiled':
-            res = self._monolithic_run_compiled(
-                tr, prog, consts, rate_theta, Y0, width, t0, atol, floor)
+            out = self._monolithic_run_compiled(
+                tr, res, prog, consts, rate_theta, Y0, width, t0, atol, floor, res_floor)
         else:
             solver = self._monolithic_banded_solver(tr)
-            res = _monolithic.integrate_numpy(
-                tr, prog, consts, rate_theta, Y0, width, t0, self.max_step,
-                float(self.rtol), atol, floor, int(self.ode_max_substeps),
+            out = _monolithic.integrate_numpy(
+                tr, res, prog, consts, rate_theta, Y0, width, t0, self.max_step,
+                float(self.rtol), atol, floor, res_floor, int(self.ode_max_substeps),
                 MonolithicSolverError, backend='numpy', solver=solver)
-        self._commit_monolithic_result(tr, res, policies, commit_floor, ntols, rate_names)
+        self._commit_monolithic_result(tr, res, out, policies, commit_floor, commit_res_floor, ntols, rate_names)
 
-    def _check_monolithic_raise_policies(self, tr, raw, policies, floor, ntols):
+    @staticmethod
+    def _check_raise_node0(name, z_val, cfl, ntol, worst, entries, neg_events):
+        if z_val < cfl:
+            entries += 1
+            if worst is None or z_val < worst[2]:
+                worst = (name, 0, z_val, max(0.0, float(-cfl)))
+        if z_val < -ntol:
+            neg_events += 1
+        return worst, entries, neg_events
+
+    def _check_monolithic_raise_policies(self, tr, raw, policies, floor, ntols, res, commit_res_floor):
+        res_map = {int(s): k for k, s in enumerate(res.res_idx)}
         worst = None
         entries = 0
         neg_events = 0
@@ -2243,12 +2498,19 @@ class Column(ColumnPlottingMixin, Lab):
                 if worst is None or val < worst[2]:
                     worst = (name, node, val, max(0.0, float(-floor[idx])))
             neg_events += int(np.count_nonzero((arr < -ntols[idx]) & active))
+            if idx in res_map:
+                k = res_map[idx]
+                worst, entries, neg_events = self._check_raise_node0(
+                    name, float(arr[0]), float(commit_res_floor[k]), float(ntols[idx]),
+                    worst, entries, neg_events)
         if worst is not None:
             raise self._negative_error('monolithic', 1, *worst, entries)
         return neg_events
 
-    def _monolithic_apply_policies(self, tr, raw, policies, floor, ntols):
-        neg_events = self._check_monolithic_raise_policies(tr, raw, policies, floor, ntols)
+    def _monolithic_apply_policies(self, tr, raw, policies, floor, ntols, res, commit_res_floor):
+        neg_events = self._check_monolithic_raise_policies(
+            tr, raw, policies, floor, ntols, res, commit_res_floor)
+        res_set = set(map(int, res.res_idx))
         committed = raw.copy()
         clip_names, clip_raw, clip_flags = [], [], []
         step_clamps = 0
@@ -2256,48 +2518,65 @@ class Column(ColumnPlottingMixin, Lab):
             if idx == tr.ph_row:
                 continue
             policy = policies.get(name, 'clip')
-            clip_names.append(name)
-            clip_raw.append(raw[idx])
-            clip_flags.append(policy == 'clip')
+            raw_row = raw[idx]
             if policy == 'clip':
-                neg = raw[idx] < 0.0
+                neg = raw_row < 0.0
+                if idx in res_set:
+                    neg[0] = False
+                    raw_row = raw_row.copy()
+                    raw_row[0] = max(0.0, float(raw_row[0]))
                 if np.any(neg):
                     step_clamps += int(np.count_nonzero(neg))
                     committed[idx] = np.where(neg, 0.0, raw[idx])
+            clip_names.append(name)
+            clip_raw.append(raw_row)
+            clip_flags.append(policy == 'clip')
         if clip_names:
             self._tally_clamps(
                 clip_names, np.asarray(clip_raw, dtype=np.float64),
                 0.0, np.asarray(clip_flags, dtype=bool))
         return committed, step_clamps, neg_events
 
-    def _commit_monolithic_result(self, tr, res, policies, floor, ntols, rate_names):
-        raw = res.Y_end
+    def _record_monolithic_ledger(self, ledger, tr, res, out, committed, raw, rate_names, step_stats):
+        idx_by_name = {name: i for i, name in enumerate(tr.names)}
+        for row, name in enumerate(ledger.names):
+            s = idx_by_name[name]
+            ledger.reaction_amounts[row] += float(out.rxn_amounts[s])
+            ledger.clamp_amounts[row] += float(tr.masses[s] @ (committed[s] - raw[s]))
+        ledger.rate_amounts = {rname: float(val) for rname, val in zip(rate_names, out.rate_amounts)}
+        ledger.monolithic_solver_stats = step_stats
+        if res.m > 0:
+            res_step = self.__dict__.get('_monolithic_res_step', {})
+            ledger.reservoir_top = {
+                name: float(committed[s, 0]) for name, s in zip(res.names, res.res_idx)
+            }
+            ledger.reservoir_delta = {
+                name: float(res.H[k] * (res_step.get(name, 0.0) + out.dz_accum[k]))
+                for k, name in enumerate(res.names)
+            }
+
+    def _commit_monolithic_result(self, tr, res, out, policies, floor, commit_res_floor, ntols, rate_names):
+        raw = out.Y_end
         committed, step_clamps, neg_events = self._monolithic_apply_policies(
-            tr, raw, policies, floor, ntols)
-        step_stats = replace(res.stats, clamp_count=step_clamps, negative_policy_events=neg_events)
+            tr, raw, policies, floor, ntols, res, commit_res_floor)
+        step_stats = replace(out.stats, clamp_count=step_clamps, negative_policy_events=neg_events)
         self._monolithic_solver_stats = step_stats
         for idx, name in enumerate(tr.names):
             if idx != tr.ph_row:
                 self.species[name]['concentration'][:, 1] = committed[idx]
                 self.profiles[name] = self.species[name]['concentration'][:, 1]
             pending = self.species[name]['_boundary_pending']
-            pending[0] += float(res.top_flux[idx])
-            pending[1] += float(res.top_adv[idx])
-            pending[2] += float(res.bot_flux[idx])
-            pending[3] += float(res.bot_adv[idx])
-            pending[4] += float(res.nonlocal_out[idx])
+            pending[0] += float(out.top_flux[idx])
+            pending[1] += float(out.top_adv[idx])
+            pending[2] += float(out.bot_flux[idx])
+            pending[3] += float(out.bot_adv[idx])
+            pending[4] += float(out.nonlocal_out[idx])
         if self.ph_coupling == 'implicit':
             self._refresh_implicit_ph_bindings()
             self.acid_base_equilibrium_solve(1)
-        ledger = self._step_ledger
-        if ledger is not None:
-            idx_by_name = {name: i for i, name in enumerate(tr.names)}
-            for row, name in enumerate(ledger.names):
-                s = idx_by_name[name]
-                ledger.reaction_amounts[row] += float(res.rxn_amounts[s])
-                ledger.clamp_amounts[row] += float(tr.masses[s] @ (committed[s] - raw[s]))
-            ledger.rate_amounts = {rname: float(val) for rname, val in zip(rate_names, res.rate_amounts)}
-            ledger.monolithic_solver_stats = step_stats
+        if self._step_ledger is not None:
+            self._record_monolithic_ledger(
+                self._step_ledger, tr, res, out, committed, raw, rate_names, step_stats)
 
     def pre_run_methods(self):
         self._assert_setup()
