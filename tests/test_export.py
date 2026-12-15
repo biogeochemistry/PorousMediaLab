@@ -469,13 +469,20 @@ def test_export_and_edits_leave_model_unchanged(xr, monkeypatch):
 @pytest.mark.parametrize('package, method, hint', [
     ('xarray', 'to_xarray', 'pip install xarray (or pip install "porousmedialab[export]")'),
     ('pandas', 'to_dataframe', 'pip install pandas'),
+    ('xarray', 'to_netcdf', 'pip install xarray (or pip install "porousmedialab[export]")'),
+    ('h5netcdf', 'to_netcdf', 'pip install h5netcdf (or pip install "porousmedialab[export]")'),
 ])
-def test_missing_dependency_install_hint(monkeypatch, package, method, hint):
+def test_missing_dependency_install_hint(monkeypatch, tmp_path, package, method, hint):
+    import types
+
     model = make_batch()
+    if package == 'h5netcdf':
+        monkeypatch.setitem(sys.modules, 'xarray', types.ModuleType('xarray'))
     monkeypatch.setitem(sys.modules, package, None)
     message = f"{method}() requires the optional package '{package}'. Install it with: {hint}"
+    args = (tmp_path / 'out.nc',) if method == 'to_netcdf' else ()
     with pytest.raises(ImportError, match=f'^{re.escape(message)}$') as error:
-        getattr(model, method)()
+        getattr(model, method)(*args)
     assert isinstance(error.value.__cause__, ModuleNotFoundError)
     assert error.value.__cause__.name == package
 
@@ -518,3 +525,203 @@ import porousmedialab.lab
 for module in ('porousmedialab.export', 'xarray', 'pandas', 'matplotlib'):
     assert module not in sys.modules, module
 '''], check=True)
+
+
+def test_dataframe_include_rates_and_all(diagnostic_column):
+    model = make_column('rk4', units=COLUMN_UNITS)
+    model.solve(verbose=False)
+
+    rates_df = model.to_dataframe(include='rates')
+    assert list(rates_df.columns) == ['time', 'x', 'species', 'kind', 'value']
+    assert list(rates_df['species'].unique()) == ['R']
+    assert set(rates_df['kind']) == {'rate'}
+    assert_bitwise(rates_df['value'].to_numpy(), model.estimated_rates['R'].T.ravel())
+
+    all_df = model.to_dataframe(include='all')
+    assert list(all_df.columns) == ['time', 'x', 'species', 'kind', 'value']
+    assert list(all_df['species'].unique()) == ['O2', 'OM', 'R']
+    assert set(all_df.loc[all_df['species'] == 'O2', 'kind']) == {'species'}
+    assert set(all_df.loc[all_df['species'] == 'R', 'kind']) == {'rate'}
+    assert_bitwise(
+        all_df.loc[all_df['species'] == 'R', 'value'].to_numpy(),
+        model.estimated_rates['R'].T.ravel(),
+    )
+
+    diag_all = diagnostic_column.to_dataframe(['DIC', 'HCO3'], include='all', units=True)
+    assert list(diag_all.columns) == ['time', 'x', 'species', 'kind', 'value', 'unit']
+    assert set(diag_all.loc[diag_all['species'] == 'DIC', 'kind']) == {'species'}
+    assert set(diag_all.loc[diag_all['species'] == 'HCO3', 'kind']) == {'diagnostic'}
+    assert set(diag_all['unit']) == {'mmol/L'}
+
+
+def test_dataframe_include_errors_and_empty_rates(rate_name_conflict):
+    col = make_column('rk4')
+    col.solve(verbose=False)
+
+    with pytest.raises(ValueError, match=r"^include must be 'species', 'rates' or 'all', got 'bad'$"):
+        col.to_dataframe(include='bad')
+    with pytest.raises(ValueError, match=r"^units must be True or False, got 1$"):
+        col.to_dataframe(units=1)
+
+    msg_rate_hint = "Unknown rate 'O2'. It is a species; use include='species' or include='all'. Available: R"
+    with pytest.raises(ValueError, match=f'^{re.escape(msg_rate_hint)}$'):
+        col.to_dataframe('O2', include='rates')
+
+    msg_unknown_rate = "Unknown rate 'NOPE'. Available: R"
+    with pytest.raises(ValueError, match=f'^{re.escape(msg_unknown_rate)}$'):
+        col.to_dataframe('NOPE', include='rates')
+
+    msg_unknown_all = "Unknown name 'NOPE'. Available: O2, OM, R"
+    with pytest.raises(ValueError, match=f'^{re.escape(msg_unknown_all)}$'):
+        col.to_dataframe('NOPE', include='all')
+
+    msg_collision = "Cannot export 'A': it is both a species and a rate. Rename one of them."
+    with pytest.raises(ValueError, match=f'^{re.escape(msg_collision)}$'):
+        rate_name_conflict.to_dataframe(include='all')
+
+    no_rates = Batch(1, 0.5)
+    no_rates.add_species('A', 1.0)
+    empty_rates = no_rates.to_dataframe(include='rates')
+    assert empty_rates.empty
+    assert list(empty_rates.columns) == ['time', 'species', 'kind', 'value']
+
+
+@pytest.mark.parametrize('units', [BATCH_UNITS, None])
+def test_dataframe_units_column_matches_xarray(xr, units):
+    batch = make_batch('rk4', N=2, units=units)
+    batch.solve(verbose=False)
+    ds = batch.to_xarray()
+    df = batch.to_dataframe(include='all', units=True)
+    assert list(df.columns) == ['time', 'cell', 'species', 'kind', 'value', 'unit']
+    for name in ('A', 'B', 'Temperature', 'R'):
+        expected_unit = ds[name].attrs.get('units')
+        observed = df.loc[df['species'] == name, 'unit'].tolist()
+        assert all(val == expected_unit for val in observed)
+
+    col = make_column('rk4', units=COLUMN_UNITS if units else None)
+    col.solve(verbose=False)
+    cds = col.to_xarray()
+    cdf = col.to_dataframe(include='all', units=True)
+    assert list(cdf.columns) == ['time', 'x', 'species', 'kind', 'value', 'unit']
+    for name in ('O2', 'OM', 'R'):
+        expected_unit = cds[name].attrs.get('units')
+        observed = cdf.loc[cdf['species'] == name, 'unit'].tolist()
+        assert all(val == expected_unit for val in observed)
+
+
+def test_xarray_cf_metadata_and_validation(xr):
+    import porousmedialab
+
+    col = make_column(units=COLUMN_UNITS)
+    col.solve(verbose=False)
+    ds_cf = col.to_xarray(cf_metadata=True)
+    assert ds_cf.x.attrs == {
+        'long_name': 'Depth',
+        'units': 'cm',
+        'axis': 'Z',
+        'positive': 'down',
+        'standard_name': 'depth',
+    }
+    assert ds_cf.time.attrs == {'long_name': 'Time', 'units': 'yr', 'axis': 'T'}
+    assert 'Conventions' not in ds_cf.attrs
+    assert ds_cf.attrs['pml_version'] == porousmedialab.__version__
+    assert list(ds_cf.attrs)[-1] == 'pml_version'
+
+    batch = make_batch(N=3, units=BATCH_UNITS)
+    batch.solve(verbose=False)
+    bds = batch.to_xarray(cf_metadata=True)
+    assert bds.cell.attrs == {'long_name': 'Cell'}
+    assert bds.time.attrs == {'long_name': 'Time', 'units': 'd', 'axis': 'T'}
+    assert bds.attrs['pml_version'] == porousmedialab.__version__
+
+    batch.constants['pml_version'] = 'custom'
+    assert batch.to_xarray(cf_metadata=False).attrs['pml_version'] == 'custom'
+    msg = ("Constant 'pml_version' has the name of a metadata attribute. "
+           "Rename the constant to export the model with cf_metadata=True.")
+    with pytest.raises(ValueError, match=f'^{re.escape(msg)}$'):
+        batch.to_xarray(cf_metadata=True)
+
+    with pytest.raises(ValueError, match=r"^cf_metadata must be True or False, got 1$"):
+        col.to_xarray(cf_metadata=1)
+    with pytest.raises(ValueError, match=r"^include_grid must be True or False, got 'yes'$"):
+        col.to_xarray(include_grid='yes')
+
+
+def test_xarray_include_grid(xr):
+    from porousmedialab import Fixed, NoFlux, stretched_grid
+
+    uniform = Column(10, 0.5, 0.2, 0.05, porosity=0.8, units=COLUMN_UNITS)
+    uniform.add_species('O2', D=1.0, init_conc=0.2, top=Fixed(0.25), bottom=NoFlux())
+    uniform.solve(verbose=False)
+    ds = uniform.to_xarray(include_grid=True)
+    assert 'porosity' in ds.coords and 'control_volumes' in ds.coords
+    assert ds.porosity.dims == ('x',)
+    assert ds.control_volumes.dims == ('x',)
+    assert_bitwise(ds.porosity.values, np.full(uniform.N, 0.8, dtype=np.float64))
+    assert_bitwise(ds.control_volumes.values, uniform.control_volumes)
+    assert not np.shares_memory(ds.control_volumes.values, uniform.control_volumes)
+    assert ds.porosity.attrs == {'long_name': 'Porosity'}
+    assert ds.control_volumes.attrs == {'long_name': 'Control volume width', 'units': 'cm'}
+
+    grid = stretched_grid(5.0, 0.1, 0.5, growth=1.2)
+    stretched = Column.from_grid(grid, 0.2, 0.05)
+    stretched.add_species(0.7, 'O2', 1.0, 0.2, 0.25, 'dirichlet', 0.0, 'flux')
+    stretched.solve(verbose=False)
+    sds = stretched.to_xarray(include_grid=True)
+    assert 'porosity' not in sds.coords
+    assert 'control_volumes' in sds.coords
+    assert_bitwise(sds.control_volumes.values, stretched.control_volumes)
+    assert sds.control_volumes.attrs == {'long_name': 'Control volume width'}
+
+    msg_batch = "include_grid=True requires a Column; Batch has no spatial grid"
+    with pytest.raises(ValueError, match=f'^{re.escape(msg_batch)}$'):
+        make_batch().to_xarray(include_grid=True)
+
+    collide = Column(4, 1.0, 0.2, 0.1, porosity=0.8)
+    with pytest.warns(UserWarning, match="Species 'porosity' shadows a model attribute"):
+        collide.add_species('porosity', D=1.0, init_conc=0.2, top=Fixed(0.2), bottom=NoFlux())
+    msg_collide = "Cannot export species 'porosity': the name is used by the 'porosity' coordinate. Rename the species."
+    with pytest.raises(ValueError, match=f'^{re.escape(msg_collide)}$'):
+        collide.to_xarray(include_grid=True)
+
+
+def test_to_netcdf_h5netcdf_round_trip_and_engine_routing(xr, monkeypatch, tmp_path):
+    pytest.importorskip('h5netcdf')
+
+    col = make_column(units=dict(length='cm', time='yr', concentration='µmol/L'))
+    col.solve(verbose=False)
+    col_path = tmp_path / 'col.nc'
+    assert col.to_netcdf(col_path) is None
+    with xr.open_dataset(col_path, engine='h5netcdf') as loaded:
+        xr.testing.assert_identical(loaded, col.to_xarray(cf_metadata=True))
+
+    batch = make_batch(N=3, units=BATCH_UNITS)
+    batch.solve(verbose=False)
+    batch_path = tmp_path / 'batch.nc'
+    assert batch.to_netcdf(batch_path) is None
+    with xr.open_dataset(batch_path, engine='h5netcdf') as loaded:
+        xr.testing.assert_identical(loaded, batch.to_xarray(cf_metadata=True))
+        assert loaded.cell.dtype == np.int64
+
+    recorded = []
+    real_to_netcdf = xr.Dataset.to_netcdf
+
+    def capture(self, path, **kwargs):
+        recorded.append(dict(kwargs))
+        return real_to_netcdf(self, path, **kwargs)
+
+    monkeypatch.setattr(xr.Dataset, 'to_netcdf', capture)
+    col.to_netcdf(tmp_path / 'default_engine.nc')
+    assert recorded[-1]['engine'] == 'h5netcdf'
+
+    monkeypatch.setitem(sys.modules, 'h5netcdf', None)
+    col.to_netcdf(tmp_path / 'explicit_scipy.nc', engine='scipy')
+    assert recorded[-1]['engine'] == 'scipy'
+
+
+def test_to_netcdf_rejects_streaming_before_import(monkeypatch, tmp_path):
+    model = make_column(streaming=True)
+    monkeypatch.setitem(sys.modules, 'xarray', None)
+    monkeypatch.setitem(sys.modules, 'h5netcdf', None)
+    with pytest.raises(RuntimeError, match=r'^to_netcdf\(\) requires streaming=False$'):
+        model.to_netcdf(tmp_path / 'fail.nc')

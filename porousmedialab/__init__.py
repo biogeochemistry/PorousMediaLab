@@ -7,13 +7,13 @@ try:
     __version__ = _version('porousmedialab')
 except _PackageNotFoundError:
     # Keep the source-tree fallback in sync with pyproject.toml.
-    __version__ = '4.30.0'
+    __version__ = '4.31.0'
 
 __all__ = ['Batch', 'CalibrationWarning', 'Calibrator', 'Column', 'ExpressionError', 'Fixed', 'Flux', 'MassBalance',
            'MonolithicSolverError', 'MonolithicSolverStats',
            'NegativeConcentrationError', 'NoFlux', 'NumericalCheck', 'NumericalInstabilityError',
            'NumericalStabilityWarning', 'ParameterSensitivity', 'ParameterUncertainty',
-           'ReactionStepWarning', 'ReactionTable', 'Reservoir', 'StepReport', 'StepState',
+           'ReactionStepWarning', 'ReactionTable', 'Recorder', 'Reservoir', 'StepReport', 'StepState',
            'TotalFlux', 'TransportStabilityWarning', 'UnusedNameWarning', '__version__', 'stretched_grid']
 _EXPORT_MODULES = {
     'Batch': '.batch', 'CalibrationWarning': '.calibrator',
@@ -25,7 +25,7 @@ _EXPORT_MODULES = {
     'NumericalStabilityWarning': '.desolver',
     'ParameterSensitivity': '.calibrator', 'ParameterUncertainty': '.calibrator',
     'ReactionStepWarning': '.desolver',
-    'ReactionTable': '.stoichiometry', 'Reservoir': '.boundary',
+    'ReactionTable': '.stoichiometry', 'Recorder': '.recorder', 'Reservoir': '.boundary',
     'StepReport': '.lab', 'StepState': '.lab', 'TotalFlux': '.boundary', 'TransportStabilityWarning': '.desolver',
     'UnusedNameWarning': '.expressions', 'stretched_grid': '._column_grid',
 }

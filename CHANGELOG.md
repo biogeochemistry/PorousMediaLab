@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.31.0] - 2026-12-15
+
+### Added
+- `porousmedialab.Recorder` for streaming models: `append` with automatic rollback on checkpoint retries and `reset()`, `truncate`, `ledger`, `budget(scope=...)` for `'sediment'`, `'reservoir'`, and `'combined'` balances, `solver_stats`, `from_reports`, `attach`, read-only metadata properties (`units`, `ledger_species`, `rate_names`), and `to_xarray` / `to_dataframe` / `to_netcdf` exports (#166).
+- `to_dataframe(include=..., units=...)` supporting `'species'`, `'rates'`, and `'all'` plus an optional trailing `unit` column (#166).
+- `to_xarray(cf_metadata=..., include_grid=...)` for CF-style coordinate and version metadata and Column grid coordinates (`porosity`, `control_volumes`) (#166).
+- `Lab.to_netcdf` and `Recorder.to_netcdf` exporting CF-style NetCDF4/HDF5 datasets with `engine='h5netcdf'` by default (#166).
+- `MassBalance.to_dataframe` and `NumericalCheck.to_dataframe` for tabular inspection of conservation and stability diagnostics (#166).
+- `h5netcdf` (`>=1.3`) in the `[export]` extra (#166).
+
 ## [4.30.0] - 2026-12-15
 
 ### Added

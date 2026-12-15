@@ -163,7 +163,58 @@ class NumericalCheck:
                           _table(rows), *notes, f'Stability limits: {limits}.',
                           *([unused.message()] if unused else [])])
 
+    def to_dataframe(self):
+        """Return the numerical check items as a pandas.DataFrame (requires pandas).
+
+        Returns:
+            pandas.DataFrame: One row per ``CheckItem`` with summary attributes
+            stored in ``frame.attrs``.
+        """
+        from porousmedialab.export import _require
+        pd = _require('pandas', 'NumericalCheck.to_dataframe')
+        frame = _numerical_check_frame(pd, self.items)
+        frame.attrs = {
+            'dt': self.dt,
+            'dx': self.dx,
+            'dx_max': self.dx_max,
+            'dt_max': self.dt_max,
+            'length_unit': self.length_unit,
+            'time_unit': self.time_unit,
+            'spacing_range': self.spacing_range,
+            'unused_rates': self.unused_rates,
+            'unused_constants': self.unused_constants,
+        }
+        return frame
+
     __repr__ = __str__
+
+
+_CHECK_COLUMN_SPECS = (
+    ('species', object, False),
+    ('quantity', object, False),
+    ('value', np.float64, False),
+    ('limit', np.float64, False),
+    ('kind', object, False),
+    ('ok', 'boolean', False),
+    ('dx_max', np.float64, True),
+    ('dt_max', np.float64, True),
+    ('node', 'Int64', False),
+    ('note', object, False),
+)
+
+
+def _check_column_values(items, name, none_to_nan):
+    if none_to_nan:
+        return [np.nan if getattr(item, name) is None else float(getattr(item, name)) for item in items]
+    return [getattr(item, name) for item in items]
+
+
+def _numerical_check_frame(pd, items):
+    columns = {
+        name: pd.Series(_check_column_values(items, name, none_to_nan), dtype=dtype)
+        for name, dtype, none_to_nan in _CHECK_COLUMN_SPECS
+    }
+    return pd.DataFrame(columns)
 
 
 def _failure(item, length_unit=None, time_unit=None, *, spatial_label='dx'):
@@ -232,7 +283,87 @@ class MassBalance:
         return (f'Mass balance (t = {self.t_start:.4g} to {self.t_end:.4g}{_suffix(self.time_unit)}, '
                 f'{self.steps} steps)\n{self.units}{_suffix(self.unit, ", {}")}\n{_table(rows)}')
 
+    def to_dataframe(self):
+        """Return the mass balance as a pandas.DataFrame (requires pandas).
+
+        Column models and single-cell Batch models produce one row per species.
+        Multi-cell Batch models (``N > 1``) add an int64 ``cell`` column with
+        one row per ``(species, cell)`` pair.
+
+        Returns:
+            pandas.DataFrame: Species balance table with run metadata in
+            ``frame.attrs``.
+        """
+        from porousmedialab.export import _require
+        pd = _require('pandas', 'MassBalance.to_dataframe')
+        frame = _mass_balance_frame(pd, self.species, self.unit)
+        frame.attrs = {
+            't_start': self.t_start,
+            't_end': self.t_end,
+            'steps': self.steps,
+            'units': self.units,
+            'time_unit': self.time_unit,
+        }
+        return frame
+
     __repr__ = __str__
+
+
+_BALANCE_NUMERIC_FIELDS = (
+    'start', 'end', 'top_flux', 'bottom_flux', 'boundary_in', 'boundary_out',
+    'nonlocal_', 'reaction', 'clamp', 'henry', 'acid_base', 'residual',
+    'scale', 'relative_residual',
+)
+
+
+def _scalar_float(value):
+    return float(value.item()) if isinstance(value, np.ndarray) else float(value)
+
+
+def _cell_vector(value, n_cells):
+    if isinstance(value, np.ndarray):
+        return np.array(value, dtype=np.float64, copy=True)
+    return np.full(n_cells, float(value), dtype=np.float64)
+
+
+def _empty_balance_frame(pd):
+    columns = {'species': pd.Series([], dtype=object)}
+    for field_name in _BALANCE_NUMERIC_FIELDS:
+        columns[field_name] = pd.Series([], dtype=np.float64)
+    columns['unit'] = pd.Series([], dtype=object)
+    return pd.DataFrame(columns)
+
+
+def _scalar_balance_frame(pd, entries, unit):
+    columns = {'species': pd.Series([name for name, _ in entries], dtype=object)}
+    for field_name in _BALANCE_NUMERIC_FIELDS:
+        vals = [_scalar_float(getattr(bal, field_name)) for _, bal in entries]
+        columns[field_name] = pd.Series(vals, dtype=np.float64)
+    columns['unit'] = pd.Series([unit] * len(entries), dtype=object)
+    return pd.DataFrame(columns)
+
+
+def _multicell_balance_frame(pd, entries, n_cells, unit):
+    names = [name for name, _ in entries]
+    columns = {
+        'species': pd.Series(np.repeat(np.array(names, dtype=object), n_cells), dtype=object),
+        'cell': pd.Series(np.tile(np.arange(n_cells, dtype=np.int64), len(entries)), dtype=np.int64),
+    }
+    for field_name in _BALANCE_NUMERIC_FIELDS:
+        blocks = [_cell_vector(getattr(bal, field_name), n_cells) for _, bal in entries]
+        columns[field_name] = pd.Series(np.concatenate(blocks), dtype=np.float64)
+    columns['unit'] = pd.Series([unit] * (len(entries) * n_cells), dtype=object)
+    return pd.DataFrame(columns)
+
+
+def _mass_balance_frame(pd, species_map, unit):
+    if not species_map:
+        return _empty_balance_frame(pd)
+    entries = list(species_map.items())
+    first_start = entries[0][1].start
+    if isinstance(first_start, np.ndarray) and first_start.size > 1:
+        return _multicell_balance_frame(pd, entries, first_start.size, unit)
+    return _scalar_balance_frame(pd, entries, unit)
 
 
 def _amount(value):

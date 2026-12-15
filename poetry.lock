@@ -882,6 +882,29 @@ files = [
 ]
 
 [[package]]
+name = "h5netcdf"
+version = "1.9.0"
+description = "netCDF4 via h5py"
+optional = true
+python-versions = ">=3.9"
+groups = ["main"]
+markers = "extra == \"export\""
+files = [
+    {file = "h5netcdf-1.9.0-py3-none-any.whl", hash = "sha256:131c789c9ff42fe824b89ebaa511da2696dfd7a7b1d6a44595b3d96f5ac3cb15"},
+    {file = "h5netcdf-1.9.0.tar.gz", hash = "sha256:75c1a74d790867d5c55fcde806cd561fbc5cdb2b5e6b620d628cd5162bd19fbe"},
+]
+
+[package.dependencies]
+numpy = "*"
+packaging = "*"
+
+[package.extras]
+h5py = ["h5py"]
+h5pyd = ["h5pyd (>=1.0.0)"]
+pyfive = ["pyfive (>=1.2.0)"]
+test = ["h5py", "h5pyd (>=1.0.0)", "hsds (>=1.0.0)", "netCDF4", "pyfive (>=1.2.0)", "pytest"]
+
+[[package]]
 name = "h5py"
 version = "3.16.0"
 description = "Read and write HDF5 files from Python"
@@ -3672,10 +3695,10 @@ types = ["pandas-stubs", "scipy-stubs", "types-PyYAML", "types-Pygments", "types
 viz = ["cartopy (>=0.25)", "matplotlib (>=3.10)", "nc-time-axis", "seaborn"]
 
 [extras]
-export = ["xarray"]
+export = ["h5netcdf", "xarray"]
 fast = ["numba"]
 
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.10"
-content-hash = "470ce7bc85379e9d998739f382fc16c56fec17e8fe6c1a76956c5947d8cf2eef"
+content-hash = "060aff5081c0efb1e64eb3db9193f87574f45e275d7baa7649a8fa8476d24eea"
