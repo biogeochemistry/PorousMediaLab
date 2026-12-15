@@ -31,10 +31,14 @@ phi = 0.9     # Porosity (-)
 dt = 1e-3     # Timestep (yr)
 
 sediment = Column(
-    L, dx, t, dt, w, porosity=phi,
+    L, dx, t, dt, w, porosity=phi, ode_method="batched_stiff",
     units=dict(length="cm", time="yr", concentration="mmol/L"),
 )
 ```
+
+`ode_method="batched_stiff"` integrates the stiff reaction network node by node
+with a Rosenbrock method; it gives the results below about seven times faster
+than the default `"scipy"` solver.
 
 ## Step 2: Add Dissolved Species
 
@@ -258,19 +262,12 @@ following profiles at $t = 1\;\text{yr}$:
 - Dissolved methane ($\text{CH}_4$) peaks at 5.6 cm (`6.4e-4 mmol/L`) and extends into deeper sediment.
 - Solid iron carbonate ($\text{FeCO}_3$) peaks at 6.8 cm and accumulates below the oxic zone.
 
-```{note}
-The static reference figures below still come from the legacy `F = 0.6`
-benchmark run (where solid-phase rates were scaled 5.4x larger, placing the
-`Fe2`, `CH4`, and `FeCO3` peaks shallower at 2.4, 4.0, and 3.2 cm). They will
-be replaced with freshly rendered figures from the `per="solid"` run when
-this tutorial is ported to the example gallery.
-```
-
-![CH4 concentration, depth vs time (legacy F = 0.6 reference)](../images/sediment-column-01.png)
-
-![Fe2 concentration, depth vs time (legacy F = 0.6 reference)](../images/sediment-column-02.png)
-
-![FeCO3 concentration, depth vs time (legacy F = 0.6 reference)](../images/sediment-column-03.png)
+{ref}`sphx_glr_gallery_column_plot_sediment_diagenesis.py` runs the same network
+with figures of the redox zonation through time, the solid phases, the
+degradation pathways and the mass-balance checks. It uses
+`coupling="monolithic"`, which has no operator-splitting error: O2 falls below
+1% of its bottom-water value at 2.8 cm rather than 2.4 cm, and the `Fe2`,
+`CH4` and `FeCO3` peaks stay at 5.4, 5.6 and 6.8 cm.
 
 ## Tips for Diagenesis Models
 

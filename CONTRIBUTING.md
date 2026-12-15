@@ -26,7 +26,7 @@ Optional extras and dependency groups:
 ```bash
 poetry install -E fast            # Optional Numba compiled reaction backend
 poetry install -E export          # Optional xarray export support
-poetry install --with notebooks   # Jupyter and nbconvert for example notebooks
+poetry install --with notebooks   # Jupyter, to open notebooks downloaded from the gallery
 ```
 
 To activate the Poetry virtual environment in your shell:
@@ -70,6 +70,19 @@ Regenerate the light and dark README hero figures:
 MPLBACKEND=Agg poetry run python docs/scripts/readme_figures.py
 ```
 
+## Building the documentation
+
+The site needs Python 3.12 or newer and its own virtual environment:
+
+```bash
+python3.12 -m venv .venv-docs
+.venv-docs/bin/pip install -e ".[export]" -r docs/requirements.txt
+make docs PYTHON=.venv-docs/bin/python                         # gallery in quick mode
+make docs PYTHON=.venv-docs/bin/python PML_EXAMPLE_MODE=full   # as published
+```
+
+The site is written to `docs/_build/html`. Each gallery example in `examples/gallery/` also runs on its own: `python examples/gallery/column/plot_sediment_diagenesis.py`.
+
 ## Makefile commands
 
 The repository provides a `Makefile` for common tasks:
@@ -81,7 +94,9 @@ make benchmark     # Run performance optimization benchmark
 make benchmark-ode # Run ODE solver benchmark
 make build         # Build sdist and wheel
 make release       # Show GitHub Release publishing instructions
-make clean         # Remove build and cache artifacts
+make clean         # Remove build, docs and cache artifacts
+make docs          # Build the documentation site with the executed gallery
+make readme-figures # Regenerate the README hero figures
 ```
 
 ## Publishing a release

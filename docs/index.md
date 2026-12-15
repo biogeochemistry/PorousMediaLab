@@ -56,7 +56,7 @@ Complete Python API documentation generated from package docstrings, exact excep
 :link: gallery/index
 :link-type: doc
 
-Executed examples: sediment under a bottom-water reservoir, implicit pH, Richards infiltration, calibration and analytical verification. Download each as a script or notebook.
+Executed examples: early diagenesis, a bottom-water reservoir, implicit pH, limestone neutralisation of acid water, freeze-thaw cycles, microbial batch kinetics, titration, Richards infiltration, calibration and analytical verification. Download each as a script or notebook.
 :::
 
 ::::

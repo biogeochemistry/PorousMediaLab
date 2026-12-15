@@ -250,7 +250,7 @@ def print_summary(results: List[dict]):
     print(f"  Worst case: N={worst['N']}, S={worst['num_species']} -> {worst['speedup']:.1f}x")
 
 
-SEDIMENT_NOTEBOOK = Path(__file__).resolve().parents[1] / 'examples' / 'Column - Sediment.ipynb'
+SEDIMENT_NOTEBOOK = Path(__file__).resolve().parents[1] / 'tests' / 'fixtures' / 'legacy_examples' / 'Column - Sediment.ipynb'
 
 
 class _CountingColumn(Column):

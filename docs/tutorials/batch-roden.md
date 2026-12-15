@@ -154,6 +154,9 @@ The simulation shows the characteristic sequential pattern:
 
 $\text{CO}_2$ (purple) accumulates throughout as the product of all degradation pathways.
 
+{ref}`sphx_glr_gallery_calibration_plot_roden_calibration.py` fits `k1` to these
+measurements with weighted least squares and reports its uncertainty.
+
 ## Key Takeaways
 
 1. **Inhibition terms** create the sequential redox ladder: each pathway waits for more favorable acceptors to deplete.

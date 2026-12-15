@@ -16,7 +16,7 @@ from tests.test_column_water_flow import _flow
 from tests.test_streaming_step import METHODS, assert_bits, assert_closure
 
 
-EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
+EXAMPLES = Path(__file__).resolve().parent / 'fixtures' / 'legacy_examples'
 MANUAL_DERIVATIVES = {
     'Calcite-Gypsum precipitation': {
         'CaCO3': 'R_pre_CaCO3/CF - R_dis_CaCO3',

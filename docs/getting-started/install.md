@@ -31,7 +31,7 @@ Add optional extras or notebook dependencies with:
 ```bash
 poetry install -E fast            # Optional Numba compiled reaction backend
 poetry install -E export          # Optional xarray export support
-poetry install --with notebooks   # Jupyter and nbconvert for example notebooks
+poetry install --with notebooks   # Jupyter, to open notebooks downloaded from the gallery
 ```
 
 See {doc}`../contributing` for testing, linting, and benchmark commands.

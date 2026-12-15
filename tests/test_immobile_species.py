@@ -199,7 +199,7 @@ class FreezeThawWithTinyDiffusion(Column):
 
 
 def run_freeze_thaw(column_type):
-    path = Path(__file__).resolve().parents[1] / 'examples' / 'Column - Freeze-Thaw.ipynb'
+    path = Path(__file__).resolve().parent / 'fixtures' / 'legacy_examples' / 'Column - Freeze-Thaw.ipynb'
     notebook = json.loads(path.read_text(encoding='utf-8'))
     code_cells = (''.join(cell['source']) for cell in notebook['cells'] if cell['cell_type'] == 'code')
     next(code_cells)  # Replace the notebook's plotting imports and IPython magic.
