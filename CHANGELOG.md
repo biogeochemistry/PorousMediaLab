@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.29.0] - 2026-12-15
+
+### Added
+- `Column` and `Column.from_grid()` now accept keyword-only
+  `coupling='monolithic'` (default `'operator_split'`) and optional
+  `max_step` (model time units) for coupled implicit transport, kinetic
+  reactions, and implicit pH integration in a single adaptive 3rd-order
+  L-stable Rodas3 step with no operator splitting and no silent fallback
+  (#159).
+- Both `reaction_backend='numpy'` (SciPy LAPACK banded `dgbtrf`/`dgbtrs`)
+  and `reaction_backend='compiled'` (disk-cached pure-Numba SCC
+  block-Thomas with zero recompilation across `update_diffusion`,
+  `set_constants`, and `set_boundary`, warmed via
+  `reaction_backend.prepare()`) are supported, along with matrix-free
+  `rates_jvp` for exact per-step discrete conservation ledgers.
+- Added exported `MonolithicSolverError` (subclass of
+  `NumericalInstabilityError`) and frozen `MonolithicSolverStats`,
+  appended `rate_amounts`, `monolithic_solver_stats`, `reservoir_top`,
+  and `reservoir_delta` fields (with backwards-compatible defaults) to
+  `StepReport`, and appended `monolithic_solver_stats` to `StepState`
+  with a trailing `'monolithic'` checkpoint schema marker. Under
+  `negative_policy='raise'`, each species uses a per-species opening
+  positivity floor so opening or imported negative states below
+  `-negative_tol` are accepted unless driven below that species'
+  opening minimum and are recorded in `negative_policy_events`;
+  piecewise-constant boundary schedules resolve per step identically to
+  `operator_split`.
+
 ## [4.28.1] - 2026-12-14
 
 ### Fixed

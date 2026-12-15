@@ -1,6 +1,7 @@
 from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
+from dataclasses import replace
 from difflib import get_close_matches
 from inspect import signature
 from itertools import product
@@ -12,13 +13,16 @@ import numexpr as ne
 from pathlib import Path
 
 import porousmedialab.desolver as desolver
-from porousmedialab import boundary, expressions, phase as phase_rates
-from porousmedialab import _column_transport
+from porousmedialab import (
+    _column_transport, _monolithic, boundary, expressions, phase as phase_rates,
+    reaction_backend, reaction_ir,
+)
 from porousmedialab._column_grid import ColumnGrid, inward_derivative_weights
 from porousmedialab.diagnostics import CheckItem, _flux_totals
 from porousmedialab.dotdict import DotDict
-from porousmedialab.lab import (Lab, NumericalInstabilityError, _is_zero_dcdt,
-                                 _reaction_warning_stacklevel, build_regular_grid)
+from porousmedialab.lab import (Lab, MonolithicSolverError, NegativeConcentrationError,
+                                 NumericalInstabilityError, _is_zero_dcdt,
+                                 _positive_finite, _reaction_warning_stacklevel, build_regular_grid)
 from porousmedialab.plotting_mixins import ColumnPlottingMixin
 from porousmedialab.richardsmodel import ColumnWaterFlow, _column_faces
 
@@ -173,6 +177,8 @@ class Column(ColumnPlottingMixin, Lab):
     _water_flow_acid_start = None
 
     _defer_transport_history = False
+    _coupling = 'operator_split'
+    _max_step = None
     _UNIT_KEYS = ('length', 'time', 'concentration')
     _TRANSPORT_CACHE_SIZE = 8
 
@@ -183,7 +189,7 @@ class Column(ColumnPlottingMixin, Lab):
                  negative_policy='clip', negative_tol=None, streaming=False,
                  time_weight=0.5, advection='central',
                  reaction_backend='numpy', reaction_threads=1, porosity=None, units=None,
-                 ph_coupling='operator_split'):
+                 ph_coupling='operator_split', coupling='operator_split', max_step=None):
         """ initializing the domain of the column model
 
         Arguments:
@@ -231,6 +237,11 @@ class Column(ColumnPlottingMixin, Lab):
             ph_coupling {str} -- 'operator_split' (default) or 'implicit'
                 charge balance during batched stiff reactions. Implicit mode
                 requires total-form acids or read-only ions.
+            coupling {str} -- 'operator_split' (default) or 'monolithic'
+                coupled transport-reaction-pH integration. Monolithic mode
+                requires streaming=True and ode_method='batched_stiff'.
+            max_step {float or None} -- optional maximum internal sub-step
+                width in model time units for coupling='monolithic'.
             porosity {float, array-like, callable or None} -- pore volume fraction
                 in (0, 1], a scalar, a length-N array, or f(x) returning either.
                 The callable receives a copy of the depth grid and runs once.
@@ -247,7 +258,7 @@ class Column(ColumnPlottingMixin, Lab):
                           negative_tol=negative_tol, streaming=streaming, time_weight=time_weight,
                           advection=advection, reaction_backend=reaction_backend,
                           reaction_threads=reaction_threads, porosity=porosity, units=units,
-                          ph_coupling=ph_coupling)
+                          ph_coupling=ph_coupling, coupling=coupling, max_step=max_step)
 
     @classmethod
     def from_grid(cls, x, tend, dt, **kwargs) -> 'Column':
@@ -276,7 +287,12 @@ class Column(ColumnPlottingMixin, Lab):
                      negative_policy='clip', negative_tol=None, streaming=False,
                      time_weight=0.5, advection='central',
                      reaction_backend='numpy', reaction_threads=1, porosity=None, units=None,
-                     ph_coupling='operator_split', _grid=None):
+                     ph_coupling='operator_split', coupling='operator_split', max_step=None,
+                     _grid=None):
+        if not isinstance(coupling, str) or coupling not in ('operator_split', 'monolithic'):
+            raise ValueError(f"coupling must be 'operator_split' or 'monolithic', got {coupling!r}")
+        self._coupling = coupling
+        self.max_step = max_step
         self._transport_defaults = (desolver._time_weight(time_weight), desolver._advection(advection))
         self.splitting = splitting
         if numexpr_threads is not None:
@@ -305,6 +321,82 @@ class Column(ColumnPlottingMixin, Lab):
         self.ode_method = ode_method
         if ode_method == 'scipy_sequential':
             self._check_sequential_method()
+        if self._coupling == 'monolithic':
+            self._validate_coupling()
+
+    @property
+    def coupling(self):
+        """Read-only transport-reaction coupling mode ('operator_split' or 'monolithic')."""
+        return self.__dict__.get('_coupling', 'operator_split')
+
+    @property
+    def max_step(self):
+        """Maximum internal sub-step width in model time units for coupling='monolithic'."""
+        return self.__dict__.get('_max_step', None)
+
+    @max_step.setter
+    def max_step(self, value):
+        if value is None:
+            self._max_step = None
+            return
+        if self.coupling != 'monolithic':
+            raise ValueError("max_step requires coupling='monolithic'")
+        self._max_step = _positive_finite(value, 'max_step')
+
+    def _validate_coupling(self, *, dt=None):
+        if self.coupling != 'monolithic':
+            return
+        if not self.streaming:
+            raise ValueError("coupling='monolithic' requires streaming=True")
+        if self.ode_method != 'batched_stiff':
+            raise ValueError("coupling='monolithic' requires ode_method='batched_stiff'")
+        if self.reaction_threads != 1:
+            raise ValueError("coupling='monolithic' requires reaction_threads=1")
+        self._validate_monolithic_features()
+        self._reaction_atol()
+        if dt is not None:
+            self._validate_monolithic_boundary_plan(dt)
+
+    def _validate_monolithic_features(self):
+        if self._has_acid_base() and self.ph_coupling != 'implicit':
+            raise ValueError(
+                "coupling='monolithic' requires ph_coupling='implicit' when an acid-base system is present")
+        if self.henry_law_equations:
+            raise ValueError("coupling='monolithic' does not support Henry or partition equilibria")
+        if self.water_flow is not None or any(sp.get('_water_flow') for sp in self.species.values()):
+            raise ValueError("coupling='monolithic' does not support water flow")
+
+    def _validate_monolithic_boundary_plan(self, dt):
+        t0 = self.current_time
+        plans, exchanges = self._plan_boundary_inputs(self.step_index + 1, t0, t0 + dt)
+        for name, _, args, end, _, _ in plans:
+            self._check_monolithic_bc_constant(name, args[1], args[3], end)
+        for species, levels in exchanges:
+            if levels is not None and levels[1] is not None and levels[1] != levels[0]:
+                raise ValueError(
+                    "coupling='monolithic' requires constant nonlocal exchange c0 within a step")
+
+    def _validate_monolithic_step_boundaries(self):
+        for name, species in self.species.items():
+            end = species.get('_bc_end')
+            if end is not None:
+                self._check_monolithic_bc_constant(
+                    name, species['bc_top_value'], species['bc_bot_value'], end)
+            levels = species.get('_exchange_levels')
+            if levels is not None and levels[1] is not None and levels[1] != levels[0]:
+                raise ValueError(
+                    f"coupling='monolithic' requires constant nonlocal exchange c0 within a step ({name!r})")
+
+    @staticmethod
+    def _check_monolithic_bc_constant(name, top_start, bot_start, end):
+        if end[0] is not None and end[0] != top_start:
+            raise ValueError(
+                f"coupling='monolithic' requires constant boundary values within a step "
+                f"({name!r} top boundary changes from {top_start!r} to {end[0]!r})")
+        if end[1] is not None and end[1] != bot_start:
+            raise ValueError(
+                f"coupling='monolithic' requires constant boundary values within a step "
+                f"({name!r} bottom boundary changes from {bot_start!r} to {end[1]!r})")
 
     def _stream_schema(self):
         prior = super()._stream_schema()
@@ -312,7 +404,10 @@ class Column(ColumnPlottingMixin, Lab):
             key = ('uniform', self.x.dtype.str, self.x.shape, self.x.tobytes(), self.dx)
         else:
             key = ('explicit', *self._grid.key, self.dx)
-        return (3, *prior[1:], key)
+        schema = (3, *prior[1:], key)
+        if self.coupling == 'monolithic':
+            return (*schema, 'monolithic')
+        return schema
 
     def __setstate__(self, state):
         attributes, slots = state if isinstance(state, tuple) else (state, {})
@@ -1337,6 +1432,9 @@ class Column(ColumnPlottingMixin, Lab):
         return None
 
     def _transport_check_items(self, dt):
+        if self.coupling == 'monolithic':
+            yield CheckItem(None, 'coupling', np.nan, np.nan, 'info', None, None, None,
+                            note="coupling='monolithic': splitting and time_weight are not used")
         if self._grid is not None:
             ratio = self._grid.stretch_ratio()
             yield CheckItem(None, 'stretch_ratio', ratio, 2.0, 'accuracy', ratio <= 2, None, None)
@@ -1369,8 +1467,12 @@ class Column(ColumnPlottingMixin, Lab):
         diffusion = _column_transport.diffusion_number(self._grid, capacity, rates.diffusion, dt)
         return peclet, cap, diag.courant, diffusion, diag.exchange_number
 
-    def _explicit_species_transport_check(self, name, species, dt):
+    def _transport_check_scheme(self, species):
         lam, advection = species.get('_transport_scheme', _DEFAULT_TRANSPORT_SCHEME)
+        return (1.0 if self.coupling == 'monolithic' else lam), advection
+
+    def _explicit_species_transport_check(self, name, species, dt):
+        lam, advection = self._transport_check_scheme(species)
         pe_kind = 'stability' if advection == 'central' else 'accuracy'
         diffusion_limit = inf if lam == 1 else 1 / (2 * (1 - lam))
         exchange_limit = inf if lam == 1 else 1 / (1 - lam)
@@ -1396,7 +1498,7 @@ class Column(ColumnPlottingMixin, Lab):
                          None if note else value <= limit, None, maximum, note=note)
 
     def _species_transport_check(self, name, species, dt):
-        lam, advection = species.get('_transport_scheme', _DEFAULT_TRANSPORT_SCHEME)
+        lam, advection = self._transport_check_scheme(species)
         pe_kind = 'stability' if advection == 'central' else 'accuracy'
         diffusion_limit = inf if lam == 1 else 1 / (2 * (1 - lam))
         exchange_limit = inf if lam == 1 else 1 / (1 - lam)
@@ -1588,6 +1690,15 @@ class Column(ColumnPlottingMixin, Lab):
         density = species.get('density')
         return name, theta, self._material_bytes(self._capacity(species)) if density is not None else None
 
+    def _prepare_monolithic_transport(self, transported):
+        self._validate_monolithic_step_boundaries()
+        for species in self.species.values():
+            species.pop('_bc_end', None)
+        volumes = (desolver._control_volume_weights(self.N, self.dx)
+                   if self._grid is None else self.control_volumes)
+        for name, species in transported:
+            self._apply_monolithic_due_pins(name, species, volumes)
+
     def _prepare_stream_transport(self, width, first):
         reactions = self.__dict__.get('_reactions')
         if reactions:
@@ -1596,10 +1707,35 @@ class Column(ColumnPlottingMixin, Lab):
         if signature != self.__dict__.get('_last_phase_material', ()):
             self._refresh_phase_factors()
         transported = [(name, sp) for name, sp in self.species.items() if sp['int_transport']]
+        if self.coupling == 'monolithic':
+            self._prepare_monolithic_transport(transported)
+            return
         for name, species in transported:
             self._select_operator(name, species, width)
         for name, species in transported:
             self._apply_due_pins(name, species, first)
+
+    def _apply_monolithic_due_pins(self, name, species, volumes):
+        top, bottom = self._bc_kinds(species)
+        profile = self.profiles[name]
+        top_val, bot_val = species['bc_top_value'], species['bc_bot_value']
+        if top is _DIRICHLET or bottom is _DIRICHLET:
+            self._check_boundary_negative(name, 1, top.value, top_val, bottom.value, bot_val)
+        pin_top = top is _DIRICHLET and profile[0] != top_val
+        pin_bot = bottom is _DIRICHLET and profile[-1] != bot_val
+        if not (pin_top or pin_bot):
+            return
+        cap = self._capacity(species)
+        updated = profile.copy()
+        pending = species['_boundary_pending']
+        if pin_top:
+            pending[0] -= float(volumes[0] * cap[0]) * (top_val - float(updated[0]))
+            updated[0] = top_val
+        if pin_bot:
+            pending[2] -= float(volumes[-1] * cap[-1]) * (bot_val - float(updated[-1]))
+            updated[-1] = bot_val
+        self.profiles[name] = updated
+        species['concentration'][:, 1] = updated
 
     def _apply_due_pins(self, name, species, first):
         top, bottom = self._bc_kinds(species)
@@ -1902,6 +2038,8 @@ class Column(ColumnPlottingMixin, Lab):
             self._store_boundary_inputs(species, inputs, cache)
             if end != _EMPTY_BOUNDARY:
                 species['_bc_end'] = end
+            else:
+                species.pop('_bc_end', None)
         self._apply_exchange_inputs(exchanges)
 
     @contextmanager
@@ -1971,6 +2109,12 @@ class Column(ColumnPlottingMixin, Lab):
         factors = self.__dict__.get('_phase_factors')
         if factors:
             self._validate_phase_factor_names(factors)
+        if self.coupling == 'monolithic':
+            self._monolithic_step(self.dt)
+            return
+        self._split_operators(i, first)
+
+    def _split_operators(self, i, first):
         transport = self._transport_stage if self.streaming else self.transport_integrate
         reacting = self._has_reactions()
         if reacting and self.splitting == 'strang':
@@ -1985,6 +2129,175 @@ class Column(ColumnPlottingMixin, Lab):
             if reacting:
                 self._integrate_reactions(i)
                 self._equilibrate(i)
+
+    def _monolithic_program(self, policies):
+        _, prog, classification = self._batched_program(policies)
+        if classification is not None:
+            raise reaction_ir.UnsupportedReaction(*classification)
+        consts = self._reaction_constants()
+        try:
+            reaction_ir.validate_constants(consts, self.N)
+        except reaction_ir.UnsupportedReaction as exc:
+            if exc.detail == 'expected a finite value':
+                raise MonolithicSolverError(
+                    f"monolithic solver: nonfinite value in {exc.location}",
+                    reason='nonfinite', time=float(self.time[0]), step_size=float(self.dt)) from exc
+            raise
+        return prog, consts
+
+    def _monolithic_scc_and_workspace(self, tr, prog, n_rates):
+        scc_key = (prog, tr.active_idx.tobytes())
+        cached_scc = self.dynamic_functions.get('monolithic_scc')
+        if cached_scc is None or cached_scc[0] != scc_key:
+            plan = _monolithic.build_scc_plan(tr.active_idx, prog.ir.jac.keys())
+            self.dynamic_functions['monolithic_scc'] = (scc_key, plan)
+        else:
+            plan = cached_scc[1]
+        ws_key = (tr.S_tot, tr.N, n_rates, id(plan))
+        cached_ws = self.dynamic_functions.get('monolithic_workspace')
+        if cached_ws is None or cached_ws[0] != ws_key:
+            ws = _monolithic.CompiledWorkspace(tr.S_tot, tr.N, n_rates, plan)
+            self.dynamic_functions['monolithic_workspace'] = (ws_key, ws)
+        else:
+            ws = cached_ws[1]
+        return plan, ws
+
+    def _monolithic_banded_solver(self, tr):
+        key = (tr.S_tot, tr.N, tr.active_idx.tobytes())
+        cached = self.dynamic_functions.get('monolithic_banded_solver')
+        if cached is None or cached[0] != key:
+            solver = _monolithic.BandedLinearSolver(
+                tr.S_tot, tr.N, tr.active_idx, tr.diag_t, tr.sub_t, tr.sup_t, tr.pinned)
+            self.dynamic_functions['monolithic_banded_solver'] = (key, solver)
+            return solver
+        return cached[1]
+
+    def _monolithic_run_compiled(self, tr, prog, consts, rate_theta, Y0, width, t0, atol, floor):
+        try:
+            numba = reaction_backend._import_numba()
+            low = reaction_backend._monolithic_lowering(self, prog)
+            run, key, compiled_now = reaction_backend._monolithic_dispatcher(numba, low)
+        except reaction_backend._Unavailable as exc:
+            raise RuntimeError(str(exc)) from None
+        prev_key = self.__dict__.get('_monolithic_last_dispatcher_key')
+        recomp_pre = int(compiled_now or (prev_key is not None and prev_key != key))
+        P, PG = reaction_backend._live_params(self, low, consts, tr.N)
+        plan, ws = self._monolithic_scc_and_workspace(tr, prog, rate_theta.shape[0])
+        sig_before = len(run.signatures)
+        res = _monolithic.integrate_compiled(
+            run, ws, plan, tr, Y0, width, t0, self.max_step,
+            np.ascontiguousarray(P.T), np.ascontiguousarray(PG.T),
+            rate_theta, float(self.rtol), atol, floor,
+            int(self.ode_max_substeps), recomp_pre, MonolithicSolverError)
+        sig_delta = max(0, len(run.signatures) - sig_before)
+        self._monolithic_last_dispatcher_key = key
+        if sig_delta:
+            res = replace(res, stats=replace(res.stats, recompiles=res.stats.recompiles + sig_delta))
+        return res
+
+    def _monolithic_step(self, width):
+        if not self.species:
+            empty = _monolithic.MonolithicSolverStats(backend=self.reaction_backend)
+            self._monolithic_solver_stats = empty
+            if self._step_ledger is not None:
+                self._step_ledger.rate_amounts = {}
+                self._step_ledger.monolithic_solver_stats = empty
+            return
+        if self.ph_coupling == 'implicit':
+            self._refresh_implicit_ph_bindings()
+        t0 = float(self.time[0])
+        policies = self._negative_policies()
+        prog, consts = self._monolithic_program(policies)
+        tr = _monolithic.build_transport(self, width)
+        rate_names, rate_theta = _monolithic.build_rate_weights(self)
+        Y0 = np.asarray([self.profiles[name] for name in tr.names], dtype=np.float64)
+        Y0 = Y0.reshape(tr.S_tot, tr.N).copy()
+        atol = self._reaction_atol()
+        floor, commit_floor, ntols = _monolithic.positivity_floor(self, tr, Y0, policies)
+        if self.reaction_backend == 'compiled':
+            res = self._monolithic_run_compiled(
+                tr, prog, consts, rate_theta, Y0, width, t0, atol, floor)
+        else:
+            solver = self._monolithic_banded_solver(tr)
+            res = _monolithic.integrate_numpy(
+                tr, prog, consts, rate_theta, Y0, width, t0, self.max_step,
+                float(self.rtol), atol, floor, int(self.ode_max_substeps),
+                MonolithicSolverError, backend='numpy', solver=solver)
+        self._commit_monolithic_result(tr, res, policies, commit_floor, ntols, rate_names)
+
+    def _check_monolithic_raise_policies(self, tr, raw, policies, floor, ntols):
+        worst = None
+        entries = 0
+        neg_events = 0
+        for idx, name in enumerate(tr.names):
+            if idx == tr.ph_row or policies.get(name, 'clip') != 'raise':
+                continue
+            arr = raw[idx]
+            active = ~tr.pinned[idx]
+            bad = (arr < floor[idx]) & active
+            count = int(np.count_nonzero(bad))
+            if count:
+                entries += count
+                node = int(np.argmin(np.where(bad, arr, np.inf)))
+                val = float(arr[node])
+                if worst is None or val < worst[2]:
+                    worst = (name, node, val, max(0.0, float(-floor[idx])))
+            neg_events += int(np.count_nonzero((arr < -ntols[idx]) & active))
+        if worst is not None:
+            raise self._negative_error('monolithic', 1, *worst, entries)
+        return neg_events
+
+    def _monolithic_apply_policies(self, tr, raw, policies, floor, ntols):
+        neg_events = self._check_monolithic_raise_policies(tr, raw, policies, floor, ntols)
+        committed = raw.copy()
+        clip_names, clip_raw, clip_flags = [], [], []
+        step_clamps = 0
+        for idx, name in enumerate(tr.names):
+            if idx == tr.ph_row:
+                continue
+            policy = policies.get(name, 'clip')
+            clip_names.append(name)
+            clip_raw.append(raw[idx])
+            clip_flags.append(policy == 'clip')
+            if policy == 'clip':
+                neg = raw[idx] < 0.0
+                if np.any(neg):
+                    step_clamps += int(np.count_nonzero(neg))
+                    committed[idx] = np.where(neg, 0.0, raw[idx])
+        if clip_names:
+            self._tally_clamps(
+                clip_names, np.asarray(clip_raw, dtype=np.float64),
+                0.0, np.asarray(clip_flags, dtype=bool))
+        return committed, step_clamps, neg_events
+
+    def _commit_monolithic_result(self, tr, res, policies, floor, ntols, rate_names):
+        raw = res.Y_end
+        committed, step_clamps, neg_events = self._monolithic_apply_policies(
+            tr, raw, policies, floor, ntols)
+        step_stats = replace(res.stats, clamp_count=step_clamps, negative_policy_events=neg_events)
+        self._monolithic_solver_stats = step_stats
+        for idx, name in enumerate(tr.names):
+            if idx != tr.ph_row:
+                self.species[name]['concentration'][:, 1] = committed[idx]
+                self.profiles[name] = self.species[name]['concentration'][:, 1]
+            pending = self.species[name]['_boundary_pending']
+            pending[0] += float(res.top_flux[idx])
+            pending[1] += float(res.top_adv[idx])
+            pending[2] += float(res.bot_flux[idx])
+            pending[3] += float(res.bot_adv[idx])
+            pending[4] += float(res.nonlocal_out[idx])
+        if self.ph_coupling == 'implicit':
+            self._refresh_implicit_ph_bindings()
+            self.acid_base_equilibrium_solve(1)
+        ledger = self._step_ledger
+        if ledger is not None:
+            idx_by_name = {name: i for i, name in enumerate(tr.names)}
+            for row, name in enumerate(ledger.names):
+                s = idx_by_name[name]
+                ledger.reaction_amounts[row] += float(res.rxn_amounts[s])
+                ledger.clamp_amounts[row] += float(tr.masses[s] @ (committed[s] - raw[s]))
+            ledger.rate_amounts = {rname: float(val) for rname, val in zip(rate_names, res.rate_amounts)}
+            ledger.monolithic_solver_stats = step_stats
 
     def pre_run_methods(self):
         self._assert_setup()
