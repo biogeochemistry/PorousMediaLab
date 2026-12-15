@@ -133,3 +133,89 @@ def test_import_preserves_matplotlib_style():
         before = matplotlib.rcParams.copy()
         importlib.reload(solutions)
         assert matplotlib.rcParams.copy() == before
+
+
+# --- Issue #167 show= and ax= contract tests (A1-A4) ---
+
+
+def test_a1_reaction_equation_plot_show_false(monkeypatch):
+    import matplotlib.pyplot as plt
+
+    def _no_show():
+        pytest.fail('show=False called plt.show()')
+
+    def _fast_step(*args, **kwargs):
+        return {'C': 0.5}, {}, {}
+
+    monkeypatch.setattr(solutions.desolver, 'ode_integrate', _fast_step)
+    monkeypatch.setattr(plt, 'show', _no_show)
+    backend = plt.get_backend()
+    plt.switch_backend('Agg')
+    try:
+        before = len(plt.get_fignums())
+        result = solutions.reaction_equation_plot(show=False)
+        assert isinstance(result, solutions.Comparison)
+        assert len(plt.get_fignums()) == before + 1
+    finally:
+        plt.close('all')
+        plt.switch_backend(backend)
+
+
+def test_a2_reaction_equation_plot_with_ax_no_tight_layout(monkeypatch):
+    import matplotlib.pyplot as plt
+
+    def _fast_step(*args, **kwargs):
+        return {'C': 0.5}, {}, {}
+
+    monkeypatch.setattr(solutions.desolver, 'ode_integrate', _fast_step)
+    backend = plt.get_backend()
+    plt.switch_backend('Agg')
+    try:
+        fig, ax = plt.subplots(constrained_layout=True)
+        before = len(plt.get_fignums())
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            result = solutions.reaction_equation_plot(show=False, ax=ax)
+        assert isinstance(result, solutions.Comparison)
+        assert len(plt.get_fignums()) == before
+        assert len(ax.lines) == 1
+        assert len(ax.collections) == 1
+    finally:
+        plt.close('all')
+        plt.switch_backend(backend)
+
+
+@pytest.mark.parametrize('demo', [
+    'reaction_equation_plot',
+    'transport_equation_plot',
+    'transport_equation_boundary_effect',
+])
+def test_a3_plot_false_with_ax_raises(demo):
+    import matplotlib.pyplot as plt
+
+    backend = plt.get_backend()
+    plt.switch_backend('Agg')
+    try:
+        fig, ax = plt.subplots()
+        with pytest.raises(ValueError, match='^ax requires plot=True$'):
+            getattr(solutions, demo)(plot=False, ax=ax)
+        plt.close(fig)
+    finally:
+        plt.close('all')
+        plt.switch_backend(backend)
+
+
+def test_a4_plot_comparison_returns_axes():
+    import matplotlib.pyplot as plt
+
+    backend = plt.get_backend()
+    plt.switch_backend('Agg')
+    try:
+        x = np.linspace(0, 1, 11)
+        ax = solutions._plot_comparison(x, x, x, stride=2, show=False)
+        assert ax is plt.gca()
+        assert len(ax.lines) == 1
+        assert len(ax.collections) == 1
+    finally:
+        plt.close('all')
+        plt.switch_backend(backend)

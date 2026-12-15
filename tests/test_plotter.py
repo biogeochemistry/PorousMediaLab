@@ -488,3 +488,354 @@ def test_plot_axis_labels_follow_unit_declaration(unit_label_models, kind, metho
         assert actual == expected
     finally:
         plt.close('all')
+
+
+# --- Issue #167 legacy plotter contract tests (L1-L8) ---
+
+
+def _carbonate_column(*, streaming=False):
+    col = Column(1.0, 0.2, 0.2, 0.05, ode_method='rk4', streaming=streaming)
+    col.add_species('DIC', theta=0.8, D=1.0, init_conc=1.8, bc_top_value=1.8, bc_bot_value=1.8,
+                    bc_top_type='dirichlet', bc_bot_type='dirichlet')
+    col.add_species('Bg', theta=0.8, D=1.0, init_conc=0.25, bc_top_value=0.0, bc_bot_value=0.0,
+                    bc_top_type='flux', bc_bot_type='flux', negative_policy='allow')
+    col.add_acid(['H2CO3', 'HCO3', 'CO3'], pKa=[6.3, 10.3], charge=0, total='DIC')
+    col.add_background_charge('Bg')
+    if not streaming:
+        col.solve(verbose=False)
+    else:
+        col.step(0.05)
+    return col
+
+
+def test_l1_batch_plot_titles_for_ph_temperature_and_species(unit_label_models):
+    _, models = unit_label_models
+    batch = models['batch']
+    try:
+        ax_ph = batch.plot('pH')
+        assert ax_ph.get_title() == 'pH'
+        plt.close('all')
+        ax_t = batch.plot('Temperature')
+        assert ax_t.get_title() == 'Temperature'
+        plt.close('all')
+        ax_a = batch.plot('A')
+        assert ax_a.get_title() == 'A concentration'
+    finally:
+        plt.close('all')
+
+
+def test_l2_delta_contour_levels_and_zero_field_guard(monkeypatch):
+    captured = []
+    real_contourf = plt.contourf
+
+    def record(*args, **kwargs):
+        captured.append((args[2], kwargs.get('levels')))
+        return real_contourf(*args, **kwargs)
+
+    monkeypatch.setattr(plt, 'contourf', record)
+
+    # Non-zero delta field: exact +/- peak with no +0.1 padding
+    col = Column(1.0, 0.2, 0.2, 0.05, ode_method='rk4')
+    col.add_species('A', theta=1.0, D=0.5, init_conc=1.0, bc_top_value=0.0, bc_top_type='dirichlet',
+                    bc_bot_value=0.0, bc_bot_type='flux')
+    col.add_species('B', theta=1.0, D=0.0, init_conc=0.5, bc_top_value=0.0, bc_top_type='flux',
+                    bc_bot_value=0.0, bc_bot_type='flux', int_transport=False)
+    col.solve(verbose=False)
+    col.constants['Ks'] = 0.1
+
+    try:
+        col.contour_plot_of_delta('A')
+        z_a, levels_a = captured[-1]
+        peak = float(np.max(np.abs(z_a)))
+        assert peak > 0
+        np.testing.assert_allclose([levels_a[0], levels_a[-1]], [-peak, peak], rtol=1e-15)
+
+        # All-zero delta field: +/- 1e-30 guard
+        col.contour_plot_of_delta('B')
+        z_b, levels_b = captured[-1]
+        assert float(np.max(np.abs(z_b))) == 0.0
+        np.testing.assert_allclose([levels_b[0], levels_b[-1]], [-1e-30, 1e-30], rtol=1e-15)
+
+        # Saturation index keeps +0.1 padding
+        col.plot_saturation_index('A', 'B', 'Ks')
+        z_si, levels_si = captured[-1]
+        lim_si = float(np.max(np.abs(z_si)))
+        np.testing.assert_allclose([levels_si[0], levels_si[-1]], [-lim_si - 0.1, lim_si + 0.1], rtol=1e-15)
+    finally:
+        plt.close('all')
+
+
+def test_l3_legacy_plotters_accept_diagnostics():
+    col = _carbonate_column(streaming=False)
+    hco3 = col.diagnostics['HCO3']['concentration']
+
+    batch = Batch(0.2, 0.05, ode_method='rk4')
+    batch.add_species('DIC', 1.8)
+    batch.add_species('Bg', 0.25, negative_policy='allow')
+    batch.add_acid(['H2CO3', 'HCO3', 'CO3'], pKa=[6.3, 10.3], charge=0, total='DIC')
+    batch.add_background_charge('Bg')
+    batch.solve(verbose=False)
+
+    try:
+        ax_p = col.plot_profile('HCO3')
+        np.testing.assert_array_equal(ax_p.lines[0].get_xdata(), hco3[:, -1])
+        plt.close('all')
+
+        ax_c = col.contour_plot('HCO3')
+        assert ax_c is not None
+        plt.close('all')
+
+        ax_d = col.plot_depths('HCO3', depths=[0.0, 0.4])
+        np.testing.assert_array_equal(ax_d.lines[0].get_ydata(), hco3[0])
+        plt.close('all')
+
+        ax_t = col.plot_times('HCO3', time_slices=[0.05, 0.2])
+        np.testing.assert_array_equal(ax_t.lines[0].get_xdata(), hco3[:, 1])
+        plt.close('all')
+
+        ax_delta = col.contour_plot_of_delta('HCO3')
+        assert ax_delta is not None
+        plt.close('all')
+
+        ax_b = batch.plot('HCO3')
+        np.testing.assert_array_equal(ax_b.lines[0].get_ydata(), batch.diagnostics['HCO3']['concentration'][0])
+        plt.close('all')
+
+        with pytest.raises(KeyError):
+            col.plot_profile('NOPE')
+        with pytest.raises(KeyError):
+            col.contour_plot_of_delta('NOPE')
+    finally:
+        plt.close('all')
+
+
+def test_l4_legacy_ax_parameter_and_no_tight_layout_warning():
+    import warnings
+    from porousmedialab import plotter
+
+    batch = Batch(0.3, 0.05, ode_method='rk4')
+    batch.add_species('A', 1.0)
+    batch.add_species('B', 0.0)
+    batch.rates['R'] = 'A'
+    batch.dcdt.update(A='-R', B='R')
+    batch.solve(verbose=False)
+    batch.reconstruct_rates()
+
+    col = Column(1.0, 0.2, 0.3, 0.05, ode_method='rk4')
+    col.add_species('A', theta=1.0, D=0.5, init_conc=1.0, bc_top_value=1.0, bc_top_type='dirichlet',
+                    bc_bot_value=0.0, bc_bot_type='flux')
+    col.add_species('B', theta=1.0, D=0.5, init_conc=0.2, bc_top_value=0.2, bc_top_type='dirichlet',
+                    bc_bot_value=0.0, bc_bot_type='flux')
+    col.rates['R'] = 'A'
+    col.dcdt.update(A='-R', B='R')
+    col.solve(verbose=False)
+    col.reconstruct_rates()
+    col.constants['Ks'] = 0.1
+
+    calls = [
+        lambda ax: plotter.custom_plot(col, [0, 1], [1, 2], ax=ax),
+        lambda ax: plotter.plot_batch_rate(batch, 'R', ax=ax),
+        lambda ax: plotter.plot_batch_delta(batch, 'A', ax=ax),
+        lambda ax: plotter.saturation_index_countour(col, 'A', 'B', 'Ks', ax=ax),
+        lambda ax: plotter.plot_depth_index(batch, 'A', ax=ax),
+        lambda ax: plotter.plot_depths(col, 'A', depths=[0.0, 0.4], ax=ax),
+        lambda ax: plotter.plot_times(col, 'A', time_slices=[0.05, 0.2], ax=ax),
+        lambda ax: plotter.plot_profile(col, 'A', ax=ax),
+        lambda ax: plotter.contour_plot(col, 'A', ax=ax),
+        lambda ax: plotter.contour_plot_of_rates(col, 'R', ax=ax),
+        lambda ax: plotter.contour_plot_of_delta(col, 'A', ax=ax),
+    ]
+    try:
+        for fn in calls:
+            fig, ax = plt.subplots()
+            before = len(plt.get_fignums())
+            returned = fn(ax)
+            assert returned is ax
+            assert len(plt.get_fignums()) == before
+            assert len(ax.lines) > 0 or len(ax.collections) > 0
+            plt.close(fig)
+
+        # plot_profile(ax=...) on constrained figure must not warn (no tight_layout)
+        fig_c, ax_c = plt.subplots(constrained_layout=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            returned = col.plot_profile('A', ax=ax_c)
+            assert returned is ax_c
+        plt.close(fig_c)
+    finally:
+        plt.close('all')
+
+
+def test_l5_plot_all_return_lists_and_reject_ax(unit_label_models):
+    import re
+    from porousmedialab import plotter
+
+    _, models = unit_label_models
+    batch, col = models['batch'], models['column']
+    try:
+        all_helpers = [
+            (plotter.plot_batch_rates, batch),
+            (plotter.plot_batch_deltas, batch),
+            (plotter.plot_fractions, batch),
+            (plotter.all_plot_depth_index, batch),
+            (plotter.plot_profiles, col),
+            (plotter.plot_contourplots, col),
+            (plotter.plot_contourplots_of_rates, col),
+            (plotter.plot_contourplots_of_deltas, col),
+        ]
+        for fn, target in all_helpers:
+            plt.close('all')
+            axes = fn(target)
+            assert isinstance(axes, list)
+            assert len(axes) == len(plt.get_fignums())
+            assert len(axes) >= 1
+            for ax in axes:
+                assert isinstance(ax, matplotlib.axes.Axes)
+
+        forwarding_helpers = [
+            ('plot_batch_rates', plotter.plot_batch_rates, batch),
+            ('plot_batch_deltas', plotter.plot_batch_deltas, batch),
+            ('all_plot_depth_index', plotter.all_plot_depth_index, batch),
+            ('plot_contourplots', plotter.plot_contourplots, col),
+            ('plot_contourplots_of_rates', plotter.plot_contourplots_of_rates, col),
+            ('plot_contourplots_of_deltas', plotter.plot_contourplots_of_deltas, col),
+        ]
+        fig, ax = plt.subplots()
+        for name, fn, target in forwarding_helpers:
+            msg = f"{name}() draws one figure per item and does not accept ax"
+            with pytest.raises(TypeError, match=f'^{re.escape(msg)}$'):
+                fn(target, ax=ax)
+        plt.close(fig)
+    finally:
+        plt.close('all')
+
+
+def test_l6_default_depths_and_times_on_short_and_long_domains():
+    short_col, _ = _column_with_values('C', tend=0.3, dt=0.1)
+    long_col = Column(length=5.0, dx=1.0, tend=5.0, dt=1.0)
+    long_col.add_species('C', theta=1.0, D=0.0, init_conc=1.0, bc_top_value=1.0, bc_top_type='dirichlet',
+                         bc_bot_value=1.0, bc_bot_type='dirichlet', int_transport=False)
+    long_col.solve(verbose=False)
+
+    try:
+        ax_sd = short_col.plot_depths('C')
+        assert [ln.get_label() for ln in ax_sd.lines] == ['0', '0.1', '0.2', '0.3']
+        plt.close('all')
+
+        ax_ld = long_col.plot_depths('C')
+        assert [ln.get_label() for ln in ax_ld.lines] == ['0', '1', '2', '3', '4']
+        plt.close('all')
+
+        ax_st = short_col.plot_times('C')
+        assert len(ax_st.lines) == 4
+        assert [ln.get_label() for ln in ax_st.lines] == ['at time: 0.00 ', 'at time: 0.10 ',
+                                                          'at time: 0.20 ', 'at time: 0.30 ']
+        plt.close('all')
+
+        ax_lt = long_col.plot_times('C')
+        assert [ln.get_label() for ln in ax_lt.lines] == ['at time: 0.00 ', 'at time: 1.00 ',
+                                                          'at time: 2.00 ', 'at time: 3.00 ', 'at time: 4.00 ']
+        plt.close('all')
+
+        with pytest.raises(ValueError, match='Depth'):
+            short_col.plot_depths('C', depths=[5.0])
+        with pytest.raises(ValueError, match='Time'):
+            short_col.plot_times('C', time_slices=[5.0])
+    finally:
+        plt.close('all')
+
+
+def test_l7_saturation_alias_and_column_plot_fractions():
+    from porousmedialab import plotter
+
+    assert plotter.saturation_index_contour is plotter.saturation_index_countour
+
+    # Legacy acid Column (no 'alpha' stored on species)
+    col_legacy = Column(1.0, 0.2, 0.2, 0.05, ode_method='rk4')
+    for name, init in (('HAc', 0.01), ('Ac', 0.0), ('Na', 0.002)):
+        col_legacy.add_species(name, theta=1.0, D=0.5, init_conc=init, bc_top_value=init,
+                               bc_top_type='dirichlet', bc_bot_value=0.0, bc_bot_type='flux')
+    col_legacy.add_acid(['HAc', 'Ac'], pKa=[4.76], charge=0)
+    col_legacy.add_ion('Na', charge=1)
+    col_legacy.solve(verbose=False)
+
+    # Carbonate total='DIC' Column (alpha on diagnostics)
+    col_tot = _carbonate_column(streaming=False)
+
+    try:
+        axes_leg = col_legacy.plot_fractions(idx=2)
+        assert len(axes_leg) == 1
+        lines = axes_leg[0].lines
+        assert [ln.get_label() for ln in lines] == ['HAc', 'Ac']
+        np.testing.assert_allclose(sum(ln.get_ydata() for ln in lines), 1.0, rtol=1e-12)
+        plt.close('all')
+
+        axes_tot = col_tot.plot_fractions(idx=2)
+        assert len(axes_tot) == 1
+        diag_lines = axes_tot[0].lines
+        assert [ln.get_label() for ln in diag_lines] == ['H2CO3', 'HCO3', 'CO3']
+        for ln, name in zip(diag_lines, ('H2CO3', 'HCO3', 'CO3')):
+            np.testing.assert_array_equal(ln.get_ydata(), col_tot.diagnostics[name]['alpha'][2])
+    finally:
+        plt.close('all')
+
+
+def test_l8_streaming_guards_on_legacy_plotters():
+    import re
+    from porousmedialab import plotter
+
+    s_batch = Batch(0.2, 0.05, ode_method='rk4', streaming=True)
+    s_batch.add_species('A', 1.0)
+    s_batch.rates['R'] = 'A'
+    s_batch.dcdt['A'] = '-R'
+    s_batch.step(0.05)
+
+    s_col = Column(1.0, 0.2, 0.2, 0.05, ode_method='rk4', streaming=True)
+    s_col.add_species('A', theta=1.0, D=0.5, init_conc=1.0, bc_top_value=1.0, bc_top_type='dirichlet',
+                      bc_bot_value=0.0, bc_bot_type='flux')
+    s_col.add_species('B', theta=1.0, D=0.5, init_conc=0.2, bc_top_value=0.2, bc_top_type='dirichlet',
+                      bc_bot_value=0.0, bc_bot_type='flux')
+    s_col.rates['R'] = 'A'
+    s_col.dcdt.update(A='-R', B='R')
+    s_col.step(0.05)
+    s_col.constants['Ks'] = 0.1
+
+    hint = (
+        ". Streaming models keep only the current profile: record the run with "
+        "porousmedialab.Recorder and plot it with porousmedialab.plot"
+    )
+    guarded = [
+        ('plot_batch_rates', lambda: plotter.plot_batch_rates(s_batch)),
+        ('plot_batch_rate', lambda: plotter.plot_batch_rate(s_batch, 'R')),
+        ('plot_batch_deltas', lambda: plotter.plot_batch_deltas(s_batch)),
+        ('plot_batch_delta', lambda: plotter.plot_batch_delta(s_batch, 'A')),
+        ('saturation_index_contour', lambda: plotter.saturation_index_countour(s_col, 'A', 'B', 'Ks')),
+        ('plot_fractions', lambda: plotter.plot_fractions(s_batch)),
+        ('all_plot_depth_index', lambda: plotter.all_plot_depth_index(s_batch)),
+        ('plot_depth_index', lambda: plotter.plot_depth_index(s_batch, 'A')),
+        ('plot_depths', lambda: plotter.plot_depths(s_col, 'A')),
+        ('plot_times', lambda: plotter.plot_times(s_col, 'A')),
+        ('plot_contourplots', lambda: plotter.plot_contourplots(s_col)),
+        ('contour_plot', lambda: plotter.contour_plot(s_col, 'A')),
+        ('plot_contourplots_of_rates', lambda: plotter.plot_contourplots_of_rates(s_col)),
+        ('contour_plot_of_rates', lambda: plotter.contour_plot_of_rates(s_col, 'R')),
+        ('plot_contourplots_of_deltas', lambda: plotter.plot_contourplots_of_deltas(s_col)),
+        ('contour_plot_of_delta', lambda: plotter.contour_plot_of_delta(s_col, 'A')),
+    ]
+    try:
+        for op, call in guarded:
+            before = list(plt.get_fignums())
+            expected = f"{op}() requires streaming=False{hint}"
+            with pytest.raises(RuntimeError, match=f'^{re.escape(expected)}$'):
+                call()
+            assert list(plt.get_fignums()) == before
+
+        # Unguarded helpers still work on streaming models
+        ax_p = s_col.plot_profile('A')
+        np.testing.assert_array_equal(ax_p.lines[0].get_xdata(), s_col.profiles['A'])
+        axes_all = s_col.plot_profiles()
+        assert len(axes_all) == len(s_col.species)
+        ax_custom = s_col.custom_plot([0, 1], [1, 2])
+        assert ax_custom is not None
+    finally:
+        plt.close('all')

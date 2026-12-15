@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.32.0] - 2026-12-15
+
+### Added
+- `porousmedialab.plot` (lazily exported via `porousmedialab.plot`, Matplotlib and NumPy only, zero global `rcParams` mutation) with ten public functions: `time_depth`, `profiles`, `timeseries`, `panel`, `boundary_fluxes`, `budget`, `closure`, `pathways`, `fit`, and `style` (#167).
+- `Calibrator.plot_final_results()` delegating to `porousmedialab.plot.fit()` with sigma error bars and optional residual panels (#167).
+- Keyword-only `ax=` support on single-figure legacy plotters in `porousmedialab.plotter`, `show=` and `ax=` on `analytical_solutions` demo functions, `plotter.saturation_index_contour` alias, and `Column.plot_fractions` (#167).
+
+### Fixed
+- `Batch.plot('pH')` and `Batch.plot('Temperature')` no longer overwrite their titles with `'... concentration'` (#167).
+- `contour_plot_of_delta` contour levels now track the data peak without `+0.1` padding and guard all-zero fields against non-increasing contour levels (#167).
+- Legacy plotters (`plot_profile`, `contour_plot`, `plot_depths`, `plot_times`, `contour_plot_of_delta`, `plot_depth_index`, `plot_batch_delta`, `saturation_index_contour`) now accept acid-base diagnostics (#167).
+- `plot_depths` and `plot_times` default samples no longer raise on short domains where `(0, 1, 2, 3, 4)` extends past the grid (#167).
+- Multi-figure legacy "plot all" helpers now return lists of their created `Axes` (#167).
+
+### Changed
+- Legacy time-axis plotters now raise `RuntimeError` on `streaming=True` models instead of silently plotting the 2-sample rolling buffer; `plot_profile`, `plot_profiles`, and `custom_plot` remain supported on streaming models (#167).
+- `plot_depths(depths=None)` and `plot_times(time_slices=None)` replace the `(0, 1, 2, 3, 4)` default tuple while preserving the same output on domains that contain `0..4` (#167).
+
 ## [4.31.0] - 2026-12-15
 
 ### Added

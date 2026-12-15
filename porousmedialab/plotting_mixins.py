@@ -41,3 +41,4 @@ class ColumnPlottingMixin:
     plot_contourplots_of_deltas = plotter.plot_contourplots_of_deltas
     contour_plot_of_delta = plotter.contour_plot_of_delta
     plot_saturation_index = plotter.saturation_index_countour
+    plot_fractions = plotter.plot_fractions

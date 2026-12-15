@@ -533,11 +533,14 @@ class Calibrator:
         for param in self.parameters:
             print('\t{} = {: .4e}'.format(param, self.lab.constants[param]))
 
-    def plot_final_results(self):
-        """function plot graphs of measured vs modeled
+    def plot_final_results(self, *, species=None, residuals=True, ncols=2, axes=None):
+        """Plot measured series (with sigma error bars) against the model at the fitted parameters.
 
+        Solves the model once at res.x and returns (Figure, ndarray of Axes); see porousmedialab.plot.fit.
         """
-        raise NotImplementedError
+        self._require_fit('plot_final_results')
+        from porousmedialab import plot
+        return plot.fit(self, species=species, residuals=residuals, ncols=ncols, axes=axes)
 
     def run(self, verbose=False, method="TNC", metric_fun=norm_rmse):
         """Fit the parameters and report the final result.

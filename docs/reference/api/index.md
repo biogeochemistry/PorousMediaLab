@@ -87,6 +87,7 @@ See {doc}`../errors-and-warnings` for exact import paths including submodule-onl
 .. autosummary::
    :toctree: generated
 
+   plot
    export
    richardsmodel
    vg
