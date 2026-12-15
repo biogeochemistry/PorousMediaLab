@@ -36,7 +36,7 @@ _EPS = float(np.finfo(np.float64).eps)
 _BC_DIRICHLET = 0
 _BC_NEUMANN = 1
 _BC_TOTAL_FLUX = 2
-_BC_RESERVOIR = 3  # Reserved for Phase B (#160)
+_BC_RESERVOIR = 3  # Finite well-mixed top reservoir
 
 _FAILURE_REASONS = {
     1: 'attempt_limit',
@@ -307,7 +307,7 @@ def _fill_species_transport(model, grid, volumes, width, s, sp, cap, arrays):
     is_transported[s] = True
     kinds = model._bc_kinds(sp)
     top_kind, bot_kind = kinds
-    bc_top_kind[s] = _bc_kind_code(top_kind)
+    bc_top_kind[s] = _BC_RESERVOIR if sp.get('bc_top_type') == 'reservoir' else _bc_kind_code(top_kind)
     bc_bot_kind[s] = _bc_kind_code(bot_kind)
     vals = (float(sp['bc_top_value']), float(sp['bc_bot_value']))
     bc_top_val[s], bc_bot_val[s] = vals
@@ -332,11 +332,14 @@ def _fill_species_transport(model, grid, volumes, width, s, sp, cap, arrays):
     rhs_const[s, 0] += forcing[0] / cap[0]
     rhs_const[s, -1] += forcing[1] / cap[-1]
     if exchange is not None:
-        c0 = float(model._exchange_mean(sp, None, 1.0))
-        exch_c0[s] = c0
         exch_weight[s] = volumes * exchange
-        src = _column_transport._exchange_forcing(exchange, 1.0, c0, forcing)
-        rhs_const[s] += src / cap
+        if bc_top_kind[s] == _BC_RESERVOIR:
+            exch_c0[s] = np.nan
+        else:
+            c0 = float(model._exchange_mean(sp, None, 1.0))
+            exch_c0[s] = c0
+            src = _column_transport._exchange_forcing(exchange, 1.0, c0, forcing)
+            rhs_const[s] += src / cap
 
 
 def build_transport(model, width):
@@ -396,6 +399,78 @@ def _uniform_grid(model):
     grid = ColumnGrid.from_nodes(model.x)
     model.dynamic_functions['monolithic_uniform_grid'] = grid
     return grid
+
+
+@dataclass
+class MonolithicReservoir:
+    """Runtime top-reservoir arrays for monolithic integration (m=0 uses shape-1 dummies)."""
+
+    m: int
+    names: tuple
+    res_idx: np.ndarray
+    H: np.ndarray
+    S: np.ndarray
+    m0: np.ndarray
+    den: np.ndarray
+    eps: np.ndarray
+    Wsum: np.ndarray
+    alpha: np.ndarray
+    Wirr: np.ndarray
+    pinned_eff: np.ndarray
+
+
+def build_reservoir(model, tr):
+    """Build runtime reservoir arrays from Column species and assembled MonolithicTransport."""
+    idx_list = [s for s in range(tr.S_tot) if tr.bc_top_kind[s] == _BC_RESERVOIR]
+    m = len(idx_list)
+    if m == 0:
+        z1 = np.zeros(1, dtype=np.float64)
+        z2 = np.zeros((1, tr.N), dtype=np.float64)
+        return MonolithicReservoir(
+            m=0, names=(), res_idx=np.empty(0, dtype=np.int64),
+            H=z1, S=z1, m0=z1, den=np.ones(1, dtype=np.float64), eps=z1, Wsum=z1,
+            alpha=z2, Wirr=z2, pinned_eff=tr.pinned,
+        )
+    res_idx = np.asarray(idx_list, dtype=np.int64)
+    names = tuple(tr.names[s] for s in idx_list)
+    H = np.array([model.species[nm]['_reservoir'].height for nm in names], dtype=np.float64)
+    S = np.array([model.species[nm]['_reservoir'].source for nm in names], dtype=np.float64)
+    m0 = np.ascontiguousarray(tr.masses[res_idx, 0], dtype=np.float64)
+    den = np.ascontiguousarray(H + m0, dtype=np.float64)
+    eps = np.ascontiguousarray(m0 / den, dtype=np.float64)
+    Wirr = np.ascontiguousarray(tr.exch_weight[res_idx], dtype=np.float64)
+    Wirr[:, 0] = 0.0
+    alpha = np.zeros((m, tr.N), dtype=np.float64)
+    alpha[:, 1:] = Wirr[:, 1:] / tr.masses[res_idx, 1:]
+    Wsum = np.ascontiguousarray(Wirr[:, 1:].sum(axis=1), dtype=np.float64)
+    pinned_eff = tr.pinned.copy()
+    pinned_eff[res_idx, 0] = False
+    return MonolithicReservoir(
+        m=m, names=names, res_idx=res_idx, H=H, S=S, m0=m0, den=den, eps=eps,
+        Wsum=Wsum, alpha=alpha, Wirr=Wirr, pinned_eff=pinned_eff,
+    )
+
+
+def reservoir_floor(model, tr, Y0, res, policies, ntols):
+    """In-step and commit positivity floors for reservoir unknowns z (Spec 5.3)."""
+    if res.m == 0:
+        dummy = np.full(1, -np.inf, dtype=np.float64)
+        return dummy, dummy
+    floor = np.full(res.m, -np.inf, dtype=np.float64)
+    commit = np.full(res.m, -np.inf, dtype=np.float64)
+    for k, s in enumerate(res.res_idx):
+        name = tr.names[s]
+        pol = policies.get(name, 'clip')
+        atol_s = float(model._atol_of(name))
+        c_eq = float(Y0[s, 0])
+        if pol == 'raise':
+            cfl = min(-min(float(ntols[s]), atol_s), min(0.0, c_eq))
+            commit[k] = cfl
+            if ntols[s] > 0.0:
+                floor[k] = cfl
+        elif pol == 'clip':
+            floor[k] = commit[k] = min(-atol_s, min(0.0, c_eq))
+    return floor, commit
 
 
 def positivity_floor(model, tr, Y0, policies):
@@ -562,7 +637,7 @@ class BandedLinearSolver:
         if not np.isfinite(lu_s).all() or np.any(np.diag(lu_s) == 0.0):
             return False
         self._W = W
-        self._C = C
+        self._C = np.array(C, dtype=np.float64, copy=True)
         self._Sc_lu = (lu_s, piv_s)
         return True
 
@@ -592,10 +667,10 @@ class CompiledBlockSolver:
         self.plan = plan
         self.S_tot = S_tot
         self.N = N
-        self.diag_t = np.ascontiguousarray(diag_t, dtype=np.float64)
-        self.sub_t = np.ascontiguousarray(sub_t, dtype=np.float64)
-        self.sup_t = np.ascontiguousarray(sup_t, dtype=np.float64)
-        self.pinned = np.ascontiguousarray(pinned, dtype=np.bool_)
+        self.diag_t = np.array(diag_t, dtype=np.float64, order='C', copy=True)
+        self.sub_t = np.array(sub_t, dtype=np.float64, order='C', copy=True)
+        self.sup_t = np.array(sup_t, dtype=np.float64, order='C', copy=True)
+        self.pinned = np.array(pinned, dtype=np.bool_, order='C', copy=True)
         self._LU_buf = np.empty(max(1, N * plan.blk_total), dtype=np.float64)
         self._G_buf = np.empty(max(1, N * plan.blk_total), dtype=np.float64)
         self._P_buf = np.empty((N, max(1, plan.size)), dtype=np.int64)
@@ -611,11 +686,28 @@ class CompiledBlockSolver:
         self._Sc = None
         self._scpiv = None
 
+    def update_transport(self, diag_t, sub_t, sup_t, pinned):
+        """Bind updated per-step transport diagonals without reallocating workspace."""
+        expected = (
+            (diag_t, self.diag_t.shape),
+            (sub_t, self.sub_t.shape),
+            (sup_t, self.sup_t.shape),
+            (pinned, self.pinned.shape),
+        )
+        if any(np.shape(arr) != shape for arr, shape in expected):
+            raise ValueError("update_transport: shape differs from the SCC plan workspace")
+        self.diag_t = np.array(diag_t, dtype=np.float64, order='C', copy=True)
+        self.sub_t = np.array(sub_t, dtype=np.float64, order='C', copy=True)
+        self.sup_t = np.array(sup_t, dtype=np.float64, order='C', copy=True)
+        self.pinned = np.array(pinned, dtype=np.bool_, order='C', copy=True)
+        self._J_chem = None
+        self._W = self._C = self._Sc = self._scpiv = None
+
     def factor(self, J_chem, h):
         self._J_chem = None
         self._W = self._C = self._Sc = self._scpiv = None
         p = self.plan
-        J_arr = np.ascontiguousarray(J_chem, dtype=np.float64)
+        J_arr = np.array(J_chem, dtype=np.float64, order='C', copy=True)
         inv_hg = 1.0 / (h * GAMMA)
         ok = bool(self._nb.scc_factor(
             J_arr, self.diag_t, self.sub_t, self.sup_t, self.pinned, inv_hg,
@@ -648,7 +740,7 @@ class CompiledBlockSolver:
         p = self.plan
         m = Dz.shape[0]
         B_c = np.ascontiguousarray(B, dtype=np.float64)
-        C_c = np.ascontiguousarray(C, dtype=np.float64)
+        C_c = np.array(C, dtype=np.float64, order='C', copy=True)
         Dz_c = np.ascontiguousarray(Dz, dtype=np.float64)
         W_perm = np.empty((self.N, max(1, p.size), m), dtype=np.float64)
         W_out = np.empty((self.N, self.S_tot, m), dtype=np.float64)
@@ -691,6 +783,9 @@ class CompiledWorkspace:
 
     def __init__(self, S_tot, N, n_rates, plan):
         self.key = (S_tot, N, n_rates, plan.size, plan.blk_total, plan.n_single)
+        self.S_tot = S_tot
+        self.N = N
+        self.plan_size = plan.size
         self.LU_buf = np.empty(max(1, N * plan.blk_total), dtype=np.float64)
         self.G_buf = np.empty(max(1, N * plan.blk_total), dtype=np.float64)
         self.P_buf = np.empty((N, max(1, plan.size)), dtype=np.int64)
@@ -730,6 +825,24 @@ class CompiledWorkspace:
         self.rate_amounts = np.zeros(n_rates, dtype=np.float64)
         self.counters = np.zeros(12, dtype=np.int64)
         self.step_info = np.zeros(4, dtype=np.float64)
+        self._res_cap = -1
+        self.ensure_reservoir(0)
+
+    def ensure_reservoir(self, m):
+        cap = max(1, int(m))
+        if self._res_cap == cap:
+            return
+        self._res_cap = cap
+        self.C_node0 = np.zeros((cap, self.S_tot), dtype=np.float64)
+        self.C_diag = np.zeros((cap, self.N), dtype=np.float64)
+        self.B_res = np.zeros((self.N, self.S_tot, cap), dtype=np.float64)
+        self.W_perm = np.empty((self.N, max(1, self.plan_size), cap), dtype=np.float64)
+        self.Dz_res = np.empty((cap, cap), dtype=np.float64)
+        self.Sc_res = np.empty((cap, cap), dtype=np.float64)
+        self.scpiv_res = np.empty(cap, dtype=np.int64)
+        self.rhs_z = np.empty(cap, dtype=np.float64)
+        self.z_out = np.empty(cap, dtype=np.float64)
+        self.dz_accum = np.zeros(cap, dtype=np.float64)
 
     def zero_outputs(self):
         self.top_flux.fill(0.0)
@@ -739,6 +852,7 @@ class CompiledWorkspace:
         self.nonlocal_out.fill(0.0)
         self.rxn_amounts.fill(0.0)
         self.rate_amounts.fill(0.0)
+        self.dz_accum.fill(0.0)
         self.counters.fill(0)
         self.step_info.fill(0.0)
 
@@ -756,6 +870,7 @@ class MonolithicResult:
     rxn_amounts: np.ndarray      # (S_tot,)
     rate_amounts: np.ndarray     # (n_rates,)
     stats: MonolithicSolverStats
+    dz_accum: np.ndarray | None = None
 
 
 def _raise_solver_error(err_cls, reason, time_val, step_size, *, species=None, node=None):
@@ -766,20 +881,24 @@ def _raise_solver_error(err_cls, reason, time_val, step_size, *, species=None, n
                   species=species, node=node)
 
 
-def integrate_compiled(run, ws, plan, tr, Y0, dt, t0, max_step, P_T, PG_T,
-                       rate_theta, rtol, atol, floor, max_attempts,
+def integrate_compiled(run, ws, plan, tr, res, Y0, dt, t0, max_step, P_T, PG_T,
+                       rate_theta, rtol, atol, floor, res_floor, max_attempts,
                        recompiles, err_cls):
     """Run the compiled Rodas3 monolithic driver over [t0, t0 + dt]."""
+    ws.ensure_reservoir(res.m)
     ws.zero_outputs()
     Y_ns = np.ascontiguousarray(Y0.T, dtype=np.float64)
     ms = math.inf if max_step is None else float(max_step)
     t_wall0 = time.perf_counter()
     run(
         Y_ns, float(dt), float(t0), ms, P_T, PG_T, int(tr.ph_row),
-        tr.diag_t, tr.sub_t, tr.sup_t, tr.rhs_const, tr.pinned,
+        tr.diag_t, tr.sub_t, tr.sup_t, tr.rhs_const, tr.pinned, res.pinned_eff,
         tr.masses, tr.volumes, rate_theta,
         tr.is_transported, tr.bc_top_kind, tr.bc_bot_kind, tr.bc_top_val, tr.bc_bot_val,
         tr.L_face, tr.R_face, tr.q_top, tr.q_bot, tr.exch_weight, tr.exch_c0,
+        res.res_idx, res.S, res.m0, res.den, res.eps, res.Wsum, res_floor,
+        res.alpha, res.Wirr, ws.C_node0, ws.C_diag, ws.B_res, ws.W_perm,
+        ws.Dz_res, ws.Sc_res, ws.scpiv_res, ws.rhs_z, ws.z_out, ws.dz_accum,
         float(rtol), atol, floor, int(max_attempts),
         plan.perm_y, plan.comp_starts, plan.comp_sizes, plan.blk_offsets, plan.single_idx,
         plan.up_comp_starts, plan.up_row_local, plan.up_col_perm, plan.up_row_orig, plan.up_col_orig,
@@ -830,6 +949,7 @@ def integrate_compiled(run, ws, plan, tr, Y0, dt, t0, max_step, P_T, PG_T,
         rxn_amounts=ws.rxn_amounts.copy(),
         rate_amounts=ws.rate_amounts.copy(),
         stats=stats,
+        dz_accum=ws.dz_accum[:res.m].copy() if res.m > 0 else None,
     )
 
 
@@ -841,7 +961,60 @@ def _numpy_transport_rhs(tr, Y_sn):
     return out
 
 
-def _numpy_eval_rhs(tr, program, constants, nodes, Y_sn):
+def _numpy_res_add_rhs(tr, res, Y_sn, Fc, F):
+    """Add reservoir irrigation forcing and node-0 reservoir dz/dt onto F (S_tot, N)."""
+    if res.m == 0:
+        return
+    for k, s in enumerate(res.res_idx):
+        z = float(Y_sn[s, 0])
+        free_n = ~tr.pinned[s, 1:]
+        F[s, 1:] += np.where(free_n, res.alpha[k, 1:] * z, 0.0)
+        L0 = tr.L_face[s, 0]
+        R0 = tr.R_face[s, 0]
+        c1 = float(Y_sn[s, 1])
+        j_half = L0 * (z - c1) + (L0 + R0) * c1
+        irr = float(res.Wirr[k, 1:] @ (Y_sn[s, 1:] - z))
+        F[s, 0] = (-j_half + res.m0[k] * Fc[s, 0] + irr + res.S[k]) / res.den[k]
+
+
+def _numpy_build_border(tr, res, J_chem, h):
+    """Build bordered Schur blocks B (N, S_tot, m), C (m, N, S_tot), Dz (m, m)."""
+    m = res.m
+    inv_hg = 1.0 / (h * GAMMA)
+    B = np.zeros((tr.N, tr.S_tot, m), dtype=np.float64)
+    C_mat = np.zeros((m, tr.N, tr.S_tot), dtype=np.float64)
+    Dz = np.zeros((m, m), dtype=np.float64)
+    free0 = ~tr.pinned[:, 0]
+    for k, s in enumerate(res.res_idx):
+        ek = res.eps[k]
+        inv_den = 1.0 / res.den[k]
+        B[0, free0, k] = -J_chem[0, free0, s]
+        C_mat[k, 0, free0] = -ek * J_chem[0, s, free0]
+        if tr.N > 1 and not tr.pinned[s, 1]:
+            B[1, s, k] = -tr.sub_t[s, 0]
+            C_mat[k, 1, s] = tr.R_face[s, 0] * inv_den
+        free_n = ~tr.pinned[s, 1:]
+        B[1:, s, k] -= np.where(free_n, res.alpha[k, 1:], 0.0)
+        C_mat[k, 1:, s] -= np.where(free_n, res.Wirr[k, 1:] * inv_den, 0.0)
+        Dz[k, :] = -ek * J_chem[0, s, res.res_idx]
+        Dz[k, k] += inv_hg + (tr.L_face[s, 0] + res.Wsum[k]) * inv_den
+    return B, C_mat, Dz
+
+
+def _numpy_solve_linear(solver, res, rhs_sn):
+    """Solve M x = rhs_sn (or bordered system when res.m > 0); returns (S_tot, N) or None."""
+    if res.m == 0:
+        sol_ns = solver.solve(rhs_sn.T)
+        return None if sol_ns is None else sol_ns.T
+    rhs_z = rhs_sn[res.res_idx, 0]
+    x_ns, z = solver.solve_bordered(rhs_sn.T, rhs_z)
+    if x_ns is None:
+        return None
+    x_ns[0, res.res_idx] = z
+    return x_ns.T
+
+
+def _numpy_eval_rhs(tr, res, program, constants, nodes, Y_sn):
     """Evaluate (F_total, F_chem, ok, ph_fail) in (S_tot, N) layout."""
     if program is None:
         Fc = np.zeros_like(Y_sn)
@@ -859,12 +1032,13 @@ def _numpy_eval_rhs(tr, program, constants, nodes, Y_sn):
         return None, Fc, False, False
     F = Fc + _numpy_transport_rhs(tr, Y_sn)
     F[tr.pinned] = 0.0
+    _numpy_res_add_rhs(tr, res, Y_sn, Fc, F)
     if not np.isfinite(F).all():
         return None, Fc, False, False
     return F, Fc, True, False
 
 
-def _numpy_eval_jac(tr, program, constants, nodes, Y_sn):
+def _numpy_eval_jac(tr, res, program, constants, nodes, Y_sn):
     """Evaluate (F_total, F_chem, J_chem, ok, ph_fail)."""
     if program is None:
         Fc = np.zeros_like(Y_sn)
@@ -882,15 +1056,43 @@ def _numpy_eval_jac(tr, program, constants, nodes, Y_sn):
         return None, Fc, J_chem, False, False
     F = Fc + _numpy_transport_rhs(tr, Y_sn)
     F[tr.pinned] = 0.0
+    _numpy_res_add_rhs(tr, res, Y_sn, Fc, F)
     if not np.isfinite(F).all():
         return None, Fc, J_chem, False, False
     return F, Fc, J_chem, True, False
 
 
-def _numpy_book_step(tr, h, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
+def _numpy_book_species_fluxes(tr, h, s, Cbar, Fc_bar,
+                               top_flux, top_adv, bot_flux, bot_adv, nonlocal_out):
+    top_adv[s] += -h * tr.q_top[s] * Cbar[s, 0]
+    bot_adv[s] += h * tr.q_bot[s] * Cbar[s, -1]
+    tk = tr.bc_top_kind[s]
+    if tk == _BC_DIRICHLET:
+        j_half = tr.L_face[s, 0] * Cbar[s, 0] + tr.R_face[s, 0] * Cbar[s, 1]
+        top_flux[s] += h * (-j_half + tr.masses[s, 0] * Fc_bar[s, 0])
+    elif tk == _BC_RESERVOIR:
+        top_flux[s] += h * tr.masses[s, 0] * Fc_bar[s, 0]
+    elif tk == _BC_NEUMANN:
+        top_flux[s] += -h * (tr.bc_top_val[s] + tr.q_top[s] * Cbar[s, 0])
+    else:
+        top_flux[s] += -h * tr.bc_top_val[s]
+    bk = tr.bc_bot_kind[s]
+    if bk == _BC_DIRICHLET:
+        j_end = tr.L_face[s, -1] * Cbar[s, -2] + tr.R_face[s, -1] * Cbar[s, -1]
+        bot_flux[s] += h * (j_end + tr.masses[s, -1] * Fc_bar[s, -1])
+    elif bk == _BC_NEUMANN:
+        bot_flux[s] += h * (-tr.bc_bot_val[s] + tr.q_bot[s] * Cbar[s, -1])
+    else:
+        bot_flux[s] += -h * tr.bc_bot_val[s]
+    if np.any(tr.exch_weight[s]):
+        c0 = Cbar[s, 0] if tk == _BC_RESERVOIR else tr.exch_c0[s]
+        nonlocal_out[s] += h * float(tr.exch_weight[s] @ (Cbar[s] - c0))
+
+
+def _numpy_book_step(tr, res, h, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
                      program, constants, nodes, rate_theta, Y2, Y3,
                      top_flux, top_adv, bot_flux, bot_adv, nonlocal_out,
-                     rxn_amounts, rate_amounts):
+                     rxn_amounts, rate_amounts, dz_accum):
     """Book exact discrete conservation functionals for one accepted NumPy step."""
     w = B_VEC[0] * K0 + B_VEC[1] * K1 + B_VEC[2] * K2 + B_VEC[3] * K3
     Cbar = Y + _CBAR_K0 * K0 + _CBAR_K2 * K2 + w
@@ -898,28 +1100,21 @@ def _numpy_book_step(tr, h, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
     Fc_bar = _B12 * Fc0 + B_VEC[2] * Fc2 + B_VEC[3] * Fc3 + Jw
     rxn_amounts += h * np.einsum('sn,sn->s', tr.masses, Fc_bar)
     for s in range(tr.S_tot):
-        if not tr.is_transported[s]:
-            continue
-        top_adv[s] += -h * tr.q_top[s] * Cbar[s, 0]
-        bot_adv[s] += h * tr.q_bot[s] * Cbar[s, -1]
-        tk = tr.bc_top_kind[s]
-        if tk == _BC_DIRICHLET:
-            j_half = tr.L_face[s, 0] * Cbar[s, 0] + tr.R_face[s, 0] * Cbar[s, 1]
-            top_flux[s] += h * (-j_half + tr.masses[s, 0] * Fc_bar[s, 0])
-        elif tk == _BC_NEUMANN:
-            top_flux[s] += -h * (tr.bc_top_val[s] + tr.q_top[s] * Cbar[s, 0])
-        else:
-            top_flux[s] += -h * tr.bc_top_val[s]
-        bk = tr.bc_bot_kind[s]
-        if bk == _BC_DIRICHLET:
-            j_end = tr.L_face[s, -1] * Cbar[s, -2] + tr.R_face[s, -1] * Cbar[s, -1]
-            bot_flux[s] += h * (j_end + tr.masses[s, -1] * Fc_bar[s, -1])
-        elif bk == _BC_NEUMANN:
-            bot_flux[s] += h * (-tr.bc_bot_val[s] + tr.q_bot[s] * Cbar[s, -1])
-        else:
-            bot_flux[s] += -h * tr.bc_bot_val[s]
-        if np.any(tr.exch_weight[s]):
-            nonlocal_out[s] += h * float(tr.exch_weight[s] @ (Cbar[s] - tr.exch_c0[s]))
+        if tr.is_transported[s]:
+            _numpy_book_species_fluxes(
+                tr, h, s, Cbar, Fc_bar, top_flux, top_adv, bot_flux, bot_adv, nonlocal_out)
+    if res.m > 0:
+        idx = res.res_idx
+        L0 = tr.L_face[idx, 0]
+        R0 = tr.R_face[idx, 0]
+        sLR = L0 + R0
+        j0 = L0 * (Y[idx, 0] - Y[idx, 1]) + sLR * Y[idx, 1]
+        j2 = L0 * (Y2[idx, 0] - Y2[idx, 1]) + sLR * Y2[idx, 1]
+        j3 = L0 * (Y3[idx, 0] - Y3[idx, 1]) + sLR * Y3[idx, 1]
+        j_half = _B12 * j0 + B_VEC[2] * j2 + B_VEC[3] * j3 + L0 * w[idx, 0] + R0 * w[idx, 1]
+        dz = M_VEC[0] * K0[idx, 0] + M_VEC[2] * K2[idx, 0] + M_VEC[3] * K3[idx, 0]
+        top_flux[idx] += -h * j_half - res.m0 * dz
+        dz_accum += dz
     if program is not None and rate_amounts.size > 0:
         R0, dRw = program.rates_jvp(Y, w, constants, nodes)
         R2 = np.asarray(program.rates(Y2, constants, nodes), dtype=np.float64)
@@ -928,56 +1123,52 @@ def _numpy_book_step(tr, h, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
         rate_amounts += h * np.einsum('n,rn,rn->r', tr.volumes, rate_theta, Rbar)
 
 
-def _numpy_stages(tr, solver, program, constants, nodes, h, Y, F0, stats_c):
+def _numpy_stages(tr, res, solver, program, constants, nodes, h, Y, F0, stats_c):
     """Execute the 4 Rodas3 stages on the NumPy backend."""
     inv_h = 1.0 / h
     stats_c[7] += 1
-    K0_ns = solver.solve(F0.T)
-    if K0_ns is None:
+    K0 = _numpy_solve_linear(solver, res, F0)
+    if K0 is None:
         return None, 1
-    K0 = K0_ns.T
     stats_c[7] += 1
-    K1_ns = solver.solve((F0 + (C[1][0] * inv_h) * K0).T)
-    if K1_ns is None:
+    K1 = _numpy_solve_linear(solver, res, F0 + (C[1][0] * inv_h) * K0)
+    if K1 is None:
         return None, 1
-    K1 = K1_ns.T
-    Y2 = np.where(tr.pinned, Y, Y + A[2][0] * K0)
+    Y2 = np.where(res.pinned_eff, Y, Y + A[2][0] * K0)
     stats_c[4] += 1
-    F2, Fc2, ok, ph_fail = _numpy_eval_rhs(tr, program, constants, nodes, Y2)
+    F2, Fc2, ok, ph_fail = _numpy_eval_rhs(tr, res, program, constants, nodes, Y2)
     if not ok:
         if ph_fail:
             stats_c[8] += 1
             return None, 2
         return None, 1
     stats_c[7] += 1
-    K2_ns = solver.solve((F2 + inv_h * (C[2][0] * K0 + C[2][1] * K1)).T)
-    if K2_ns is None:
+    K2 = _numpy_solve_linear(solver, res, F2 + inv_h * (C[2][0] * K0 + C[2][1] * K1))
+    if K2 is None:
         return None, 1
-    K2 = K2_ns.T
-    Y3 = np.where(tr.pinned, Y, Y + A[3][0] * K0 + A[3][2] * K2)
+    Y3 = np.where(res.pinned_eff, Y, Y + A[3][0] * K0 + A[3][2] * K2)
     stats_c[4] += 1
-    F3, Fc3, ok, ph_fail = _numpy_eval_rhs(tr, program, constants, nodes, Y3)
+    F3, Fc3, ok, ph_fail = _numpy_eval_rhs(tr, res, program, constants, nodes, Y3)
     if not ok:
         if ph_fail:
             stats_c[8] += 1
             return None, 2
         return None, 1
     stats_c[7] += 1
-    K3_ns = solver.solve((F3 + inv_h * (C[3][0] * K0 + C[3][1] * K1 + C[3][2] * K2)).T)
-    if K3_ns is None:
+    K3 = _numpy_solve_linear(solver, res, F3 + inv_h * (C[3][0] * K0 + C[3][1] * K1 + C[3][2] * K2))
+    if K3 is None:
         return None, 1
-    K3 = K3_ns.T
     return (K0, K1, K2, K3, Y2, Y3, Fc2, Fc3), 0
 
 
-def _numpy_initial_step(tr, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls):
+def _numpy_initial_step(tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls):
     c[4] += 1
     c[5] += 1
-    F0, Fc0, J_chem, ok, ph_fail = _numpy_eval_jac(tr, program, constants, nodes, Y)
+    F0, Fc0, J_chem, ok, ph_fail = _numpy_eval_jac(tr, res, program, constants, nodes, Y)
     if not ok:
         c[8] += int(ph_fail)
         _raise_solver_error(err_cls, 'ph_root' if ph_fail else 'nonfinite', t0, dt)
-    active_mask = ~tr.pinned
+    active_mask = ~res.pinned_eff
     scale0 = atol[:, None] + rtol * np.abs(Y)
     d1 = float(np.max(np.abs(F0[active_mask]) / scale0[active_mask], initial=0.0))
     if not math.isfinite(d1):
@@ -991,7 +1182,7 @@ def _numpy_trial_error(tr, active_mask, Y, stage_out, stage_rc, rtol, atol):
     if stage_rc != 0:
         return None, math.inf
     K0, _, K2, K3 = stage_out[:4]
-    Ynew = np.where(tr.pinned, Y, Y + M_VEC[0] * K0 + M_VEC[2] * K2 + M_VEC[3] * K3)
+    Ynew = np.where(active_mask, Y + M_VEC[0] * K0 + M_VEC[2] * K2 + M_VEC[3] * K3, Y)
     if not (np.isfinite(Ynew[active_mask]).all() and np.isfinite(K3[active_mask]).all()):
         return None, math.inf
     scale = atol[:, None] + rtol * np.maximum(np.abs(Y), np.abs(Ynew))
@@ -1007,10 +1198,10 @@ def _numpy_check_limits(step, is_final, t0, t, dt, attempts, max_attempts, err_c
         _raise_solver_error(err_cls, 'underflow', t0 + t, step, species=sp_name, node=node_idx)
 
 
-def _numpy_refresh_jac(tr, program, constants, nodes, Y, t0, t, step, c, err_cls):
+def _numpy_refresh_jac(tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls):
     c[4] += 1
     c[5] += 1
-    F0, Fc0, J_chem, ok, ph_fail = _numpy_eval_jac(tr, program, constants, nodes, Y)
+    F0, Fc0, J_chem, ok, ph_fail = _numpy_eval_jac(tr, res, program, constants, nodes, Y)
     if not ok:
         c[8] += int(ph_fail)
         _raise_solver_error(err_cls, 'ph_root' if ph_fail else 'nonfinite', t0 + t, step)
@@ -1029,15 +1220,19 @@ def _numpy_next_step(remaining, h, ms):
     return step, False
 
 
-def _numpy_violates_floor(tr, Ynew, guarded, floor, active_mask):
-    if not np.any(guarded):
-        return None, None
-    bad = (Ynew[guarded] < floor[guarded, None]) & active_mask[guarded]
-    if not np.any(bad):
-        return None, None
-    g_rows, n_cols = np.nonzero(bad)
-    s_idx = int(np.flatnonzero(guarded)[g_rows[0]])
-    return tr.names[s_idx], int(n_cols[0])
+def _numpy_violates_floor(tr, res, Ynew, guarded, floor, res_floor, base_active):
+    if np.any(guarded):
+        bad = (Ynew[guarded] < floor[guarded, None]) & base_active[guarded]
+        if np.any(bad):
+            g_rows, n_cols = np.nonzero(bad)
+            s_idx = int(np.flatnonzero(guarded)[g_rows[0]])
+            return tr.names[s_idx], int(n_cols[0])
+    if res.m > 0:
+        for k, s in enumerate(res.res_idx):
+            fl = float(res_floor[k])
+            if math.isfinite(fl) and Ynew[s, 0] < fl:
+                return tr.names[s], 0
+    return None, None
 
 
 def _numpy_grow_step(err, step, ms, prev_rejected):
@@ -1047,23 +1242,28 @@ def _numpy_grow_step(err, step, ms, prev_rejected):
     return min(fac * step, ms)
 
 
-def _numpy_eval_attempt(tr, solver, program, constants, nodes, step, Y, F0, J_chem,
+def _numpy_eval_attempt(tr, res, solver, program, constants, nodes, step, Y, F0, J_chem,
                         active_mask, rtol, atol, c, t0, t, err_cls):
     c[3] += 1
     c[6] += 1
     if not solver.factor(J_chem, step):
         _raise_solver_error(err_cls, 'singular', t0 + t, step)
-    stage_out, stage_rc = _numpy_stages(tr, solver, program, constants, nodes, step, Y, F0, c)
+    if res.m > 0:
+        B, C_mat, Dz = _numpy_build_border(tr, res, J_chem, step)
+        if not solver.factor_bordered(B, C_mat, Dz):
+            _raise_solver_error(err_cls, 'singular', t0 + t, step)
+    stage_out, stage_rc = _numpy_stages(tr, res, solver, program, constants, nodes, step, Y, F0, c)
     Ynew, err = _numpy_trial_error(tr, active_mask, Y, stage_out, stage_rc, rtol, atol)
     return stage_out, stage_rc, Ynew, err
 
 
-def _numpy_loop(tr, solver, program, constants, rate_theta, Y, buffers, c,
-                dt, t0, ms, rtol, atol, floor, max_attempts, err_cls):
+def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
+                dt, t0, ms, rtol, atol, floor, res_floor, max_attempts, err_cls):
     nodes = np.arange(tr.N)
-    active_mask = ~tr.pinned
+    base_active = ~tr.pinned
+    active_mask = ~res.pinned_eff
     F0, Fc0, J_chem, h = _numpy_initial_step(
-        tr, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls)
+        tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls)
     t, min_step, max_step_taken = 0.0, math.inf, 0.0
     fresh_jac = prev_rejected = False
     consec_nonfinite = 0
@@ -1074,10 +1274,10 @@ def _numpy_loop(tr, solver, program, constants, rate_theta, Y, buffers, c,
         _numpy_check_limits(step, is_final, t0, t, dt, c[3], max_attempts, err_cls, last_viol)
         if fresh_jac:
             F0, Fc0, J_chem = _numpy_refresh_jac(
-                tr, program, constants, nodes, Y, t0, t, step, c, err_cls)
+                tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls)
             fresh_jac = False
         stage_out, stage_rc, Ynew, err = _numpy_eval_attempt(
-            tr, solver, program, constants, nodes, step, Y, F0, J_chem,
+            tr, res, solver, program, constants, nodes, step, Y, F0, J_chem,
             active_mask, rtol, atol, c, t0, t, err_cls)
         if not math.isfinite(err):
             c[1] += 1
@@ -1093,7 +1293,7 @@ def _numpy_loop(tr, solver, program, constants, rate_theta, Y, buffers, c,
             prev_rejected, last_viol = True, (None, None)
             h = min(0.85, max(0.2, 0.9 * max(err, 1e-16) ** (-1.0 / 3.0))) * step
             continue
-        viol = _numpy_violates_floor(tr, Ynew, guarded, floor, active_mask)
+        viol = _numpy_violates_floor(tr, res, Ynew, guarded, floor, res_floor, base_active)
         if viol[0] is not None:
             c[1] += 1
             c[2] += 1
@@ -1102,7 +1302,7 @@ def _numpy_loop(tr, solver, program, constants, rate_theta, Y, buffers, c,
             continue
         K0, K1, K2, K3, Y2, Y3, Fc2, Fc3 = stage_out
         _numpy_book_step(
-            tr, step, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
+            tr, res, step, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
             program, constants, nodes, rate_theta, Y2, Y3, *buffers)
         c[0] += 1
         min_step, max_step_taken = min(min_step, step), max(max_step_taken, step)
@@ -1114,8 +1314,8 @@ def _numpy_loop(tr, solver, program, constants, rate_theta, Y, buffers, c,
     return Y, min_step, max_step_taken
 
 
-def integrate_numpy(tr, program, constants, rate_theta, Y0, dt, t0, max_step,
-                    rtol, atol, floor, max_attempts, err_cls, *, backend='numpy', solver=None):
+def integrate_numpy(tr, res, program, constants, rate_theta, Y0, dt, t0, max_step,
+                    rtol, atol, floor, res_floor, max_attempts, err_cls, *, backend='numpy', solver=None):
     """Run the pure-NumPy/SciPy LAPACK banded Rodas3 monolithic solver over [t0, t0 + dt]."""
     t_wall0 = time.perf_counter()
     if solver is None:
@@ -1123,18 +1323,20 @@ def integrate_numpy(tr, program, constants, rate_theta, Y0, dt, t0, max_step,
             tr.S_tot, tr.N, tr.active_idx, tr.diag_t, tr.sub_t, tr.sup_t, tr.pinned)
     else:
         solver.update_transport(tr.diag_t, tr.sub_t, tr.sup_t, tr.pinned)
+    dz_accum = np.zeros(max(1, res.m), dtype=np.float64)
     buffers = (
         np.zeros(tr.S_tot, dtype=np.float64), np.zeros(tr.S_tot, dtype=np.float64),
         np.zeros(tr.S_tot, dtype=np.float64), np.zeros(tr.S_tot, dtype=np.float64),
         np.zeros(tr.S_tot, dtype=np.float64), np.zeros(tr.S_tot, dtype=np.float64),
         np.zeros(rate_theta.shape[0], dtype=np.float64),
+        dz_accum[:res.m],
     )
     c = [0] * 9
     ms = math.inf if max_step is None else float(max_step)
     with np.errstate(all='ignore'):
         Y, min_step, max_step_taken = _numpy_loop(
-            tr, solver, program, constants, rate_theta, Y0.copy(), buffers, c,
-            dt, t0, ms, rtol, atol, floor, max_attempts, err_cls)
+            tr, res, solver, program, constants, rate_theta, Y0.copy(), buffers, c,
+            dt, t0, ms, rtol, atol, floor, res_floor, max_attempts, err_cls)
     stats = MonolithicSolverStats(
         accepted_steps=c[0], rejected_steps=c[1], positivity_rejected=c[2],
         attempts=c[3], newton_iterations=0, rhs_evals=c[4], jac_evals=c[5],
@@ -1146,4 +1348,5 @@ def integrate_numpy(tr, program, constants, rate_theta, Y0, dt, t0, max_step,
         Y_end=Y, top_flux=buffers[0], top_adv=buffers[1], bot_flux=buffers[2],
         bot_adv=buffers[3], nonlocal_out=buffers[4], rxn_amounts=buffers[5],
         rate_amounts=buffers[6], stats=stats,
+        dz_accum=dz_accum[:res.m].copy() if res.m > 0 else None,
     )

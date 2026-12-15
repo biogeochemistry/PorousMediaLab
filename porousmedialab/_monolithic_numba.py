@@ -55,6 +55,14 @@ def _lu_swap_rows(a, k, p, size):
         a[p, j] = tmp
 
 
+@njit(inline='always', **_JIT_OPTS)
+def _lu_row_finite(a, k, size):
+    for j in range(k + 1, size):
+        if not np.isfinite(a[k, j]):
+            return False
+    return True
+
+
 @njit(**_JIT_OPTS)
 def _lu_inplace(a, piv):
     """In-place dense LU factorization with partial pivoting; returns False if singular."""
@@ -66,6 +74,8 @@ def _lu_inplace(a, piv):
             return False
         if p != k:
             _lu_swap_rows(a, k, p, size)
+        if not _lu_row_finite(a, k, size):
+            return False
         inv = 1.0 / a[k, k]
         for i in range(k + 1, size):
             mult = a[i, k] * inv
@@ -190,6 +200,18 @@ def _assemble_block_node(J_chem, diag_t, sub_t, sup_t, pinned, inv_hg,
             _fill_active_block_row(J_chem, diag_t, inv_hg, perm_y, start, s, n, i, ri, li, LU_n, G_prev)
 
 
+@njit(inline='always', **_JIT_OPTS)
+def _seed_upper_block(Up_blk, n, start, s, Gn):
+    for i in range(s):
+        up = Up_blk[n, start + i]
+        if not np.isfinite(up):
+            return False
+        for j in range(s):
+            Gn[i, j] = 0.0
+        Gn[i, i] = up
+    return True
+
+
 @njit(**_JIT_OPTS)
 def _factor_block(J_chem, diag_t, sub_t, sup_t, pinned, inv_hg,
                   perm_y, start, s, LU, G, P, Lo_blk, Up_blk):
@@ -205,10 +227,8 @@ def _factor_block(J_chem, diag_t, sub_t, sup_t, pinned, inv_hg,
             return False
         if n < N - 1:
             Gn = G[n]
-            for i in range(s):
-                for j in range(s):
-                    Gn[i, j] = 0.0
-                Gn[i, i] = Up_blk[n, start + i]
+            if not _seed_upper_block(Up_blk, n, start, s, Gn):
+                return False
             _lu_solve_mat(LU[n], P[n], Gn)
     return True
 
@@ -311,11 +331,10 @@ def _scatter_solution(perm_y, x_perm, x_out):
     return True
 
 
-@njit(**_JIT_OPTS)
-def scc_solve(J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
-              up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
-              LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm, rhs, x_out):
-    """Solve M x = rhs in SCC topological order; rhs and x_out have shape (N, S_tot)."""
+@njit(inline='always', **_JIT_OPTS)
+def _scc_solve_core(J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+                    up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+                    LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm, rhs):
     N = rhs.shape[0]
     n_comp = comp_sizes.shape[0]
     for c in range(n_comp):
@@ -334,6 +353,17 @@ def scc_solve(J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, sing
             G = G_buf[off:off + span].reshape((N, s, s))
             P = P_buf[:, start:start + s]
             _solve_block(LU, G, P, Lo_blk, start, s, x_perm)
+
+
+@njit(**_JIT_OPTS)
+def scc_solve(J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+              up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+              LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm, rhs, x_out):
+    """Solve M x = rhs in SCC topological order; rhs and x_out have shape (N, S_tot)."""
+    _scc_solve_core(
+        J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+        up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+        LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm, rhs)
     return _scatter_solution(perm_y, x_perm, x_out)
 
 
@@ -357,30 +387,43 @@ def _solve_singleton_multi(td_d, td_l, td_u, si, W_perm, col):
 
 
 @njit(**_JIT_OPTS)
-def _block_backsub_multi(Gn, start, s, n, m, W_perm):
-    for i in range(s):
-        for j in range(s):
-            gij = Gn[i, j]
-            if gij != 0.0:
+def _forward_block_multi(LU, P, Lo_blk, start, s, W_perm, buf):
+    N = W_perm.shape[0]
+    m = W_perm.shape[2]
+    for n in range(N):
+        for i in range(s):
+            li = Lo_blk[n, start + i] if n > 0 else 0.0
+            if li != 0.0:
                 for k in range(m):
-                    W_perm[n, start + i, k] -= gij * W_perm[n + 1, start + j, k]
+                    buf[i, k] = W_perm[n, start + i, k] - li * buf[i, k]
+            else:
+                for k in range(m):
+                    buf[i, k] = W_perm[n, start + i, k]
+        _lu_solve_mat(LU[n], P[n], buf)
+        for i in range(s):
+            for k in range(m):
+                W_perm[n, start + i, k] = buf[i, k]
+
+
+@njit(**_JIT_OPTS)
+def _backsub_block_multi(G, start, s, W_perm, buf):
+    N = W_perm.shape[0]
+    m = W_perm.shape[2]
+    for n in range(N - 2, -1, -1):
+        prod = np.dot(G[n], buf)
+        for i in range(s):
+            for k in range(m):
+                val = W_perm[n, start + i, k] - prod[i, k]
+                W_perm[n, start + i, k] = val
+                buf[i, k] = val
 
 
 @njit(**_JIT_OPTS)
 def _solve_block_multi(LU, G, P, Lo_blk, start, s, W_perm):
     """Batched multi-RHS block-Thomas solve for one multi-species component."""
-    N = W_perm.shape[0]
-    m = W_perm.shape[2]
-    for n in range(N):
-        if n > 0:
-            for i in range(s):
-                li = Lo_blk[n, start + i]
-                if li != 0.0:
-                    for k in range(m):
-                        W_perm[n, start + i, k] -= li * W_perm[n - 1, start + i, k]
-        _lu_solve_mat(LU[n], P[n], W_perm[n, start:start + s, :])
-    for n in range(N - 2, -1, -1):
-        _block_backsub_multi(G[n], start, s, n, m, W_perm)
+    buf = np.empty((s, W_perm.shape[2]), dtype=np.float64)
+    _forward_block_multi(LU, P, Lo_blk, start, s, W_perm, buf)
+    _backsub_block_multi(G, start, s, W_perm, buf)
 
 
 @njit(**_JIT_OPTS)
@@ -430,10 +473,9 @@ def _scatter_multi(perm_y, W_perm, W_out):
 
 
 @njit(**_JIT_OPTS)
-def scc_solve_multi(J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
-                    up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
-                    LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, W_perm, B, W_out):
-    """Solve M W = B for m right-hand sides in one batched pass (Phase B #160 hook)."""
+def _scc_solve_multi_core(J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+                          up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+                          LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, W_perm, B):
     N = B.shape[0]
     n_comp = comp_sizes.shape[0]
     for c in range(n_comp):
@@ -452,6 +494,28 @@ def scc_solve_multi(J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets
             G = G_buf[off:off + span].reshape((N, s, s))
             P = P_buf[:, start:start + s]
             _solve_block_multi(LU, G, P, Lo_blk, start, s, W_perm)
+
+
+@njit(**_JIT_OPTS)
+def _check_finite_w_perm(W_perm, S_act, m):
+    N = W_perm.shape[0]
+    for n in range(N):
+        for p in range(S_act):
+            for k in range(m):
+                if not np.isfinite(W_perm[n, p, k]):
+                    return False
+    return True
+
+
+@njit(**_JIT_OPTS)
+def scc_solve_multi(J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+                    up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+                    LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, W_perm, B, W_out):
+    """Solve M W = B for m right-hand sides in one batched pass (Phase B #160 hook)."""
+    _scc_solve_multi_core(
+        J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+        up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+        LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, W_perm, B)
     return _scatter_multi(perm_y, W_perm, W_out)
 
 
@@ -529,6 +593,227 @@ def schur_solve(J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, si
 
 
 @njit(**_JIT_OPTS)
+def _find_perm_idx(perm_y, target):
+    for p in range(perm_y.shape[0]):
+        if perm_y[p] == target:
+            return p
+    return -1
+
+
+@njit(**_JIT_OPTS)
+def _sparse_c_dot_x_perm(perm_y, res_idx, C_node0, C_diag, x_perm, rhs_z, z_out):
+    m = res_idx.shape[0]
+    N = x_perm.shape[0]
+    S_act = perm_y.shape[0]
+    for r in range(m):
+        acc = 0.0
+        for p in range(S_act):
+            c0 = C_node0[r, perm_y[p]]
+            if c0 != 0.0:
+                acc += c0 * x_perm[0, p]
+        p_r = _find_perm_idx(perm_y, res_idx[r])
+        if p_r >= 0:
+            for n in range(1, N):
+                cd = C_diag[r, n]
+                if cd != 0.0:
+                    acc += cd * x_perm[n, p_r]
+        z_out[r] = rhs_z[r] - acc
+
+
+@njit(**_JIT_OPTS)
+def _contract_sparse_c_w_perm(perm_y, res_idx, C_node0, C_diag, Dz, W_perm, Sc):
+    m = res_idx.shape[0]
+    N = W_perm.shape[0]
+    S_act = perm_y.shape[0]
+    for r in range(m):
+        for k in range(m):
+            Sc[r, k] = Dz[r, k]
+        for p in range(S_act):
+            c0 = C_node0[r, perm_y[p]]
+            if c0 != 0.0:
+                for k in range(m):
+                    Sc[r, k] -= c0 * W_perm[0, p, k]
+        p_r = _find_perm_idx(perm_y, res_idx[r])
+        if p_r >= 0:
+            for n in range(1, N):
+                cd = C_diag[r, n]
+                if cd != 0.0:
+                    for k in range(m):
+                        Sc[r, k] -= cd * W_perm[n, p_r, k]
+
+
+@njit(**_JIT_OPTS)
+def _schur_update_x_perm(perm_y, pinned, W_perm, x_perm, z_out, x_out):
+    N = x_out.shape[0]
+    S_act = perm_y.shape[0]
+    m = z_out.shape[0]
+    x_out[:, :] = 0.0
+    for n in range(N):
+        for p in range(S_act):
+            s = perm_y[p]
+            if pinned[s, n]:
+                continue
+            acc = 0.0
+            for k in range(m):
+                acc += W_perm[n, p, k] * z_out[k]
+            val = x_perm[n, p] - acc
+            if not np.isfinite(val):
+                return False
+            x_out[n, s] = val
+    return True
+
+
+@njit(**_JIT_OPTS)
+def schur_factor_sparse_c(
+    J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+    up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+    LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk,
+    W_perm, B, res_idx, C_node0, C_diag, Dz, Sc, scpiv,
+):
+    """Factor bordered Schur complement Sc = Dz - C A^{-1} B directly in W_perm order."""
+    _scc_solve_multi_core(
+        J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+        up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+        LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, W_perm, B)
+    m = res_idx.shape[0]
+    if not _check_finite_w_perm(W_perm, perm_y.shape[0], m):
+        return False
+    _contract_sparse_c_w_perm(perm_y, res_idx, C_node0, C_diag, Dz, W_perm, Sc)
+    return _lu_inplace(Sc, scpiv)
+
+
+@njit(**_JIT_OPTS)
+def schur_solve_sparse_c(
+    J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+    up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+    LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm,
+    res_idx, C_node0, C_diag, W_perm, Sc, scpiv, rhs, rhs_z, x_out, z_out,
+):
+    """Solve bordered system using structured sparse C in W_perm order; writes z into x_out[0, res_idx]."""
+    _scc_solve_core(
+        J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+        up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+        LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm, rhs)
+    _sparse_c_dot_x_perm(perm_y, res_idx, C_node0, C_diag, x_perm, rhs_z, z_out)
+    _lu_solve_vec(Sc, scpiv, z_out)
+    m = res_idx.shape[0]
+    for r in range(m):
+        if not np.isfinite(z_out[r]):
+            return False
+    if not _schur_update_x_perm(perm_y, pinned, W_perm, x_perm, z_out, x_out):
+        return False
+    for r in range(m):
+        x_out[0, res_idx[r]] = z_out[r]
+    return True
+
+
+@njit(**_JIT_OPTS)
+def res_init_static(sub_t, pinned, res_idx, res_alpha, res_den, R_face, res_Wirr, B_res, C_diag):
+    """Populate transport-only entries of B_res and C_diag once per step."""
+    B_res[:, :, :] = 0.0
+    C_diag[:, :] = 0.0
+    N = B_res.shape[0]
+    m = res_idx.shape[0]
+    for k in range(m):
+        s = res_idx[k]
+        inv_den = 1.0 / res_den[k]
+        if N > 1 and not pinned[s, 1]:
+            B_res[1, s, k] = -sub_t[s, 0]
+            C_diag[k, 1] = R_face[s, 0] * inv_den
+        for n in range(1, N):
+            if not pinned[s, n]:
+                B_res[n, s, k] -= res_alpha[k, n]
+                C_diag[k, n] -= res_Wirr[k, n] * inv_den
+
+
+@njit(**_JIT_OPTS)
+def res_refresh_jac(J_chem, pinned, res_idx, res_eps, B_res, C_node0):
+    """Update node-0 chemistry coupling in B_res[0] and C_node0 on Jacobian refresh."""
+    m = res_idx.shape[0]
+    S_tot = J_chem.shape[1]
+    for k in range(m):
+        s = res_idx[k]
+        ek = res_eps[k]
+        for j in range(S_tot):
+            if pinned[j, 0]:
+                B_res[0, j, k] = 0.0
+                C_node0[k, j] = 0.0
+            else:
+                B_res[0, j, k] = -J_chem[0, j, s]
+                C_node0[k, j] = -ek * J_chem[0, s, j]
+
+
+@njit(**_JIT_OPTS)
+def res_fill_Dz(J_chem, res_idx, res_eps, res_den, L_face, res_Wsum, inv_hg, Dz_res):
+    """Fill the m x m bordered reservoir diagonal block Dz for the current attempt step."""
+    m = res_idx.shape[0]
+    for k in range(m):
+        sk = res_idx[k]
+        ek = res_eps[k]
+        diag_extra = inv_hg + (L_face[sk, 0] + res_Wsum[k]) / res_den[k]
+        for col in range(m):
+            sl = res_idx[col]
+            val = -ek * J_chem[0, sk, sl]
+            if k == col:
+                val += diag_extra
+            Dz_res[k, col] = val
+
+
+@njit(**_JIT_OPTS)
+def res_add_rhs(Y, Fc, pinned, res_idx, res_S, res_m0, res_den, res_alpha, res_Wirr, L_face, R_face, F_out):
+    """Add reservoir irrigation forcing to interior nodes and evaluate reservoir dz/dt at node 0."""
+    N = Y.shape[0]
+    m = res_idx.shape[0]
+    for k in range(m):
+        s = res_idx[k]
+        z = Y[0, s]
+        irr_sum = 0.0
+        for n in range(1, N):
+            if not pinned[s, n]:
+                F_out[n, s] += res_alpha[k, n] * z
+            ew = res_Wirr[k, n]
+            if ew != 0.0:
+                irr_sum += ew * (Y[n, s] - z)
+        L0 = L_face[s, 0]
+        R0 = R_face[s, 0]
+        c1 = Y[1, s]
+        j_half = L0 * (z - c1) + (L0 + R0) * c1
+        F_out[0, s] = (-j_half + res_m0[k] * Fc[0, s] + irr_sum + res_S[k]) / res_den[k]
+
+
+@njit(**_JIT_OPTS)
+def violates_reservoir_floor(Ynew, res_idx, res_floor):
+    """Return (species_idx, 0) of first reservoir entry below its floor, or (-1, -1)."""
+    m = res_idx.shape[0]
+    for k in range(m):
+        fl = res_floor[k]
+        if np.isfinite(fl):
+            s = res_idx[k]
+            if Ynew[0, s] < fl:
+                return s, 0
+    return -1, -1
+
+
+@njit(**_JIT_OPTS)
+def res_book(h, Y, Y2, Y3, w_vec, L_face, R_face, res_idx, res_m0,
+             K0, K2, K3, b12, b3, b4, m1, m3, m4, top_flux, dz_accum):
+    """Book exact stage face flux and half-cell increment -m0 * dz into top_flux, accumulating dz."""
+    m = res_idx.shape[0]
+    for k in range(m):
+        s = res_idx[k]
+        L0 = L_face[s, 0]
+        R0 = R_face[s, 0]
+        sLR = L0 + R0
+        j0 = L0 * (Y[0, s] - Y[1, s]) + sLR * Y[1, s]
+        j2 = L0 * (Y2[0, s] - Y2[1, s]) + sLR * Y2[1, s]
+        j3 = L0 * (Y3[0, s] - Y3[1, s]) + sLR * Y3[1, s]
+        j_half = b12 * j0 + b3 * j2 + b4 * j3 + L0 * w_vec[0, s] + R0 * w_vec[1, s]
+        dz = m1 * K0[0, s] + m3 * K2[0, s] + m4 * K3[0, s]
+        top_flux[s] += -h * j_half - res_m0[k] * dz
+        dz_accum[k] += dz
+
+
+@njit(**_JIT_OPTS)
 def add_transport_rhs(Y, Fc, diag_t, sub_t, sup_t, rhs_const, pinned, F_out):
     """Combine F_chem + F_transport and zero pinned entries; shapes are (N, S_tot)."""
     N = Y.shape[0]
@@ -603,6 +888,21 @@ def violates_floor(Ynew, pinned, floor):
     return -1, -1
 
 
+@njit(inline='always', **_JIT_OPTS)
+def _book_end_dirichlet(h, n, N, s, bc_top_kind, bc_bot_kind, L_face, R_face,
+                        masses, Cbar, fc_bar, top_flux, bot_flux):
+    if n == 0:
+        tk = bc_top_kind[s]
+        if tk == 0:
+            j_half = L_face[s, 0] * Cbar[0, s] + R_face[s, 0] * Cbar[1, s]
+            top_flux[s] += h * (-j_half + masses[s, 0] * fc_bar)
+        elif tk == 3:
+            top_flux[s] += h * masses[s, 0] * fc_bar
+    if n == N - 1 and bc_bot_kind[s] == 0:
+        j_end = L_face[s, N - 2] * Cbar[N - 2, s] + R_face[s, N - 2] * Cbar[N - 1, s]
+        bot_flux[s] += h * (j_end + masses[s, N - 1] * fc_bar)
+
+
 @njit(**_JIT_OPTS)
 def _book_reaction_and_dirichlet(h, Fc0, Fc2, Fc3, J_chem, masses, is_transported,
                                  bc_top_kind, bc_bot_kind, L_face, R_face, w_vec, Cbar,
@@ -610,18 +910,29 @@ def _book_reaction_and_dirichlet(h, Fc0, Fc2, Fc3, J_chem, masses, is_transporte
     N = Cbar.shape[0]
     S_tot = Cbar.shape[1]
     for n in range(N):
+        is_end = n == 0 or n == N - 1
         for s in range(S_tot):
             jw = 0.0
             for j in range(S_tot):
                 jw += J_chem[n, s, j] * w_vec[n, j]
             fc_bar = b12 * Fc0[n, s] + b3 * Fc2[n, s] + b4 * Fc3[n, s] + jw
             rxn_amounts[s] += h * masses[s, n] * fc_bar
-            if n == 0 and is_transported[s] and bc_top_kind[s] == 0:
-                j_half = L_face[s, 0] * Cbar[0, s] + R_face[s, 0] * Cbar[1, s]
-                top_flux[s] += h * (-j_half + masses[s, 0] * fc_bar)
-            if n == N - 1 and is_transported[s] and bc_bot_kind[s] == 0:
-                j_end = L_face[s, N - 2] * Cbar[N - 2, s] + R_face[s, N - 2] * Cbar[N - 1, s]
-                bot_flux[s] += h * (j_end + masses[s, N - 1] * fc_bar)
+            if is_end and is_transported[s]:
+                _book_end_dirichlet(
+                    h, n, N, s, bc_top_kind, bc_bot_kind, L_face, R_face,
+                    masses, Cbar, fc_bar, top_flux, bot_flux)
+
+
+@njit(inline='always', **_JIT_OPTS)
+def _book_species_nonlocal(h, s, tk, Cbar, exch_weight, exch_c0, nonlocal_out):
+    N = Cbar.shape[0]
+    c0 = Cbar[0, s] if tk == 3 else exch_c0[s]
+    nl = 0.0
+    for n in range(N):
+        ew = exch_weight[s, n]
+        if ew != 0.0:
+            nl += ew * (Cbar[n, s] - c0)
+    nonlocal_out[s] += h * nl
 
 
 @njit(**_JIT_OPTS)
@@ -645,13 +956,7 @@ def _book_nonlocal_and_fluxes(h, Cbar, is_transported, bc_top_kind, bc_bot_kind,
             bot_flux[s] += h * (-bc_bot_val[s] + q_bot[s] * Cbar[N - 1, s])
         elif bk == 2:
             bot_flux[s] += -h * bc_bot_val[s]
-        c0 = exch_c0[s]
-        nl = 0.0
-        for n in range(N):
-            ew = exch_weight[s, n]
-            if ew != 0.0:
-                nl += ew * (Cbar[n, s] - c0)
-        nonlocal_out[s] += h * nl
+        _book_species_nonlocal(h, s, tk, Cbar, exch_weight, exch_c0, nonlocal_out)
 
 
 @njit(**_JIT_OPTS)
@@ -702,7 +1007,9 @@ from porousmedialab._ros3_power import _npow
 from porousmedialab._monolithic_numba import (
     _GAMMA, _C21, _C31, _C32, _C41, _C42, _C43, _A31, _A41, _A43,
     _M1, _M3, _M4, _B1, _B2, _B3, _B4, _B12, _CBAR_K0, _CBAR_K2,
-    scc_factor, scc_solve, add_transport_rhs, initial_step_norm,
+    scc_factor, scc_solve, schur_factor_sparse_c, schur_solve_sparse_c,
+    res_init_static, res_refresh_jac, res_fill_Dz, res_add_rhs, res_book,
+    violates_reservoir_floor, add_transport_rhs, initial_step_norm,
     weighted_max_norm_and_update, violates_floor, book_accepted_step,
 )
 
@@ -864,7 +1171,30 @@ def _combine_rhs3(F3, K0, K1, K2, c1, c2, c3, out):
 
 
 @jit
-def _eval_stage_rhs(Y_s, P, PG, ph_row, Fc_s, R_s, diag_t, sub_t, sup_t, rhs_const, pinned, F_s, counters):
+def _lin_solve(J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+               up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+               LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm,
+               res_idx, C_node0, C_diag, W_perm, Sc_res, scpiv_res, rhs_z, z_out,
+               rhs, x_out):
+    m = res_idx.shape[0]
+    if m == 0:
+        return scc_solve(
+            J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+            up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+            LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm, rhs, x_out)
+    for k in range(m):
+        rhs_z[k] = rhs[0, res_idx[k]]
+    return schur_solve_sparse_c(
+        J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+        up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+        LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm,
+        res_idx, C_node0, C_diag, W_perm, Sc_res, scpiv_res, rhs, rhs_z, x_out, z_out)
+
+
+@jit
+def _eval_stage_rhs(Y_s, P, PG, ph_row, Fc_s, R_s, diag_t, sub_t, sup_t, rhs_const, pinned,
+                    L_face, R_face, res_idx, res_S, res_m0, res_den, res_alpha, res_Wirr,
+                    F_s, counters):
     counters[4] += 1
     ok, ph_fail = _eval_all_rhs_rates(Y_s, P, PG, Fc_s, R_s, ph_row)
     if not ok:
@@ -873,54 +1203,67 @@ def _eval_stage_rhs(Y_s, P, PG, ph_row, Fc_s, R_s, diag_t, sub_t, sup_t, rhs_con
             return 2
         return 1
     add_transport_rhs(Y_s, Fc_s, diag_t, sub_t, sup_t, rhs_const, pinned, F_s)
+    if res_idx.shape[0] > 0:
+        res_add_rhs(Y_s, Fc_s, pinned, res_idx, res_S, res_m0, res_den,
+                    res_alpha, res_Wirr, L_face, R_face, F_s)
     return 0
 
 
 @jit
 def _rodas3_stages(h, Y, P, PG, ph_row, F0, Fc2, Fc3, F2, F3, Y2, Y3, R2, R3,
-                   diag_t, sub_t, sup_t, rhs_const, pinned,
+                   diag_t, sub_t, sup_t, rhs_const, pinned, pinned_eff, L_face, R_face,
+                   res_idx, res_S, res_m0, res_den, res_alpha, res_Wirr,
+                   C_node0, C_diag, W_perm, Sc_res, scpiv_res, rhs_z, z_out,
                    J_chem, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
                    up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
                    LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm,
                    rhs_tmp, K0, K1, K2, K3, counters):
     inv_h = 1.0 / h
     counters[7] += 1
-    if not scc_solve(
+    if not _lin_solve(
         J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
         up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
-        LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm, F0, K0,
+        LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm,
+        res_idx, C_node0, C_diag, W_perm, Sc_res, scpiv_res, rhs_z, z_out, F0, K0,
     ):
         return 1
     _combine_rhs1(F0, K0, _C21 * inv_h, rhs_tmp)
     counters[7] += 1
-    if not scc_solve(
+    if not _lin_solve(
         J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
         up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
-        LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm, rhs_tmp, K1,
+        LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm,
+        res_idx, C_node0, C_diag, W_perm, Sc_res, scpiv_res, rhs_z, z_out, rhs_tmp, K1,
     ):
         return 1
-    _stage_state1(Y, pinned, K0, _A31, Y2)
-    rc = _eval_stage_rhs(Y2, P, PG, ph_row, Fc2, R2, diag_t, sub_t, sup_t, rhs_const, pinned, F2, counters)
+    _stage_state1(Y, pinned_eff, K0, _A31, Y2)
+    rc = _eval_stage_rhs(
+        Y2, P, PG, ph_row, Fc2, R2, diag_t, sub_t, sup_t, rhs_const, pinned,
+        L_face, R_face, res_idx, res_S, res_m0, res_den, res_alpha, res_Wirr, F2, counters)
     if rc != 0:
         return rc
     _combine_rhs2(F2, K0, K1, _C31 * inv_h, _C32 * inv_h, rhs_tmp)
     counters[7] += 1
-    if not scc_solve(
+    if not _lin_solve(
         J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
         up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
-        LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm, rhs_tmp, K2,
+        LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm,
+        res_idx, C_node0, C_diag, W_perm, Sc_res, scpiv_res, rhs_z, z_out, rhs_tmp, K2,
     ):
         return 1
-    _stage_state2(Y, pinned, K0, K2, _A41, _A43, Y3)
-    rc = _eval_stage_rhs(Y3, P, PG, ph_row, Fc3, R3, diag_t, sub_t, sup_t, rhs_const, pinned, F3, counters)
+    _stage_state2(Y, pinned_eff, K0, K2, _A41, _A43, Y3)
+    rc = _eval_stage_rhs(
+        Y3, P, PG, ph_row, Fc3, R3, diag_t, sub_t, sup_t, rhs_const, pinned,
+        L_face, R_face, res_idx, res_S, res_m0, res_den, res_alpha, res_Wirr, F3, counters)
     if rc != 0:
         return rc
     _combine_rhs3(F3, K0, K1, K2, _C41 * inv_h, _C42 * inv_h, _C43 * inv_h, rhs_tmp)
     counters[7] += 1
-    if not scc_solve(
+    if not _lin_solve(
         J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
         up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
-        LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm, rhs_tmp, K3,
+        LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm,
+        res_idx, C_node0, C_diag, W_perm, Sc_res, scpiv_res, rhs_z, z_out, rhs_tmp, K3,
     ):
         return 1
     return 0
@@ -936,7 +1279,9 @@ def _set_failure(counters, step_info, code, t_val, h_val, vs, vn):
 
 
 @jit
-def _eval_jac_and_rhs(Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, Fc0, J_chem, F0, counters):
+def _eval_jac_and_rhs(Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, L_face, R_face,
+                      res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
+                      B_res, C_node0, Fc0, J_chem, F0, counters):
     counters[4] += 1
     counters[5] += 1
     ok, ph_fail = _eval_all_jac(Y, P, PG, Fc0, J_chem, ph_row)
@@ -946,6 +1291,10 @@ def _eval_jac_and_rhs(Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned,
             return 5
         return 3
     add_transport_rhs(Y, Fc0, diag_t, sub_t, sup_t, rhs_const, pinned, F0)
+    if res_idx.shape[0] > 0:
+        res_add_rhs(Y, Fc0, pinned, res_idx, res_S, res_m0, res_den,
+                    res_alpha, res_Wirr, L_face, R_face, F0)
+        res_refresh_jac(J_chem, pinned, res_idx, res_eps, B_res, C_node0)
     return 0
 
 
@@ -1019,10 +1368,11 @@ def _compute_w_vec(K0, K1, K2, K3, w_vec):
 
 
 @jit
-def _accept_step(step, Y, Ynew, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem, P, PG,
+def _accept_step(step, Y, Y2, Y3, Ynew, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem, P, PG,
                  masses, volumes, rate_theta, R0, R2, R3, dRw,
                  is_transported, bc_top_kind, bc_bot_kind, bc_top_val, bc_bot_val,
                  L_face, R_face, q_top, q_bot, exch_weight, exch_c0,
+                 res_idx, res_m0, dz_accum,
                  w_vec, Cbar, top_flux, top_adv, bot_flux, bot_adv, nonlocal_out,
                  rxn_amounts, rate_amounts, counters, step_info):
     _compute_w_vec(K0, K1, K2, K3, w_vec)
@@ -1037,6 +1387,10 @@ def _accept_step(step, Y, Ynew, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem, P, PG,
         top_flux, top_adv, bot_flux, bot_adv, nonlocal_out,
         rxn_amounts, rate_amounts,
     )
+    if res_idx.shape[0] > 0:
+        res_book(
+            step, Y, Y2, Y3, w_vec, L_face, R_face, res_idx, res_m0,
+            K0, K2, K3, _B12, _B3, _B4, _M1, _M3, _M4, top_flux, dz_accum)
     counters[0] += 1
     if step < step_info[0]:
         step_info[0] = step
@@ -1047,7 +1401,9 @@ def _accept_step(step, Y, Ynew, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem, P, PG,
 
 @jit
 def _attempt_step(step, Y, P, PG, ph_row, F0, Fc2, Fc3, F2, F3, Y2, Y3, Ynew, R2, R3,
-                  diag_t, sub_t, sup_t, rhs_const, pinned, rtol, atol,
+                  diag_t, sub_t, sup_t, rhs_const, pinned, pinned_eff, L_face, R_face, rtol, atol,
+                  res_idx, res_S, res_m0, res_den, res_eps, res_Wsum, res_alpha, res_Wirr,
+                  C_node0, C_diag, B_res, W_perm, Dz_res, Sc_res, scpiv_res, rhs_z, z_out,
                   J_chem, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
                   up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
                   LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, Up_blk, x_perm,
@@ -1061,9 +1417,20 @@ def _attempt_step(step, Y, P, PG, ph_row, F0, Fc2, Fc3, F2, F3, Y2, Y3, Ynew, R2
         LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, Up_blk,
     ):
         return 4, np.inf
+    if res_idx.shape[0] > 0:
+        res_fill_Dz(J_chem, res_idx, res_eps, res_den, L_face, res_Wsum, inv_hg, Dz_res)
+        if not schur_factor_sparse_c(
+            J_chem, pinned, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
+            up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
+            LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, W_perm, B_res,
+            res_idx, C_node0, C_diag, Dz_res, Sc_res, scpiv_res,
+        ):
+            return 4, np.inf
     rc = _rodas3_stages(
         step, Y, P, PG, ph_row, F0, Fc2, Fc3, F2, F3, Y2, Y3, R2, R3,
-        diag_t, sub_t, sup_t, rhs_const, pinned,
+        diag_t, sub_t, sup_t, rhs_const, pinned, pinned_eff, L_face, R_face,
+        res_idx, res_S, res_m0, res_den, res_alpha, res_Wirr,
+        C_node0, C_diag, W_perm, Sc_res, scpiv_res, rhs_z, z_out,
         J_chem, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
         up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
         LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, x_perm,
@@ -1072,11 +1439,14 @@ def _attempt_step(step, Y, P, PG, ph_row, F0, Fc2, Fc3, F2, F3, Y2, Y3, Ynew, R2
     if rc != 0:
         return rc, np.inf
     return 0, weighted_max_norm_and_update(
-        Y, K0, K2, K3, pinned, rtol, atol, _M1, _M3, _M4, Ynew)
+        Y, K0, K2, K3, pinned_eff, rtol, atol, _M1, _M3, _M4, Ynew)
 
 
 @jit
-def _init_driver(Y, dt, t0, max_step, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned,
+def _init_driver(Y, dt, t0, max_step, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const,
+                 pinned, pinned_eff, L_face, R_face,
+                 res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
+                 B_res, C_node0, C_diag,
                  rtol, atol, Fc0, J_chem, F0, counters, step_info):
     counters[:] = 0
     counters[10] = -1
@@ -1085,11 +1455,16 @@ def _init_driver(Y, dt, t0, max_step, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_c
     step_info[1] = 0.0
     step_info[2] = t0
     step_info[3] = 0.0
-    rc = _eval_jac_and_rhs(Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, Fc0, J_chem, F0, counters)
+    if res_idx.shape[0] > 0:
+        res_init_static(sub_t, pinned, res_idx, res_alpha, res_den, R_face, res_Wirr, B_res, C_diag)
+    rc = _eval_jac_and_rhs(
+        Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, L_face, R_face,
+        res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
+        B_res, C_node0, Fc0, J_chem, F0, counters)
     if rc != 0:
         _set_failure(counters, step_info, rc, t0, dt, -1, -1)
         return 0.0, False
-    h, ok = _initial_step_size(Y, F0, pinned, dt, max_step, rtol, atol)
+    h, ok = _initial_step_size(Y, F0, pinned_eff, dt, max_step, rtol, atol)
     if not ok:
         _set_failure(counters, step_info, 3, t0, dt, -1, -1)
         return 0.0, False
@@ -1097,11 +1472,23 @@ def _init_driver(Y, dt, t0, max_step, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_c
 
 
 @jit
-def _prepare_jac(fresh_jac, Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, Fc0, J_chem, F0, counters):
+def _prepare_jac(fresh_jac, Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, L_face, R_face,
+                 res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
+                 B_res, C_node0, Fc0, J_chem, F0, counters):
     if not fresh_jac:
         return 0
     return _eval_jac_and_rhs(
-        Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, Fc0, J_chem, F0, counters)
+        Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, L_face, R_face,
+        res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
+        B_res, C_node0, Fc0, J_chem, F0, counters)
+
+
+@jit
+def _check_floors(Ynew, pinned, floor, res_idx, res_floor):
+    vs, vn = violates_floor(Ynew, pinned, floor)
+    if vs >= 0 or res_idx.shape[0] == 0:
+        return vs, vn
+    return violates_reservoir_floor(Ynew, res_idx, res_floor)
 
 
 @jit
@@ -1125,10 +1512,13 @@ def _advance_time(t, step, dt, is_final):
 @jit
 def monolithic_integrate(
     Y, dt, t0, max_step, P, PG, ph_row,
-    diag_t, sub_t, sup_t, rhs_const, pinned,
+    diag_t, sub_t, sup_t, rhs_const, pinned, pinned_eff,
     masses, volumes, rate_theta,
     is_transported, bc_top_kind, bc_bot_kind, bc_top_val, bc_bot_val,
     L_face, R_face, q_top, q_bot, exch_weight, exch_c0,
+    res_idx, res_S, res_m0, res_den, res_eps, res_Wsum, res_floor,
+    res_alpha, res_Wirr, C_node0, C_diag, B_res, W_perm,
+    Dz_res, Sc_res, scpiv_res, rhs_z, z_out, dz_accum,
     rtol, atol, floor, max_attempts,
     perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
     up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
@@ -1139,7 +1529,10 @@ def monolithic_integrate(
     counters, step_info,
 ):
     h, ok = _init_driver(
-        Y, dt, t0, max_step, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned,
+        Y, dt, t0, max_step, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const,
+        pinned, pinned_eff, L_face, R_face,
+        res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
+        B_res, C_node0, C_diag,
         rtol, atol, Fc0, J_chem, F0, counters, step_info)
     if not ok:
         return
@@ -1156,14 +1549,18 @@ def monolithic_integrate(
             _set_failure(counters, step_info, lim_rc, t0 + t, step, last_vs, last_vn)
             return
         jrc = _prepare_jac(
-            fresh_jac, Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, Fc0, J_chem, F0, counters)
+            fresh_jac, Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, L_face, R_face,
+            res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
+            B_res, C_node0, Fc0, J_chem, F0, counters)
         if jrc != 0:
             _set_failure(counters, step_info, jrc, t0 + t, step, -1, -1)
             return
         fresh_jac = False
         stage_rc, err = _attempt_step(
             step, Y, P, PG, ph_row, F0, Fc2, Fc3, F2, F3, Y2, Y3, Ynew, R2, R3,
-            diag_t, sub_t, sup_t, rhs_const, pinned, rtol, atol,
+            diag_t, sub_t, sup_t, rhs_const, pinned, pinned_eff, L_face, R_face, rtol, atol,
+            res_idx, res_S, res_m0, res_den, res_eps, res_Wsum, res_alpha, res_Wirr,
+            C_node0, C_diag, B_res, W_perm, Dz_res, Sc_res, scpiv_res, rhs_z, z_out,
             J_chem, perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
             up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
             LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, Up_blk, x_perm,
@@ -1183,17 +1580,18 @@ def monolithic_integrate(
             counters[1] += 1
             prev_rejected, last_vs, last_vn, h = True, -1, -1, _step_factor_reject(err) * step
             continue
-        vs, vn = violates_floor(Ynew, pinned, floor)
+        vs, vn = _check_floors(Ynew, pinned, floor, res_idx, res_floor)
         if vs >= 0:
             counters[1] += 1
             counters[2] += 1
             prev_rejected, last_vs, last_vn, h = True, vs, vn, 0.5 * step
             continue
         _accept_step(
-            step, Y, Ynew, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem, P, PG,
+            step, Y, Y2, Y3, Ynew, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem, P, PG,
             masses, volumes, rate_theta, R0, R2, R3, dRw,
             is_transported, bc_top_kind, bc_bot_kind, bc_top_val, bc_bot_val,
             L_face, R_face, q_top, q_bot, exch_weight, exch_c0,
+            res_idx, res_m0, dz_accum,
             w_vec, Cbar, top_flux, top_adv, bot_flux, bot_adv, nonlocal_out,
             rxn_amounts, rate_amounts, counters, step_info)
         t = _advance_time(t, step, dt, is_final)

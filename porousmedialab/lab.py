@@ -178,6 +178,7 @@ class StepState:
     clamp_counts: ClampCount | None
     boundary: dict
     monolithic_solver_stats: _monolithic.MonolithicSolverStats | None = None
+    reservoir_pending: dict | None = None
 
 
 _SLOT_FIELDS = ('concentration', 'rates', 'alpha')
@@ -306,6 +307,8 @@ class _StepLedger:
         self.acid_base_amounts = np.zeros(shape)
         self.rate_amounts = None
         self.monolithic_solver_stats = None
+        self.reservoir_top = None
+        self.reservoir_delta = None
 
     def inventory(self, profiles, N):
         rows = np.asarray([profiles[name] for name in self.names]).reshape(len(self.names), N)
@@ -352,6 +355,10 @@ class _StepLedger:
             extra['rate_amounts'] = MappingProxyType(self.rate_amounts)
         if self.monolithic_solver_stats is not None:
             extra['monolithic_solver_stats'] = self.monolithic_solver_stats
+        if self.reservoir_top is not None:
+            extra['reservoir_top'] = MappingProxyType(self.reservoir_top)
+        if self.reservoir_delta is not None:
+            extra['reservoir_delta'] = MappingProxyType(self.reservoir_delta)
         return StepReport(
             t0, float(model.time[1]), width, model.step_index + 1,
             _reported_amounts(names, self.initial),
@@ -673,7 +680,18 @@ class Lab:
                                           and isinstance(state.clamp_counts.by_species, Mapping)),
             self._valid_checkpoint_ph(state.ph_state, state.acid_base_ready),
             self._valid_checkpoint_boundary(state.boundary, species),
+            self._valid_checkpoint_reservoir(getattr(state, 'reservoir_pending', None)),
         ))
+
+    def _valid_checkpoint_reservoir(self, pending):
+        if pending is None:
+            return True
+        if not isinstance(pending, Mapping):
+            return False
+        return all(
+            name in self.species and '_reservoir' in self.species[name] and _checkpoint_real(val)
+            for name, val in pending.items()
+        )
 
     def _valid_checkpoint_phase(self, state):
         return (type(state.started) is bool and type(state.acid_base_ready) is bool
@@ -702,6 +720,12 @@ class Lab:
         return (isinstance(boundary, Mapping) and boundary.keys() == names
                 and all(_matches_boundary_window(window) for window in boundary.values()))
 
+    def _snapshot_reservoir_pending(self):
+        pending = {name: float(sp['_reservoir_pending'])
+                   for name, sp in self.species.items()
+                   if '_reservoir' in sp and sp.get('_reservoir_pending') is not None}
+        return pending or None
+
     def _stream_snapshot(self, schema=(), *, copy_ph=False):
         system = self.acid_base_system
         solution = getattr(system, 'pHsolution', None)
@@ -721,7 +745,7 @@ class Lab:
             {name: rate.copy() for name, rate in self.estimated_rates.items()},
             {name: value.copy() for name, value in self._acid_base_bindings.items()},
             ph_state, self._reaction_solver_stats, None if tally is None else tally.snapshot(),
-            boundary, self.__dict__.get('_monolithic_solver_stats'))
+            boundary, self.__dict__.get('_monolithic_solver_stats'), self._snapshot_reservoir_pending())
 
     def get_state(self) -> StepState:
         """Capture a checkpoint without advancing the model."""
@@ -796,6 +820,10 @@ class Lab:
         self._reaction_solver_stats = state.reaction_solver_stats
         self._monolithic_solver_stats = state.monolithic_solver_stats
         self._clamp_tally = _merge_clamp_counts(None, state.clamp_counts)
+        pending = getattr(state, 'reservoir_pending', None) or {}
+        for name, sp in self.species.items():
+            if '_reservoir' in sp:
+                sp['_reservoir_pending'] = float(pending[name]) if name in pending else None
 
     def _restore_stream_ph(self, saved, copy_solution):
         pH, solution, concentrations = saved

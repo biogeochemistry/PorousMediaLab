@@ -65,6 +65,38 @@ class NoFlux(_Condition):
         return 'NoFlux()'
 
 
+def _finite_real(value, label, *, positive=False):
+    if not _real(value):
+        raise TypeError(f"Reservoir {label} must be a finite real number, got {value!r}")
+    try:
+        fval = float(value)
+    except OverflowError:
+        fval = inf
+    if not isfinite(fval) or (positive and fval <= 0.0):
+        qual = "positive finite" if positive else "finite"
+        raise ValueError(f"Reservoir {label} must be a {qual} real number, got {value!r}")
+    return fval
+
+
+@dataclass(frozen=True, repr=False)
+class Reservoir(_Condition):
+    """Finite well-mixed top reservoir, H dC_top/dt = -J_top - J_irr + S (coupling='monolithic')."""
+
+    height: float
+    conc: float | None = None
+    source: float = 0.0
+    kind: ClassVar[str] = 'reservoir'
+
+    def __post_init__(self):
+        object.__setattr__(self, 'height', _finite_real(self.height, 'height', positive=True))
+        if self.conc is not None:
+            object.__setattr__(self, 'conc', _finite_real(self.conc, 'conc'))
+        object.__setattr__(self, 'source', _finite_real(self.source, 'source'))
+
+    def __repr__(self):
+        return f"Reservoir(height={self.height!r}, conc={self.conc!r}, source={self.source!r})"
+
+
 class Table(NamedTuple):
     times: np.ndarray
     values: np.ndarray
@@ -159,15 +191,28 @@ def keep_input(entries):
     return None if is_fixed(entries) and not dynamic(entries[0].value) else entries
 
 
+def _check_schedule_item(item, message):
+    if isinstance(item, Reservoir):
+        raise ValueError(
+            "Reservoir cannot be used in a boundary schedule; pass "
+            "Reservoir(height=..., conc=..., source=...) to add_species() or set_boundary()")
+    if not isinstance(item, (tuple, list)) or len(item) != 3:
+        raise ValueError(message)
+    start, kind, value = item
+    if (isinstance(kind, str) and kind.lower() == 'reservoir') or isinstance(value, Reservoir):
+        raise ValueError(
+            "Reservoir cannot be used in a boundary schedule; pass "
+            "Reservoir(height=..., conc=..., source=...) to add_species() or set_boundary()")
+    return start, kind, value
+
+
 def _parse_schedule(spec, label, t_now, span):
     message = (f"Boundary schedule for {label} must be a list of (t_start, kind, value) "
                "entries with strictly increasing finite t_start")
     entries = []
     previous = -inf
     for item in spec:
-        if not isinstance(item, (tuple, list)) or len(item) != 3:
-            raise ValueError(message)
-        start, kind, value = item
+        start, kind, value = _check_schedule_item(item, message)
         if not _finite(start) or float(start) <= previous:
             raise ValueError(message)
         previous = float(start)
@@ -179,13 +224,23 @@ def _parse_schedule(spec, label, t_now, span):
     return tuple(entries)
 
 
+def _reject_reservoir_kind(kind):
+    if isinstance(kind, str) and kind.lower() == 'reservoir':
+        raise ValueError(
+            "Use Reservoir(height=..., conc=..., source=...) to configure a reservoir boundary")
+
+
 def parse_side(spec, kind, label, t_now, span):
     if isinstance(spec, list):
         return _parse_schedule(spec, label, t_now, span)
+    if isinstance(spec, Reservoir):
+        raise ValueError(
+            "Reservoir must be passed directly as top=Reservoir(height=..., conc=..., source=...)")
     if isinstance(spec, _Condition):
         kind, spec = spec.kind, spec.value
     elif isinstance(spec, tuple) and len(spec) == 2 and isinstance(spec[0], str):
         kind, spec = spec
+    _reject_reservoir_kind(kind)
     return fixed(kind, parse_value(spec, label, span))
 
 

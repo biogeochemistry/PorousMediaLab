@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.30.0] - 2026-12-15
+
+### Added
+- Exported frozen `Reservoir(height, conc=None, source=0.0)` boundary
+  condition for coupling aqueous transported species on `Column`
+  (`coupling='monolithic'`) to a finite well-mixed overlying top reservoir
+  solved implicitly inside the same Rodas3 and implicit-pH system (#160).
+- Implemented structured sparse-C Schur complement kernels
+  (`schur_factor_sparse_c`, `schur_solve_sparse_c`) inside the single
+  compiled monolithic Numba driver (plus pure-NumPy LAPACK banded mirror)
+  with zero warm recompilations across daily updates to `height`, `conc`,
+  `source`, `D`, `alpha`, constants, and active reservoir count `m`.
+- Implemented conservative step-start equilibration
+  `C_eq = (H * C0 + m0 * C0_old) / (H + m0)` for one-shot `conc` resets,
+  per-policy reservoir positivity floors with node-0 clip exemption, exact
+  accumulated `StepReport.reservoir_top` and `StepReport.reservoir_delta`
+  read-only mappings (`None` when no reservoir is attached), and appended
+  optional `StepState.reservoir_pending` for bitwise-deterministic restarts
+  and rollback.
+- Added `CompiledBlockSolver.update_transport()` with contiguous defensive
+  copies and shape validation, plus G0 D-48 reservoir benchmark harness in
+  `benchmarks/benchmark_monolithic_reservoir.py`.
+
+### Fixed
+- `CompiledBlockSolver.factor()` and both `factor_bordered()` methods now
+  copy `J_chem` and `C` defensively so later in-place caller mutations cannot
+  alter subsequent linear solves (#160).
+- `_lu_inplace()` and `_factor_block()` in `_monolithic_numba.py` now reject
+  upper-triangular non-finite entries and non-finite `Up_blk` seeds during
+  factorization, matching `BandedLinearSolver` parity (#160).
+- `Column._stream_transaction()` now preserves and rolls back non-irrigated
+  reservoir species state on `MonolithicSolverError` (#160).
+
 ## [4.29.0] - 2026-12-15
 
 ### Added
