@@ -3,6 +3,7 @@
 from copy import deepcopy
 
 from collections import OrderedDict
+from itertools import product
 
 import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
@@ -153,103 +154,91 @@ def _error_fields(exc):
 # T1: predicate table on rosenbrock._factor_and_accept
 # ---------------------------------------------------------------------------
 
-def test_t1_factor_and_accept_predicate_table():
+_FLOOR_CASES = [
+    pytest.param(1e-6, -1.0, -2e-8, -1e-8, True, id='positive-start'),
+    pytest.param(0.0, -1.0, -2e-8, -1e-8, True, id='zero-start'),
+    pytest.param(1e-6, -1.0, -1e-8, -1e-8, False, id='trial-at-floor'),
+    pytest.param(-1e-12, 1.0, -2e-8, -1e-8, True, id='band-upward'),
+    pytest.param(-1e-12, -1.0, -2e-8, -1e-8, False, id='band-downward'),
+    pytest.param(-1e-12, 0.0, -2e-8, -1e-8, False, id='band-stationary'),
+    pytest.param(-2e-8, 1.0, -3e-8, -1e-8, False, id='below-floor'),
+    pytest.param(-0.0, -1.0, -2e-8, -1e-8, True, id='negative-zero-start'),
+    pytest.param(1.0, -1.0, -1e6, -np.inf, False, id='unguarded-species'),
+]
+
+
+@pytest.mark.parametrize('start, rate, end, floor, rejected', _FLOOR_CASES)
+def test_t1_factor_and_accept_predicate_table(start, rate, end, floor, rejected):
     assert rosenbrock._POSITIVITY_NORM == 8.0
+    factor, accept, positivity = rosenbrock._factor_and_accept(
+        np.array([[start]]), np.array([[end]]), np.array([[1e-9]]), np.array([True]),
+        1e-3, 1e-6, lower=np.array([floor]), f=np.array([[rate]]))
+    assert bool(accept[0]) is not rejected
+    assert bool(positivity[0]) is rejected
+    if rejected:
+        assert factor[0] == 0.45
+    else:
+        assert factor[0] > 1.0
+
+
+@pytest.fixture(scope='module')
+def compiled_crosses_floor():
+    _require_backend('compiled')
+    import numba
+    from porousmedialab._ros3_numba import SOURCE
+
+    scope = dict(np=np, jit=numba.njit, parallel_jit=numba.njit, prange=numba.prange)
+    exec(SOURCE, scope)
+    return scope['_crosses_floor']
+
+
+@pytest.mark.parametrize('start, rate, end, floor, rejected', _FLOOR_CASES)
+def test_t1_compiled_crosses_floor_table(compiled_crosses_floor, start, rate, end, floor, rejected):
+    assert compiled_crosses_floor(np.array([start]), np.array([rate]), np.array([end]),
+                                  np.array([floor])) is rejected
+
+
+def test_t1_factor_and_accept_error_gates():
     atol = 1e-6
     rtol = 1e-3
-    tol = 1e-8
-    lower = np.array([-tol])
-
-    # Row 1: y >= 0 (positive and exact +0.0) & trial < floor -> rejected, factor 0.45, positivity True
-    for y0 in (1e-6, 0.0):
-        y = np.array([[y0]])
-        trial = np.array([[-2e-8]])
-        error = np.array([[1e-9]])
-        factor, accept, positivity = rosenbrock._factor_and_accept(
-            y, trial, error, np.array([True]), rtol, atol, lower)
-        assert not accept[0]
-        assert positivity[0]
-        assert factor[0] == 0.45
-
-    # Row 2: trial == floor -> accepted, positivity False (strict '<')
-    y = np.array([[1e-6]])
-    trial = np.array([[-tol]])
-    error = np.array([[1e-9]])
-    factor, accept, positivity = rosenbrock._factor_and_accept(
-        y, trial, error, np.array([True]), rtol, atol, lower)
-    assert accept[0]
-    assert not positivity[0]
-    assert factor[0] > 1.0
-
-    # Row 3: y = -1e-12 & trial < floor -> accepted (unguarded because y < 0)
-    y = np.array([[-1e-12]])
-    trial = np.array([[-2e-8]])
-    error = np.array([[1e-9]])
-    factor, accept, positivity = rosenbrock._factor_and_accept(
-        y, trial, error, np.array([True]), rtol, atol, lower)
-    assert accept[0]
-    assert not positivity[0]
-
-    # Row 4: y = -0.0 -> guarded (-0.0 >= 0.0 is True)
-    y = np.array([[-0.0]])
-    trial = np.array([[-2e-8]])
-    error = np.array([[1e-9]])
-    factor, accept, positivity = rosenbrock._factor_and_accept(
-        y, trial, error, np.array([True]), rtol, atol, lower)
-    assert not accept[0]
-    assert positivity[0]
-    assert factor[0] == 0.45
-
-    # Row 5: floor == -inf -> accepted regardless of negative trial
-    y = np.array([[1.0]])
-    trial = np.array([[-1e6]])
-    error = np.array([[1e-9]])
-    factor, accept, positivity = rosenbrock._factor_and_accept(
-        y, trial, error, np.array([True]), rtol, atol, np.array([-np.inf]))
-    assert accept[0]
-    assert not positivity[0]
-
-    # Row 6: norm = 1.5 & trial < floor -> rejected by error norm with its own factor, not 0.45
+    lower = np.array([-1e-8])
     y = np.array([[0.0]])
     trial = np.array([[-2e-8]])
+    f = np.array([[1.0]])
+
+    # A norm above one takes priority over the positivity controller.
     scale = atol + rtol * abs(trial[0, 0])
-    error = np.array([[1.5 * scale]])
-    expected_factor = min(np.clip(0.9 * (1.5 ** (-1.0 / 3)), 0.2, 5.0), 0.85)
+    expected_factor = min(np.clip(0.9 * 1.5 ** (-1.0 / 3), 0.2, 5.0), 0.85)
     factor, accept, positivity = rosenbrock._factor_and_accept(
-        y, trial, error, np.array([True]), rtol, atol, lower)
+        y, trial, np.array([[1.5 * scale]]), np.array([True]), rtol, atol, lower, f)
     assert not accept[0]
     assert not positivity[0]
     assert_allclose(factor[0], expected_factor, rtol=0, atol=1e-15)
     assert factor[0] != 0.45
 
-    # Row 7: invalid attempt -> norm = inf, factor = 0.2, positivity False
-    y = np.array([[1e-6]])
-    trial = np.array([[-2e-8]])
-    error = np.array([[0.0]])
     factor, accept, positivity = rosenbrock._factor_and_accept(
-        y, trial, error, np.array([False]), rtol, atol, lower)
+        y, trial, np.array([[0.0]]), np.array([False]), rtol, atol, lower, f)
     assert not accept[0]
     assert not positivity[0]
     assert factor[0] == 0.2
 
-    # Row 8: lower is None -> positivity is None
-    y = np.array([[1e-6]])
-    trial = np.array([[-2e-8]])
-    error = np.array([[1e-9]])
-    factor, accept, positivity = rosenbrock._factor_and_accept(
-        y, trial, error, np.array([True]), rtol, atol, None)
+    _, accept, positivity = rosenbrock._factor_and_accept(
+        y, trial, np.array([[1e-9]]), np.array([True]), rtol, atol, lower=None, f=f)
     assert accept[0]
     assert positivity is None
 
-    # Multi-species, multi-node batch: only node 1 crosses on guarded species 0
-    y = np.array([[0.0, 1e-6, -1e-12], [1.0, 1.0, 1.0]])
-    trial = np.array([[-tol, -2e-8, -2e-8], [-1e3, -1e3, -1e3]])
-    error = np.full_like(y, 1e-12)
+
+def test_t1_factor_and_accept_multiple_nodes():
+    # Nodes 1 and 3 cross below the floor for species 0. Species 1 has no floor.
+    y = np.array([[0.0, 1e-6, -1e-12, -1e-12], [1.0, 1.0, 1.0, 1.0]])
+    f = np.array([[-1.0, -1.0, -1.0, 1.0], [-1.0, -1.0, -1.0, -1.0]])
+    trial = np.array([[-1e-8, -2e-8, -2e-8, -2e-8], [-1e3, -1e3, -1e3, -1e3]])
     factor, accept, positivity = rosenbrock._factor_and_accept(
-        y, trial, error, np.array([True, True, True]), rtol, atol, np.array([-tol, -np.inf]))
-    assert_array_equal(accept, [True, False, True])
-    assert_array_equal(positivity, [False, True, False])
-    assert factor[1] == 0.45
+        y, trial, np.full_like(y, 1e-12), np.ones(4, dtype=bool), 1e-3, 1e-6,
+        np.array([-1e-8, -np.inf]), f)
+    assert_array_equal(accept, [True, False, True, False])
+    assert_array_equal(positivity, [False, True, False, True])
+    assert_array_equal(factor[[1, 3]], [0.45, 0.45])
 
 
 @pytest.mark.parametrize('backend', BACKENDS)
@@ -277,6 +266,92 @@ def test_t1_strict_inequality_boundary(backend):
     assert boundary.reaction_solver_stats.node_positivity_rejected == 0
     assert boundary.reaction_solver_stats.node_attempts == 1
     assert float(boundary.A.concentration[0, -1]) == exact_trial
+
+
+def _floor_control(backend, initial, rate, rhs, constants, *, atol=1e-8, rtol=1e-3, dt=1e-3):
+    model = Batch(dt, dt, 'batched_stiff', N=len(initial), atol=atol, rtol=rtol,
+                  negative_policy='raise', negative_tol=1e-8, reaction_backend=backend)
+    model.add_species('A', initial)
+    model.constants.update(constants)
+    model.rates['R'] = rate
+    model.dcdt['A'] = rhs
+    return model
+
+
+def _source_sink_grid():
+    return np.array(list(product((-0.99e-8, -0.5e-8, -1e-9), (1e-6, 1e-4, 1e-2, 1.0),
+                                 (1e2, 1e4, 1e6, 1e8)))).T
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('atol', [1e-8, 1e-7])
+def test_band_floor_overshoot(backend, atol):
+    """C1: a stiff source-sink model overshoots from an upward-moving band start."""
+    _require_backend(backend)
+    initial, source, decay = _source_sink_grid()
+    model = _floor_control(backend, initial, 'k*A', 's - R', dict(k=decay, s=source), atol=atol)
+    model.solve(verbose=False)
+    assert np.min(model.A.concentration) >= -1e-8
+    assert model.reaction_solver_stats.node_positivity_rejected > 0
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('initial, expected', [
+    pytest.param(-0.5e-8, -1.000000005, id='C2-band'),
+    pytest.param(0.5, -0.5, id='C2b-positive'),
+    pytest.param(-1e-8, -1.00000001, id='C3b-at-floor'),
+])
+def test_band_floor_genuine_crossing(backend, initial, expected):
+    _require_backend(backend)
+    model = _floor_control(backend, [initial], 'k0', '-R', dict(k0=1.0), dt=1.0)
+    with pytest.raises(NegativeConcentrationError) as exc:
+        model.solve(verbose=False)
+    assert _error_fields(exc.value) == ('reaction', 'A', 0, 1)
+    assert_allclose(exc.value.value, expected, rtol=0, atol=1e-14)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_band_floor_upward_start_at_floor(backend):
+    """C3a: the floor itself is inside the guarded band when the RHS is positive."""
+    _require_backend(backend)
+    model = _floor_control(backend, [-1e-8] * 4, 'k*A', 's - R',
+                           dict(k=np.array([1e2, 1e4, 1e6, 1e8]), s=1e-2), atol=1e-7)
+    model.solve(verbose=False)
+    assert model.reaction_solver_stats.node_positivity_rejected == 1
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_band_floor_start_below_floor(backend):
+    """C4: a below-floor start fails input validation even with a positive RHS."""
+    _require_backend(backend)
+    model = _floor_control(backend, [-2e-8] * 4, 'k*A', 's - R',
+                           dict(k=np.array([1e2, 1e4, 1e6, 1e8]), s=1e-2), atol=1e-7)
+    with pytest.raises(NegativeConcentrationError) as exc:
+        model.solve(verbose=False)
+    assert _error_fields(exc.value) == ('input', 'A', 0, 0)
+    assert_allclose(exc.value.value, -2e-8, rtol=0, atol=1e-22)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('initial, rhs, constants, atol, rtol', [
+    pytest.param([-1e-8], '-R', dict(k=1e6), 1e-8, 1e-3, id='C3c-stationary-at-floor'),
+    pytest.param(_source_sink_grid()[0], 's - R', dict(zip(('s', 'k'), _source_sink_grid()[1:])),
+                 1e-12, 1e-6, id='C5-tight-tolerance'),
+])
+def test_band_floor_no_crossing_is_bitwise_unchanged(backend, initial, rhs, constants, atol, rtol,
+                                                     monkeypatch):
+    _require_backend(backend)
+    on = _floor_control(backend, initial, 'k*A', rhs, constants, atol=atol, rtol=rtol)
+    on.solve(verbose=False)
+    with monkeypatch.context() as override:
+        # Neither case triggered the guard at the frozen parent. Compare against
+        # the unguarded path on the same platform to avoid pinning libm round-off.
+        override.setattr(rosenbrock, '_POSITIVITY_REJECTION', False)
+        off = _floor_control(backend, initial, 'k*A', rhs, constants, atol=atol, rtol=rtol)
+        off.solve(verbose=False)
+    assert on.A.concentration.tobytes() == off.A.concentration.tobytes()
+    assert _counters(on.reaction_solver_stats) == _counters(off.reaction_solver_stats)
+    assert on.reaction_solver_stats.node_positivity_rejected == 0
 
 
 # ---------------------------------------------------------------------------

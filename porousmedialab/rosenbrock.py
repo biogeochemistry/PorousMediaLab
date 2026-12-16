@@ -134,18 +134,21 @@ def _ros3_step(program, constants, nodes, y, f0, J, h, eye, work):
     return trial, error, valid
 
 
-def _crosses_floor(y, trial, lower):
-    # Guarded species start the step at y >= 0 and end it below their floor.
-    return ((trial < lower[:, None]) & (y >= 0.0)).any(axis=0)
+def _crosses_floor(y, f, trial, lower):
+    # Guard nonnegative starts and upward-moving starts in [floor, 0).
+    # A genuine crossing from the band reaches the concentration check at commit.
+    floor = lower[:, None]
+    guarded = (y >= 0.0) | ((y >= floor) & (f > 0.0))
+    return ((trial < floor) & guarded).any(axis=0)
 
 
-def _factor_and_accept(y, trial, error, valid, rtol, atol, lower=None):
+def _factor_and_accept(y, trial, error, valid, rtol, atol, lower=None, f=None):
     scale = atol + rtol * np.maximum(np.abs(y), np.abs(trial))
     norm = np.max(np.abs(error) / scale, axis=0)
     norm = np.where(valid & np.isfinite(norm), norm, np.inf)
     positivity = None
     if lower is not None:
-        positivity = (norm <= 1.0) & _crosses_floor(y, trial, lower)
+        positivity = (norm <= 1.0) & _crosses_floor(y, f, trial, lower)
         norm = np.where(positivity, _POSITIVITY_NORM, norm)
     accept = norm <= 1.0
     factor = np.clip(0.9 * np.maximum(norm, 1e-16) ** (-1.0 / 3), 0.2, 5.0)
@@ -231,10 +234,12 @@ class _Integration:
             step = self._steps(nodes, max_attempts)
             self._refresh(program, constants, nodes)
             y = self.Y[:, nodes]
+            f = self.f[:, nodes]
             trial, error, valid = _ros3_step(
-                program, constants, nodes, y, self.f[:, nodes], self.J[nodes], step,
+                program, constants, nodes, y, f, self.J[nodes], step,
                 self.eye, self.work)
-            factor, accept, positivity = _factor_and_accept(y, trial, error, valid, rtol, atol, lower)
+            factor, accept, positivity = _factor_and_accept(
+                y, trial, error, valid, rtol, atol, lower, f)
             self._advance(nodes, step, trial, factor, accept, positivity)
 
 

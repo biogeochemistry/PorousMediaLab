@@ -1038,8 +1038,31 @@ def _numpy_eval_rhs(tr, res, program, constants, nodes, Y_sn):
     return F, Fc, True, False
 
 
-def _numpy_eval_jac(tr, res, program, constants, nodes, Y_sn):
-    """Evaluate (F_total, F_chem, J_chem, ok, ph_fail)."""
+_TANGENT_ROUNDOFF = 1e-3
+
+
+def _tangent_band(floor, atol):
+    """Per-species lower edge -atol of the kink band for guarded species, NaN elsewhere."""
+    return np.where(np.isfinite(floor), -np.asarray(atol, dtype=np.float64), np.nan)
+
+
+def _tangent_state(Y, F, band):
+    """Use the tangent at 0+ for guarded entries in [-atol, -1e-3 atol) with F > 0.
+
+    Below zero the rate floor suppresses sink derivatives. Close to the kink,
+    a positive total RHS can move a stage onto the active side. The band omits
+    round-off near zero. Return None if every entry keeps its original tangent.
+    """
+    mask = (Y >= band[:, None]) & (Y < _TANGENT_ROUNDOFF * band[:, None]) & (F > 0.0)
+    if not mask.any():
+        return None
+    Y_tan = Y.copy()
+    Y_tan[mask] = 0.0
+    return Y_tan
+
+
+def _numpy_eval_jac(tr, res, program, constants, nodes, Y_sn, band):
+    """Evaluate (F_total, F_chem, J_chem, ok, ph_fail, Y_tan)."""
     if program is None:
         Fc = np.zeros_like(Y_sn)
         J_chem = np.zeros((tr.N, tr.S_tot, tr.S_tot), dtype=np.float64)
@@ -1048,18 +1071,24 @@ def _numpy_eval_jac(tr, res, program, constants, nodes, Y_sn):
         Fc, J_chem = program.rhs_jac(Y_sn, constants, nodes)
         ph_fail = tr.ph_row >= 0 and bool(np.isnan(Fc[tr.ph_row]).any())
     if ph_fail:
-        return None, Fc, J_chem, False, True
+        return None, Fc, J_chem, False, True, None
     act = tr.active_idx
     ok_f = bool(np.isfinite(Fc[act]).all())
     ok_j = bool(np.isfinite(J_chem[:, act][:, :, act]).all())
     if not (ok_f and ok_j):
-        return None, Fc, J_chem, False, False
+        return None, Fc, J_chem, False, False, None
     F = Fc + _numpy_transport_rhs(tr, Y_sn)
     F[tr.pinned] = 0.0
     _numpy_res_add_rhs(tr, res, Y_sn, Fc, F)
     if not np.isfinite(F).all():
-        return None, Fc, J_chem, False, False
-    return F, Fc, J_chem, True, False
+        return None, Fc, J_chem, False, False, None
+    Y_tan = None if program is None else _tangent_state(Y_sn, F, band)
+    if Y_tan is not None:
+        Fc_tan, J_chem = program.rhs_jac(Y_tan, constants, nodes)
+        if (not np.isfinite(Fc_tan).all()
+                or not np.isfinite(J_chem[:, act][:, :, act]).all()):
+            return None, Fc, J_chem, False, False, None
+    return F, Fc, J_chem, True, False, Y_tan
 
 
 def _numpy_book_species_fluxes(tr, h, s, Cbar, Fc_bar,
@@ -1092,7 +1121,7 @@ def _numpy_book_species_fluxes(tr, h, s, Cbar, Fc_bar,
 def _numpy_book_step(tr, res, h, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
                      program, constants, nodes, rate_theta, Y2, Y3,
                      top_flux, top_adv, bot_flux, bot_adv, nonlocal_out,
-                     rxn_amounts, rate_amounts, dz_accum):
+                     rxn_amounts, rate_amounts, dz_accum, *, Y_tan):
     """Book exact discrete conservation functionals for one accepted NumPy step."""
     w = B_VEC[0] * K0 + B_VEC[1] * K1 + B_VEC[2] * K2 + B_VEC[3] * K3
     Cbar = Y + _CBAR_K0 * K0 + _CBAR_K2 * K2 + w
@@ -1117,6 +1146,9 @@ def _numpy_book_step(tr, res, h, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
         dz_accum += dz
     if program is not None and rate_amounts.size > 0:
         R0, dRw = program.rates_jvp(Y, w, constants, nodes)
+        if Y_tan is not None:
+            # The ledger's rate and species derivatives use the same tangent state.
+            dRw = program.rates_jvp(Y_tan, w, constants, nodes)[1]
         R2 = np.asarray(program.rates(Y2, constants, nodes), dtype=np.float64)
         R3 = np.asarray(program.rates(Y3, constants, nodes), dtype=np.float64)
         Rbar = _B12 * R0 + B_VEC[2] * R2 + B_VEC[3] * R3 + dRw
@@ -1161,10 +1193,11 @@ def _numpy_stages(tr, res, solver, program, constants, nodes, h, Y, F0, stats_c)
     return (K0, K1, K2, K3, Y2, Y3, Fc2, Fc3), 0
 
 
-def _numpy_initial_step(tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls):
+def _numpy_initial_step(tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls,
+                        band):
     c[4] += 1
     c[5] += 1
-    F0, Fc0, J_chem, ok, ph_fail = _numpy_eval_jac(tr, res, program, constants, nodes, Y)
+    F0, Fc0, J_chem, ok, ph_fail, Y_tan = _numpy_eval_jac(tr, res, program, constants, nodes, Y, band)
     if not ok:
         c[8] += int(ph_fail)
         _raise_solver_error(err_cls, 'ph_root' if ph_fail else 'nonfinite', t0, dt)
@@ -1175,7 +1208,7 @@ def _numpy_initial_step(tr, res, program, constants, nodes, Y, dt, t0, ms, rtol,
         _raise_solver_error(err_cls, 'nonfinite', t0, dt)
     h_cap = min(dt, ms)
     h = h_cap if d1 == 0.0 else min(h_cap, max(1e-8 * dt, 0.1 / d1))
-    return F0, Fc0, J_chem, h
+    return F0, Fc0, J_chem, h, Y_tan
 
 
 def _numpy_trial_error(tr, active_mask, Y, stage_out, stage_rc, rtol, atol):
@@ -1198,14 +1231,14 @@ def _numpy_check_limits(step, is_final, t0, t, dt, attempts, max_attempts, err_c
         _raise_solver_error(err_cls, 'underflow', t0 + t, step, species=sp_name, node=node_idx)
 
 
-def _numpy_refresh_jac(tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls):
+def _numpy_refresh_jac(tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls, band):
     c[4] += 1
     c[5] += 1
-    F0, Fc0, J_chem, ok, ph_fail = _numpy_eval_jac(tr, res, program, constants, nodes, Y)
+    F0, Fc0, J_chem, ok, ph_fail, Y_tan = _numpy_eval_jac(tr, res, program, constants, nodes, Y, band)
     if not ok:
         c[8] += int(ph_fail)
         _raise_solver_error(err_cls, 'ph_root' if ph_fail else 'nonfinite', t0 + t, step)
-    return F0, Fc0, J_chem
+    return F0, Fc0, J_chem, Y_tan
 
 
 def _numpy_next_step(remaining, h, ms):
@@ -1262,8 +1295,9 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
     nodes = np.arange(tr.N)
     base_active = ~tr.pinned
     active_mask = ~res.pinned_eff
-    F0, Fc0, J_chem, h = _numpy_initial_step(
-        tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls)
+    band = _tangent_band(floor, atol)
+    F0, Fc0, J_chem, h, Y_tan = _numpy_initial_step(
+        tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls, band)
     t, min_step, max_step_taken = 0.0, math.inf, 0.0
     fresh_jac = prev_rejected = False
     consec_nonfinite = 0
@@ -1273,8 +1307,8 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
         step, is_final = _numpy_next_step(dt - t, h, ms)
         _numpy_check_limits(step, is_final, t0, t, dt, c[3], max_attempts, err_cls, last_viol)
         if fresh_jac:
-            F0, Fc0, J_chem = _numpy_refresh_jac(
-                tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls)
+            F0, Fc0, J_chem, Y_tan = _numpy_refresh_jac(
+                tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls, band)
             fresh_jac = False
         stage_out, stage_rc, Ynew, err = _numpy_eval_attempt(
             tr, res, solver, program, constants, nodes, step, Y, F0, J_chem,
@@ -1303,7 +1337,7 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
         K0, K1, K2, K3, Y2, Y3, Fc2, Fc3 = stage_out
         _numpy_book_step(
             tr, res, step, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
-            program, constants, nodes, rate_theta, Y2, Y3, *buffers)
+            program, constants, nodes, rate_theta, Y2, Y3, *buffers, Y_tan=Y_tan)
         c[0] += 1
         min_step, max_step_taken = min(min_step, step), max(max_step_taken, step)
         Y = Ynew

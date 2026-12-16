@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.32.1] - 2026-12-16
+
+### Fixed
+- The monolithic solver avoids repeated steps across the chemistry rate floor for slightly negative concentrations driven upward. The chemistry Jacobian and conservation ledger use the same tangent state.
+- The split `batched_stiff` solver rejects below-floor overshoots when reactions drive a slightly negative concentration upward. Genuine crossings still raise `NegativeConcentrationError`.
+
 ## [4.32.0] - 2026-12-15
 
 ### Added
