@@ -177,9 +177,9 @@ def _error_norm(y, stages, rtol, atol):
 
 
 @jit
-def _crosses_floor(y, trial, lower):
+def _crosses_floor(y, f, trial, lower):
     for i in range(len(y)):
-        if trial[i] < lower[i] and y[i] >= 0.0:
+        if trial[i] < lower[i] and (y[i] >= 0.0 or (y[i] >= lower[i] and f[i] > 0.0)):
             return True
     return False
 
@@ -247,7 +247,7 @@ def _node(y, p, pg, dt, rtol, atol, lower, limit, counters, failure, clock):
         valid = _attempt(y, p, pg, step, f, jacobian, original, sparse_lu, b,
                          matrix, pivots, stages, counters)
         norm = _error_norm(y, stages, rtol, atol) if valid else np.inf
-        if norm <= 1.0 and _crosses_floor(y, stages[4], lower):
+        if norm <= 1.0 and _crosses_floor(y, f, stages[4], lower):
             norm = _POSITIVITY_NORM
             counters[6] += 1
         factor = _clip(0.9 * max(norm, 1e-16) ** (-1.0 / 3), 0.2, 5.0)

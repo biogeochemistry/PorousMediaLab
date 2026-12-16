@@ -12,6 +12,7 @@ from porousmedialab import (
     reaction_backend,
     stretched_grid,
 )
+from porousmedialab._monolithic import _tangent_band, _tangent_state
 
 _HAS_NUMBA = reaction_backend.available()
 _BACKENDS = ['numpy', 'compiled'] if _HAS_NUMBA else ['numpy']
@@ -41,6 +42,68 @@ def _assert_step_closure(report, names, *, tol=1e-12):
         assert rel <= tol, f"species {name}: closure rel={rel:.3e} > {tol}"
         assert report.henry_amounts[name] == 0.0
         assert report.acid_base_amounts[name] == 0.0
+
+
+def _run_f1_band_opening(backend, alpha, opening):
+    dt = 1.0 / 365.0
+    col = Column(length=3.0, dx=0.1, tend=dt, dt=dt, streaming=True,
+                 ode_method='batched_stiff', coupling='monolithic', reaction_backend=backend,
+                 porosity=0.8, negative_policy='raise', negative_tol=1e-8, rtol=1e-4, atol=1e-10)
+    o2 = np.full(col.N, opening)
+    o2[0] = 0.05
+    col.add_species('O2', D=1.0, init_conc=o2, phase='aqueous', top=Fixed(0.05), bottom=NoFlux())
+    col.add_species('X', theta=1.0, init_conc=1.0, mobile=False)
+    col.add_species('P', theta=1.0, init_conc=0.0, mobile=False)
+    col.constants['k'] = 1.3e8
+    col.add_reaction('ox', 'O2 -> P', 'k * O2 * X', per='O2')
+    col.add_nonlocal_exchange('O2', alpha, c0='top')
+    report = col.step(dt)
+    return report, col.state['O2'].min()
+
+
+@pytest.mark.parametrize('backend', _BACKENDS)
+@pytest.mark.parametrize('alpha, opening', [(0.004, -1.6e-10), (0.008, -5e-11)])
+def test_f1_band_opening_kink_cycle(backend, alpha, opening):
+    report, o2_min = _run_f1_band_opening(backend, alpha, opening)
+    stats = report.monolithic_solver_stats
+    assert 0 < stats.attempts <= 40
+    assert stats.rejected_steps == 0
+    assert o2_min >= -1e-10
+    _assert_step_closure(report, ('O2', 'X', 'P'), tol=1e-13)
+
+    ox = report.rate_amounts['ox']
+    assert ox > 0.0
+    np.testing.assert_allclose([report.reaction_amounts['O2'], report.reaction_amounts['P']],
+                               [-ox, ox], rtol=1e-13, atol=0.0)
+    if backend == 'compiled':
+        reference, _ = _run_f1_band_opening('numpy', alpha, opening)
+        numpy_stats = reference.monolithic_solver_stats
+        assert (stats.attempts, stats.rejected_steps, stats.positivity_rejected) == (
+            numpy_stats.attempts, numpy_stats.rejected_steps, numpy_stats.positivity_rejected)
+
+
+@pytest.mark.parametrize('y_atol, rhs, floor, projected', [
+    pytest.param(-0.5, 1.0, -1e-8, True, id='band-upward'),
+    pytest.param(-1.0, 1.0, -1e-8, True, id='at-lower-edge'),
+    pytest.param(-0.5, 0.0, -1e-8, False, id='band-stationary'),
+    pytest.param(-0.5, -1.0, -1e-8, False, id='band-downward'),
+    pytest.param(-2.0, 1.0, -1e-8, False, id='above-floor-below-band'),
+    pytest.param(-1e-3, 1.0, -1e-8, False, id='at-upper-edge'),
+    pytest.param(-1e-4, 1.0, -1e-8, False, id='round-off'),
+    pytest.param(0.0, 1.0, -1e-8, False, id='zero'),
+    pytest.param(0.5, 1.0, -1e-8, False, id='positive'),
+    pytest.param(-0.5, 1.0, -np.inf, False, id='unguarded'),
+])
+def test_tangent_state_band(y_atol, rhs, floor, projected):
+    atol = np.array([1e-10])
+    y = (y_atol * atol)[:, None]
+    original = y.copy()
+    tangent = _tangent_state(y, np.array([[rhs]]), _tangent_band(np.array([floor]), atol))
+    if projected:
+        np.testing.assert_array_equal(tangent, [[0.0]])
+    else:
+        assert tangent is None
+    np.testing.assert_array_equal(y, original)
 
 
 @pytest.mark.parametrize('backend', _BACKENDS)
