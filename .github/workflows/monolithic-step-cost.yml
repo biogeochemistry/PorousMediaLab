@@ -1,0 +1,93 @@
+name: Vansjo monolithic step cost
+
+on:
+  push:
+    branches: [bench/monolithic-step-cost]
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: vansjo-monolithic-step-cost
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BENCHMARK: benchmarks/benchmark_monolithic_step_cost.py
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Resolve benchmark refs
+        id: refs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          mode="$(python "$BENCHMARK" --mode)"
+          echo "Mode: $mode"
+          if [[ "$mode" == verdict ]]; then
+            parent="$(git rev-parse HEAD^)"
+            if [[ "$GITHUB_RUN_ATTEMPT" != 1 || "$parent" != "$PUSH_BEFORE" ]] ||
+               ! git grep -q '^MODE = "pilot"$' "$parent" -- "$BENCHMARK" ||
+               ! git diff --quiet "$parent" HEAD -- . ":(exclude)$BENCHMARK" ||
+               ! git show "$parent:$BENCHMARK" | sed 's/^MODE = "pilot"$/MODE = "verdict"/' | cmp -s - "$BENCHMARK"; then
+              echo "A verdict requires a separate, mode-only push on top of the pilot commit."
+              exit 1
+            fi
+            pilot="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs" --method GET \
+              -f branch="$GITHUB_REF_NAME" -f event=push -f head_sha="$parent" \
+              --jq '.workflow_runs[] | select((.path | split("@")[0]) == ".github/workflows/monolithic-step-cost.yml" and .run_attempt == 1 and .conclusion == "success") | .conclusion')"
+            if [[ "$pilot" != success ]]; then
+              echo "The parent pilot must pass before any head timing."
+              exit 1
+            fi
+          fi
+          base="$(python "$BENCHMARK" --ref base)"
+          target="$(python "$BENCHMARK" --ref target)"
+          printf 'base=%s\ntarget=%s\n' "$base" "$target" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.refs.outputs.base }}
+          path: base
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.refs.outputs.target }}
+          path: target
+          persist-credentials: false
+
+      - uses: snok/install-poetry@v1
+        with:
+          version: 2.5.1
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+
+      - name: Install locked benchmark dependencies
+        run: poetry install --no-interaction --only main --no-root -E fast
+
+      - name: Check verdict calculations
+        run: poetry run python "$BENCHMARK" --self-test
+
+      - name: Compare Vansjo steps
+        run: poetry run python "$BENCHMARK" --compare base target "${RUNNER_TEMP}/vansjo-results"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: vansjo-step-cost
+          path: ${{ runner.temp }}/vansjo-results/blocks.json
+          if-no-files-found: ignore
