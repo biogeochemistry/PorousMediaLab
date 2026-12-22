@@ -15,7 +15,7 @@ concurrency:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     env:
       BENCHMARK: benchmarks/benchmark_monolithic_step_cost.py
 

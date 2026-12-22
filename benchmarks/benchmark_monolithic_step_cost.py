@@ -1,12 +1,13 @@
 """Paired step-cost comparison on the public Vansjo stress fixture."""
 
 import argparse
+from contextlib import redirect_stderr
 import hashlib
+import io
 import json
 import math
 import os
 from pathlib import Path
-import re
 import statistics
 import struct
 import subprocess
@@ -118,6 +119,48 @@ def worker(checkout, top, warm):
                 recompiles=recompiles, jit_events=len(compilation.buffer))
 
 
+def exception_fields(exc):
+    frame = exc.__traceback__
+    while frame.tb_next is not None:
+        frame = frame.tb_next
+    return {
+        "class": type(exc).__name__,
+        "file": Path(frame.tb_frame.f_code.co_filename).name,
+        "line": frame.tb_lineno,
+    }
+
+
+def worker_result(result):
+    try:
+        sample = json.loads(result.stdout.splitlines()[-1])
+    except (IndexError, json.JSONDecodeError):
+        sample = None
+    if result.returncode:
+        error = f"worker exit {result.returncode}"
+    elif isinstance(sample, dict) and {
+        "step_ns", "work", "end_states", "recompiles", "jit_events",
+    } <= sample.keys():
+        return sample
+    else:
+        error = "missing worker data"
+
+    fields = sample.get("failure") if isinstance(sample, dict) else None
+    fields = fields if isinstance(fields, dict) else {}
+    exception = fields.get("class", "")
+    filename = fields.get("file", "")
+    line = fields.get("line", 0)
+    if not (isinstance(exception, str) and exception.isascii() and exception.isidentifier()):
+        exception = "unknown"
+    if not (isinstance(filename, str) and filename.endswith(".py")
+            and filename[:-3].isascii() and filename[:-3].isidentifier()):
+        filename = "unknown"
+    if type(line) is not int or line < 1:
+        line = 0
+    print(f"worker failure | class={exception} exit={result.returncode} file={filename} line={line}",
+          file=sys.stderr, flush=True)
+    return {"error": error}
+
+
 def run_worker(checkout, cache, top, *, warm=False):
     env = {
         **os.environ, **THREAD_ENV, "NUMBA_CACHE_DIR": str(cache),
@@ -126,21 +169,10 @@ def run_worker(checkout, cache, top, *, warm=False):
     result = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "--worker",
          str(checkout), top, "warm" if warm else "measure"],
-        cwd=checkout, env=env, capture_output=True, text=True, check=False,
+        cwd=checkout, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, check=False,
     )
-    if result.returncode:
-        sample = {"error": f"worker exit {result.returncode}"}
-    else:
-        try:
-            sample = json.loads(result.stdout.splitlines()[-1])
-        except (IndexError, json.JSONDecodeError):
-            sample = {"error": "missing worker data"}
-    if "error" in sample:
-        # Worker diagnostics go to the public job log. Strip absolute paths.
-        for line in result.stderr.splitlines()[-8:]:
-            line = re.sub(r"""(?<![\w./])/[^\s"'<>:]+""", "<path>", line)
-            print(f"worker stderr | {line}", file=sys.stderr, flush=True)
-    return sample
+    return worker_result(result)
 
 
 def upper_bound(log_ratios):
@@ -230,6 +262,34 @@ def self_test():
     if (actual, detail) != ("PASS", "target/base upper 95% bound=1.028951343"):
         raise AssertionError(f"variable block ratios: expected PASS at 1.028951343, got {actual} ({detail})")
     print(f"variable block ratios: {actual} ({detail})")
+    check_worker_failures()
+
+
+def check_worker_failures():
+    filename = "/example/quoted folder/solver.py"
+    host = "worker-host.example"
+    private_text = f'File "{filename}" on {host}'
+    try:
+        exec(compile("raise RuntimeError(secret)", filename, "exec"), {"secret": private_text})
+    except RuntimeError as exc:
+        encoded = json.dumps({"failure": exception_fields(exc)})
+
+    cases = (
+        (1, private_text + "\n" + encoded, "worker exit 1",
+         "worker failure | class=RuntimeError exit=1 file=solver.py line=1\n"),
+        (0, private_text, "missing worker data",
+         "worker failure | class=unknown exit=0 file=unknown line=0\n"),
+    )
+    for code, stdout, error, expected in cases:
+        result = subprocess.CompletedProcess([], code, stdout, private_text)
+        log = io.StringIO()
+        with redirect_stderr(log):
+            sample = worker_result(result)
+        if sample != {"error": error} or log.getvalue() != expected:
+            raise AssertionError(f"{error}: expected fixed diagnostic fields only")
+        if any(secret in log.getvalue() + encoded for secret in (filename, host)):
+            raise AssertionError(f"{error}: leaked a path or hostname")
+        print(f"{error}: fixed-field diagnostic PASS")
 
 
 def resolved_sha(checkout):
@@ -316,7 +376,11 @@ def main():
         return compare(*args.compare)
     else:
         checkout, top, phase = args.worker
-        print(json.dumps(worker(Path(checkout), top, phase == "warm")))
+        try:
+            print(json.dumps(worker(Path(checkout), top, phase == "warm")))
+        except Exception as exc:
+            print(json.dumps({"failure": exception_fields(exc)}))
+            return 1
     return 0
 
 
