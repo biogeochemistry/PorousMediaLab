@@ -18,7 +18,7 @@ import time
 BASE_SHA = "44d94f73e66f403ff420cd8a1d8832c1273c5186"
 HEAD_SHA = "54ae84c74419438e61a1b2b2d7f1ca1fc2758f6e"
 # Switch to verdict in a separate, mode-only commit after the pilot passes.
-MODE = "pilot"
+MODE = "verdict"
 BLOCKS = 12
 CHAINS = 20
 STEPS = 10
