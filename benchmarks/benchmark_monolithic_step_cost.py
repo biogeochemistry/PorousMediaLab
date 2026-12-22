@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import statistics
 import struct
 import subprocess
@@ -22,6 +23,11 @@ CHAINS = 20
 STEPS = 10
 LIMIT = 1.03
 TOPS = ("fixed", "reservoir")
+WORK_COUNTERS = (
+    "attempts", "accepted_steps", "rejected_steps", "positivity_rejected",
+    "newton_iterations", "rhs_evals", "jac_evals", "lu_factorizations",
+    "linear_solves", "ph_root_failures",
+)
 ORDERS = (("base", "target", "target", "base"), ("target", "base", "base", "target"))
 THREAD_ENV = dict.fromkeys((
     "BLIS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS", "NUMEXPR_MAX_THREADS",
@@ -88,12 +94,12 @@ def worker(checkout, top, warm):
 
     total_ns = 0
     recompiles = 0
-    attempts = []
+    work = []
     end_states = []
     with event.install_recorder("numba:compile") as compilation:
         for _ in range(1 if warm else CHAINS):
             column, dt = build_case(top)
-            chain_attempts = []
+            chain_work = []
             for step in range(STEPS):
                 if warm or step == 0:
                     report = column.step(dt)
@@ -105,10 +111,10 @@ def worker(checkout, top, warm):
                 if stats.backend != "compiled":
                     raise RuntimeError("The benchmark requires the compiled backend")
                 recompiles += stats.recompiles
-                chain_attempts.append(stats.attempts)
-            attempts.append(chain_attempts)
+                chain_work.append({name: getattr(stats, name) for name in WORK_COUNTERS})
+            work.append(chain_work)
             end_states.append(end_state(column))
-    return dict(step_ns=total_ns, attempts=attempts, end_states=end_states,
+    return dict(step_ns=total_ns, work=work, end_states=end_states,
                 recompiles=recompiles, jit_events=len(compilation.buffer))
 
 
@@ -123,11 +129,18 @@ def run_worker(checkout, cache, top, *, warm=False):
         cwd=checkout, env=env, capture_output=True, text=True, check=False,
     )
     if result.returncode:
-        return {"error": f"worker exit {result.returncode}"}
-    try:
-        return json.loads(result.stdout.splitlines()[-1])
-    except (IndexError, json.JSONDecodeError):
-        return {"error": "missing worker data"}
+        sample = {"error": f"worker exit {result.returncode}"}
+    else:
+        try:
+            sample = json.loads(result.stdout.splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            sample = {"error": "missing worker data"}
+    if "error" in sample:
+        # Worker diagnostics go to the public job log. Strip absolute paths.
+        for line in result.stderr.splitlines()[-8:]:
+            line = re.sub(r"""(?<![\w./])/[^\s"'<>:]+""", "<path>", line)
+            print(f"worker stderr | {line}", file=sys.stderr, flush=True)
+    return sample
 
 
 def upper_bound(log_ratios):
@@ -148,8 +161,8 @@ def assess(blocks, mode):
                 return "INVALID", sample["error"]
             if sample["recompiles"] or sample["jit_events"]:
                 return "INVALID", "compilation after cache warmup"
-            if sample["attempts"] != reference["attempts"]:
-                return "INVALID", "attempts differ"
+            if sample["work"] != reference["work"]:
+                return "INVALID", "per-step solver work differs"
             if sample["end_states"] != reference["end_states"]:
                 return "INVALID", "end states differ"
             if sample["step_ns"] <= 0:
@@ -170,36 +183,53 @@ def assess(blocks, mode):
 
 
 def self_test():
-    def blocks(target_ns, *, mismatch=False, recompile=False):
+    work = dict.fromkeys(WORK_COUNTERS, 0)
+    work.update(attempts=3, accepted_steps=2, rejected_steps=1, rhs_evals=9,
+                jac_evals=3, lu_factorizations=3, linear_solves=9)
+
+    def blocks(target_ns, *, work_changes=None, recompile=False):
+        target_work = {**work, **(work_changes or {})}
         return [
             [
-                dict(side=side, step_ns=100 if side == "base" else target_ns,
-                     attempts=[[2 if mismatch and side == "target" else 1]],
+                dict(side=side, step_ns=1000 if side == "base" else target,
+                     work=[[work, work if side == "base" else target_work]],
                      end_states=["same"], recompiles=0,
                      jit_events=int(recompile and side == "target"))
                 for side in ORDERS[index % 2]
             ]
-            for index in range(BLOCKS)
+            for index, target in enumerate(target_ns)
         ]
 
     cases = (
-        ("no slowdown", 100, False, False, "verdict", "PASS"),
-        ("5% slowdown", 105, False, False, "verdict", "NOT PASSED"),
-        ("mismatched attempts", 100, True, False, "verdict", "INVALID"),
-        ("compilation", 100, False, True, "verdict", "INVALID"),
-        ("balanced pilot", 100, False, False, "pilot", "PASS"),
-        ("pilot reverse bound", 95, False, False, "pilot", "INVALID"),
+        ("no slowdown", blocks([1000] * BLOCKS), "verdict", "PASS"),
+        ("5% slowdown", blocks([1050] * BLOCKS), "verdict", "NOT PASSED"),
+        ("mismatched attempts", blocks([1000] * BLOCKS, work_changes={"attempts": 4}),
+         "verdict", "INVALID"),
+        ("same attempts, different accepted and rejected steps",
+         blocks([1000] * BLOCKS, work_changes={"accepted_steps": 1, "rejected_steps": 2}),
+         "verdict", "INVALID"),
+        ("compilation", blocks([1000] * BLOCKS, recompile=True), "verdict", "INVALID"),
+        ("balanced pilot", blocks([1000] * BLOCKS), "pilot", "PASS"),
+        ("pilot reverse bound", blocks([950] * BLOCKS), "pilot", "INVALID"),
     )
-    for name, target_ns, mismatch, recompile, mode, expected in cases:
-        actual, _ = assess(blocks(target_ns, mismatch=mismatch, recompile=recompile), mode)
+    for name, samples, mode, expected in cases:
+        actual, _ = assess(samples, mode)
         if actual != expected:
             raise AssertionError(f"{name}: expected {expected}, got {actual}")
         print(f"{name}: {actual}")
-    # Nonzero variance exercises the one-sided t margin and the sample SD.
-    ratios = [math.log(1.02), math.log(0.98)] * (BLOCKS // 2)
-    if not math.isclose(upper_bound(ratios), 1.0106877070, rel_tol=1e-8):
-        raise AssertionError("incorrect t upper bound for a variable sample")
-    print("nonzero sample variance: PASS")
+    for counter in ("rejected_steps", "rhs_evals", "jac_evals", "lu_factorizations", "linear_solves"):
+        samples = blocks([1000] * BLOCKS, work_changes={counter: work[counter] + 1})
+        actual, detail = assess(samples, "verdict")
+        if (actual, detail) != ("INVALID", "per-step solver work differs"):
+            raise AssertionError(f"{counter}: unequal work was not rejected")
+        print(f"same attempts, different {counter}: {actual}")
+
+    # Log ratios give an upper bound of 1.028951343. Using ratio - 1
+    # (1.030636486) or a two-sided quantile (1.036349494) flips the verdict.
+    actual, detail = assess(blocks([940, 1057] * (BLOCKS // 2)), "verdict")
+    if (actual, detail) != ("PASS", "target/base upper 95% bound=1.028951343"):
+        raise AssertionError(f"variable block ratios: expected PASS at 1.028951343, got {actual} ({detail})")
+    print(f"variable block ratios: {actual} ({detail})")
 
 
 def resolved_sha(checkout):
@@ -286,11 +316,7 @@ def main():
         return compare(*args.compare)
     else:
         checkout, top, phase = args.worker
-        try:
-            print(json.dumps(worker(Path(checkout), top, phase == "warm")))
-        except Exception as exc:
-            # Do not publish exception messages or tracebacks from a worker.
-            print(json.dumps({"error": type(exc).__name__}))
+        print(json.dumps(worker(Path(checkout), top, phase == "warm")))
     return 0
 
 
