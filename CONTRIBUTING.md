@@ -11,7 +11,7 @@ Areas where contributions are especially helpful:
 
 ## Development setup (Poetry)
 
-1. Install Python 3.10 or higher.
+1. Install Python 3.11 or higher.
 2. Install [Poetry 2.x](https://python-poetry.org/docs/#installation).
 3. Clone the repository and install dependencies:
 
@@ -26,7 +26,7 @@ Optional extras and dependency groups:
 ```bash
 poetry install -E fast            # Optional Numba compiled reaction backend
 poetry install -E export          # Optional xarray export support
-poetry install --with notebooks   # Jupyter, to open notebooks downloaded from the gallery
+poetry install --with notebooks   # Jupyter (Python 3.11.5 or later)
 ```
 
 To activate the Poetry virtual environment in your shell:
@@ -72,10 +72,10 @@ MPLBACKEND=Agg poetry run python docs/scripts/readme_figures.py
 
 ## Building the documentation
 
-The site needs Python 3.12 or newer and its own virtual environment:
+The site needs Python 3.13 or newer and its own virtual environment:
 
 ```bash
-python3.12 -m venv .venv-docs
+python3.13 -m venv .venv-docs
 .venv-docs/bin/pip install -e ".[export]" -r docs/requirements.txt
 make docs PYTHON=.venv-docs/bin/python                         # gallery in quick mode
 make docs PYTHON=.venv-docs/bin/python PML_EXAMPLE_MODE=full   # as published

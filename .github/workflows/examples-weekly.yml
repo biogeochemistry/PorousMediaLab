@@ -28,10 +28,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.13
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.13"
 
       - name: Install package and docs dependencies
         run: pip install -e ".[${{ matrix.extras }}]" -r docs/requirements.txt

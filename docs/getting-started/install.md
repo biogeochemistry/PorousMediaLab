@@ -1,6 +1,6 @@
 # Installation
 
-PorousMediaLab supports Python 3.10 to 3.13.
+PorousMediaLab supports Python 3.11 to 3.13.
 
 | Install target | Command | Includes |
 | --- | --- | --- |
@@ -8,7 +8,7 @@ PorousMediaLab supports Python 3.10 to 3.13.
 | Compiled reactions | `pip install "porousmedialab[fast]"` | Optional Numba backend for `batched_stiff` and monolithic runs |
 | Scientific export | `pip install "porousmedialab[export]"` | Optional `xarray` support for `to_xarray()` |
 | Both extras | `pip install "porousmedialab[fast,export]"` | Numba compiled reactions and `xarray` export |
-| Development | `poetry install --with notebooks` | Test suite, coverage, and Jupyter notebooks |
+| Development | `poetry install --with notebooks` | Test suite, coverage, and Jupyter notebooks (Python 3.11.5 or later) |
 
 ## Verifying an installation
 
