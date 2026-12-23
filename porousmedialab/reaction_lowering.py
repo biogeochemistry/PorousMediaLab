@@ -54,6 +54,7 @@ class Lowering:
     float_required: frozenset
     bool_required: frozenset
     stage_plan: _ros3_sparse.Symbolic | None = None
+    crossings: bool = False
 
     def params(self, constants, size):
         """Pack all nodes' live values and guard flags in species-major order."""
@@ -452,18 +453,21 @@ class _Source:
                 f'        J[{r}, {c}] = _where({self.ref(m)}, _guard(J[{r}, {c}], {self.guards[p]}), 0.0)')
         return lines
 
-    def _lazy_guard_lines(self, roots, entries, guard_lines, checked, hoist_used):
+    def _lazy_guard_lines(self, roots, entries, guard_lines, checked, hoist_used, extra=()):
         guarded_f = [(i, root) for i, root in enumerate(roots) if root in self.guards]
         guarded_j = [(r, c, m, p) for r, c, m, p in (entries or ()) if p in self.guards]
-        if not (guarded_f or guarded_j):
+        guarded_extra = [(target, node) for target, node in extra if node in self.guards]
+        if not (guarded_f or guarded_j or guarded_extra):
             return []
-        tests = self._guard_tests(guarded_f, guarded_j, checked, hoist_used)
+        tests = self._guard_tests(guarded_f + guarded_extra, guarded_j, checked, hoist_used)
         if not tests:
             return []
         lines = ['    _ok = True']
         for start in range(0, len(tests), 12):
             lines.append('    _ok = _ok & ' + ' & '.join(tests[start:start + 12]))
         lines.extend(self._lazy_guard_body(guarded_f, guarded_j, guard_lines))
+        lines.extend(f'        {target} = _guard({target}, {self.guards[node]})'
+                     for target, node in guarded_extra)
         return lines
 
     def root(self, index):
@@ -475,18 +479,28 @@ class _Source:
         extra = () if ph_root is None else (ph_root,)
         return ir._reachable(self.nodes, (*roots, *jac_roots, *extra))
 
-    def kernel(self, roots, entries=(), ph_root=None):
+    def kernel(self, roots, entries=(), ph_root=None, crossings=()):
         with_jacobian = entries is not None
         name = '_rhs_jac(y, p, pg, f, J)' if with_jacobian else '_rhs(y, p, pg, f)'
-        reachable = self._kernel_reachable(roots, entries, ph_root)
+        crossing_outputs = []
+        if crossings:
+            name = '_rhs_jac_crossings(y, p, pg, f, J, g, G, D)'
+            for rate, (arg, gradient, feeds) in enumerate(crossings):
+                crossing_outputs.append((f'g[{rate}]', arg))
+                crossing_outputs.extend((f'G[{rate}, {col}]', node) for col, node in gradient)
+                crossing_outputs.extend((f'D[{row}, {rate}]', node) for row, node in feeds)
+        reachable = self._kernel_reachable((*roots, *(node for _, node in crossing_outputs)), entries, ph_root)
         val_lines, guard_lines, checked, hoist_used = self._body_split(reachable)
         lines = [f'def {name}:', *val_lines]
         value_of = self.ref if self._dedup else self.root
         lines.extend(f'    f[{i}] = {value_of(root)}' for i, root in enumerate(roots))
         if with_jacobian:
             lines.extend(self.jacobian(entries, value_of))
+        if crossings:
+            lines.extend(('    G[:, :] = 0.0', '    D[:, :] = 0.0'))
+            lines.extend(f'    {target} = {value_of(node)}' for target, node in crossing_outputs)
         if self._dedup:
-            lines.extend(self._lazy_guard_lines(roots, entries, guard_lines, checked, hoist_used))
+            lines.extend(self._lazy_guard_lines(roots, entries, guard_lines, checked, hoist_used, crossing_outputs))
         if ph_root is not None:
             lines.extend(_poison_lines(ph_root, with_jacobian))
         if len(lines) == 1:
@@ -603,6 +617,11 @@ def lower(program, species=None, *, include_rates=False):
     variant, entries = _variant_nodes(nodes), _jacobian_entries(graph)
     rate_entries = _rate_jacobian_entries(graph) if include_rates else None
     located = _located_roots(graph, entries, rate_entries)
+    crossings = () if include_rates else graph.crossings
+    for rate, (arg, gradient, feeds) in enumerate(crossings):
+        label = f'clamp[{rate}]'
+        located.append((label, arg))
+        located.extend((label, value) for _, value in (*gradient, *feeds))
     roots = [root for _, root in located]
     reachable = ir._reachable(nodes, roots)
     # Large scalar integers inside a hoisted expression keep Python semantics.
@@ -617,7 +636,8 @@ def lower(program, species=None, *, include_rates=False):
     ph_params = _ph_params(graph)
     float_required = _float_requirements(nodes, variant, reachable, frontier, integer_nodes, ph_params)
     stage_plan = _sparse_topology(len(rhs), entries)
-    return Lowering(key, source, frontier, hoist, names, nodes, float_required, bool_required, stage_plan)
+    return Lowering(key, source, frontier, hoist, names, nodes, float_required, bool_required, stage_plan,
+                    bool(crossings))
 
 
 def _ph_params(graph):
@@ -640,6 +660,9 @@ def _kernel_source(graph, emitter, entries, *, rate_entries=None):
             emitter.kernel(graph.dcdt, None, ph_root),
             emitter.kernel(graph.dcdt, entries, ph_root),
         ]
+        if graph.crossings:
+            parts.extend((emitter.kernel(graph.dcdt, entries, ph_root, graph.crossings),
+                          f'_CROSSINGS = {len(graph.crossings)}'))
     source = '\n\n'.join(parts) + '\n'
     if ph_root is not None:
         source += '\n' + _implicit_ph.scalar_source(graph.nodes[ph_root][2]) + '\n'

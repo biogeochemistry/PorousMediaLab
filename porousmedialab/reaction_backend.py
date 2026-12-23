@@ -273,6 +273,12 @@ def _selected_source(lowering):
     mode = _STAGE_LU
     plan = lowering.stage_plan
     enabled = plan is not None and (mode == 'sparse' or (mode == 'auto' and _ros3_sparse.select(plan)))
+    if lowering.crossings:
+        driver = _ros3_numba.crossing_driver()
+        if enabled:
+            return _compose_source(driver, _ros3_numba.CROSSING_SPARSE_SOURCE,
+                                   _ros3_numba.SPARSE_SOURCE, _sparse_source(plan))
+        return _compose_source(driver, _ros3_numba.CROSSING_DENSE_SOURCE, _ros3_numba.DENSE_ROUTE_SOURCE)
     if not enabled:
         return _compose_source(_ros3_numba.SOURCE, _ros3_numba.DENSE_ROUTE_SOURCE)
     return _compose_source(_ros3_numba.SOURCE, _ros3_numba.SPARSE_SOURCE, _sparse_source(plan))
@@ -489,7 +495,7 @@ def _raise_failure(failures, clocks, dt):
 
 
 def _accumulate(work, counts):
-    rhs, jac, lu, tries, accepted, rejected, positivity = map(int, counts.sum(axis=0))
+    rhs, jac, lu, tries, accepted, rejected, positivity, unresolved = map(int, counts.sum(axis=0))
     work.rhs_calls += rhs
     work.rhs_node_evals += rhs
     work.jac_calls += jac
@@ -499,6 +505,7 @@ def _accumulate(work, counts):
     work.node_accepted += accepted
     work.node_rejected += rejected
     work.node_positivity_rejected += positivity
+    work.node_crossing_unresolved += unresolved
     work.max_node_attempts = int(counts[:, 3].max(initial=0))
 
 
@@ -565,7 +572,7 @@ def integrate(model, program, Y0, constants, counts):
     threads = model.reaction_threads
     run = _dispatcher(numba, lowering, threads > 1)
     lower = model._positivity_floor(Y)
-    work = np.zeros((size, 7), dtype=np.int64)
+    work = np.zeros((size, 8), dtype=np.int64)
     failures = np.zeros((size, 5), dtype=np.int64)
     clocks = np.zeros((size, 2))
     args = (Y, dt, params, guards, float(model.rtol), model._reaction_atol(), lower,

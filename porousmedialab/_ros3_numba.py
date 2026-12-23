@@ -330,3 +330,163 @@ _SPARSE_FACTORS = 1
 def _attempt(y, p, pg, step, f, jacobian, original, lu, b, matrix, pivots, stages, counters):
     return _stages(y, p, pg, step, f, jacobian, matrix, pivots, stages, counters)
 """
+
+# These helpers and the checked driver edits are used only for crossing models.
+CROSSING_SOURCE = r"""
+
+_CROSSING_LIMIT = 24
+_CROSSING_MIN_FACTOR = 1e-4
+_CROSSING_MAX_FACTOR = 0.2
+_CROSSING_TAKEOVER = 2.0
+_CROSSING_END = 1.0 / _GAMMA - 1.0
+
+
+@jit
+def _linear_rates(g, G, change, rates):
+    falls = False
+    for r in range(len(g)):
+        delta = 0.0
+        for j in range(len(change)):
+            delta += G[r, j] * change[j]
+        rates[r] = g[r] + delta
+        falls |= g[r] > 0.0 and rates[r] <= (1.0 - _GAMMA) * g[r]
+    return falls
+
+
+@jit
+def _reverse_norm(y, trial, h, g, D, rates, rtol, atol):
+    worst = 0.0
+    for i in range(len(y)):
+        reverse = 0.0
+        for r in range(len(g)):
+            if g[r] > 0.0 and rates[r] < 0.0:
+                reverse += abs(D[i, r]) * -rates[r]
+        scale = atol[i] + rtol * max(abs(y[i]), abs(trial[i]))
+        worst = max(worst, h * reverse / scale)
+    return worst
+
+
+@jit
+def _switch(g, linear):
+    if g > 0.0 and linear < 0.0:
+        return -1.0
+    if g <= 0.0 and linear > 0.0:
+        return 1.0
+    return 0.0
+
+
+@jit
+def _switched_norm(y, trial, h, J, matrix, pivots, b, g, G, D, rates, rtol, atol):
+    for i in range(len(y)):
+        b[i] = 0.0
+        matrix[i, :] = 0.0
+        for r in range(len(g)):
+            switch = _switch(g[r], rates[r])
+            if switch == 0.0:
+                continue
+            feed = D[i, r] * switch
+            b[i] += feed * rates[r]
+            for j in range(len(y)):
+                matrix[i, j] += feed * G[r, j]
+        b[i] *= h
+        for j in range(len(y)):
+            matrix[i, j] = (1.0 if i == j else 0.0) - (_GAMMA * h) * (J[i, j] + matrix[i, j])
+    if not _lu(matrix, pivots) or not _solve(matrix, pivots, b):
+        return np.nan
+    norm = 0.0
+    for i in range(len(y)):
+        scale = atol[i] + rtol * max(abs(y[i]), abs(trial[i]))
+        norm = max(norm, abs(b[i]) / scale)
+    return norm
+
+
+@jit
+def _crossing_norm(y, h, stages, J, original, lu, b, matrix, pivots, late, rates, watch,
+                   rtol, atol, counters):
+    g, G, D = watch
+    k1, trial = stages[0], stages[4]
+    if not _linear_rates(g, G, k1, rates):
+        return 0.0
+    worst = _reverse_norm(y, trial, h, g, D, rates, rtol, atol)
+    if _late_solve(k1, late, original, lu, matrix, pivots):
+        for i in range(len(y)):
+            late[i] = k1[i] + _CROSSING_END * late[i]
+        _linear_rates(g, G, late, rates)
+        norm = _reverse_norm(y, trial, h, g, D, rates, rtol, atol)
+        if norm > worst:
+            worst = norm
+        else:
+            _linear_rates(g, G, k1, rates)
+    if worst <= 1.0:
+        return worst
+    for r in range(len(g)):
+        if _switch(g[r], rates[r]) > 0.0:
+            counters[2] += 1
+            adjusted = _switched_norm(y, trial, h, J, matrix, pivots, b, g, G, D, rates, rtol, atol)
+            if not np.isfinite(adjusted):
+                return worst
+            return adjusted if adjusted > _CROSSING_TAKEOVER else 0.0
+    return worst
+"""
+
+
+CROSSING_DENSE_SOURCE = r"""
+
+@jit
+def _late_solve(k1, late, original, lu, matrix, pivots):
+    late[:] = k1
+    return _solve(matrix, pivots, late)
+"""
+
+
+CROSSING_SPARSE_SOURCE = r"""
+
+@jit
+def _late_solve(k1, late, original, lu, matrix, pivots):
+    # The dense fallback overwrites the marker set before _attempt.
+    if pivots[0] >= 0:
+        late[:] = k1
+        return _solve(matrix, pivots, late)
+    tiny = np.inf
+    for value in original:
+        tiny = _min_nonzero(tiny, abs(value))
+    return _sparse_solve(lu, original, k1, late, tiny)
+"""
+
+
+_CROSSING_EDITS = (
+    ('def _refresh(y, p, pg, f, jacobian, counters, failure):\n    _rhs_jac(y, p, pg, f, jacobian)\n',
+     'def _refresh(y, p, pg, f, jacobian, watch, counters, failure):\n'
+     '    g, G, D = watch\n'
+     '    _rhs_jac_crossings(y, p, pg, f, jacobian, g, G, D)\n'),
+    ('            reason = _refresh(y, p, pg, f, jacobian, counters, failure)\n',
+     '            reason = _refresh(y, p, pg, f, jacobian, watch, counters, failure)\n'),
+    ('    t, h, tries, fresh = 0.0, dt, 0, True\n',
+     '    late, rates = np.empty(size), np.empty(_CROSSINGS)\n'
+     '    watch = np.empty(_CROSSINGS), np.empty((_CROSSINGS, size)), np.empty((size, _CROSSINGS))\n'
+     '    crossed = 0\n'
+     '    t, h, tries, fresh = 0.0, dt, 0, True\n'),
+    ('        valid = _attempt(', '        pivots[0] = -1\n        valid = _attempt('),
+    ('        tries += 1\n',
+     '        if norm <= 1.0:\n'
+     '            reverse = _crossing_norm(y, step, stages, jacobian, original, sparse_lu, b, matrix, pivots,\n'
+     '                                     late, rates, watch, rtol, atol, counters)\n'
+     '            if reverse > 1.0:\n'
+     '                shrink = _clip(0.9 / reverse, _CROSSING_MIN_FACTOR, _CROSSING_MAX_FACTOR)\n'
+     '                if crossed < _CROSSING_LIMIT and t + step * shrink > t:\n'
+     '                    norm, factor = reverse, shrink\n'
+     '                    crossed += 1\n'
+     '                else:\n'
+     '                    counters[7] += 1\n'
+     '        tries += 1\n'),
+)
+
+
+def crossing_driver():
+    """Add crossing control to the existing driver after the acceptance tests."""
+    source = SOURCE
+    for anchor, replacement in _CROSSING_EDITS:
+        if source.count(anchor) != 1:
+            raise RuntimeError(f'ROS3 crossing driver expected one occurrence of {anchor!r}')
+        source = source.replace(anchor, replacement)
+    return source + CROSSING_SOURCE

@@ -674,13 +674,8 @@ def test_t14_clip_models_program_source_unchanged(monkeypatch, name):
     assert prog_on.source == prog_off.source
 
 
-# T15: Route (ii) S3b documented limitation
+# T15: Route (ii) S3b crossing control
 @pytest.mark.parametrize('backend', BACKENDS)
-@pytest.mark.xfail(
-    strict=True,
-    reason='#155 (route (ii): step starts at g > 0 with reactant below atol and crosses kink inside one step; '
-           'documented limitation)',
-)
 def test_t15_route_ii_sub_atol_kink_crossing(backend):
     _require_backend(backend)
     b = _s1_batch('batched_stiff', backend, 'clip', a0=1e-12, p0=1e-14)
