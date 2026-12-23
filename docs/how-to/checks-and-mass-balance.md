@@ -53,6 +53,7 @@ Set `negative_policy` on `Batch` or `Column`, and override per species via `add_
 - Explicit `negative_tol >= 0`: fixed absolute threshold in concentration units (`0.0` rejects any finite negative value).
 - On adaptive solvers, `'raise'` species enter regular rate positions as $\max(C, 0)$ and keep the $10^{-16}$ floor only inside singular positions (`log`, `log10`, `sqrt`, denominators, non-regular power bases, comparisons).
 - On `batched_stiff` ROS3 (both backends), `'raise'` species with positive tolerance reject trial steps crossing from $y \ge 0$ below $-\text{tol}$ and retry at $0.45 h$, counted in `reaction_solver_stats.node_positivity_rejected`.
+- On `batched_stiff` ROS3 (both backends), a step that would run a clamped rate in reverse is also rejected. These rejections are part of `node_rejected`.
 - `model.clamp_count` returns a snapshot (`total`, `by_species`, `beyond_tolerance`, `max_correction`, `floor_lifts`, `ceiling_clips`) since the last reset.
 - Catch `NegativeConcentrationError` from `porousmedialab`; call `reset()` or `solve()` before restarting after an error.
 

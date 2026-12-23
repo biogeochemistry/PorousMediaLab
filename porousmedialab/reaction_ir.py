@@ -31,6 +31,7 @@ _COMPARE = {
 }
 _UNARY = {ast.USub: 'neg', ast.UAdd: 'pos', ast.Invert: 'not'}
 _PREDICATES = frozenset(_COMPARE.values()) | {'and', 'or', 'not'}
+_CROSSING_CONTROL = True  # Private comparison switch for crossing control.
 _ALWAYS_NONNEG = _PREDICATES | frozenset(('exp', 'abs', 'relu', 'sqrt', 'ph_alpha'))
 _PRESERVE_NONNEG = frozenset(('add', 'mul', 'div', 'pos'))
 _SOURCE = {
@@ -64,6 +65,7 @@ class ReactionIR:
     jac: MappingProxyType
     ph_root: int | None = None
     rate_jac: MappingProxyType = field(default_factory=_empty_mapping)
+    crossings: tuple = ()
 
 
 class _Graph:
@@ -487,6 +489,30 @@ class _Tangents:
         if len(args) == 1:
             return self._unary(op, args[0], directions[0], index)
         return self._binary(op, args, *directions, index)
+
+    def crossing_rates(self, outputs):
+        nodes = self.graph.nodes
+        return tuple(i for i in _reachable(nodes, outputs)
+                     if nodes[i][0] == 'relu' and not self._nonneg(nodes[i][1][0]))
+
+    def crossing_feeds(self, outputs, clamps):
+        """Differentiate the RHS with respect to perturbations of clamp outputs."""
+        slots = {index: r for r, index in enumerate(clamps)}
+        previous = [{} for _ in range(max(outputs) + 1)]
+        for index in _reachable(self.graph.nodes, outputs):
+            op, args, _ = self.graph.nodes[index]
+            if op in ('ph', 'ph_alpha'):
+                continue
+            directions = self._derive(index, op, args, previous)
+            if index in slots:
+                # A nested clamp carries its input directions and its own perturbation.
+                directions = {**directions, slots[index]: (0, self.one)}
+            previous[index] = directions
+        feeds = [[] for _ in clamps]
+        for row, output in enumerate(outputs):
+            for rate, (_, derivative) in previous[output].items():
+                feeds[rate].append((row, derivative))
+        return feeds
 
     def _combine_direct(self, column, derivatives, masks):
         entry = derivatives.get(column)
@@ -989,6 +1015,28 @@ def _compile_rates_jvp(ir, keys, split, base_scope):
     return scope['rates_jvp']
 
 
+def _compile_crossings(ir, keys, split, scope, rhs_jac_roots, rhs_jac_tail):
+    if not ir.crossings:
+        return None
+    rates, species = len(ir.crossings), len(ir.dcdt)
+    roots = list(rhs_jac_roots)
+    tail = [
+        *rhs_jac_tail, f'    g = np.empty(({rates}, Y.shape[1]))',
+        f'    G = np.zeros(({rates}, {species}, Y.shape[1]))',
+        f'    D = np.zeros(({species}, {rates}, Y.shape[1]))',
+    ]
+    for rate, (argument, gradient, feeds) in enumerate(ir.crossings):
+        roots.append(argument)
+        roots.extend(value for _, value in (*gradient, *feeds))
+        tail.append(f'    g[{rate}] = v{argument}')
+        tail.extend(f'    G[{rate}, {col}] = v{value}' for col, value in gradient)
+        tail.extend(f'    D[{row}, {rate}] = v{value}' for row, value in feeds)
+    source = _emit_kernel(ir, 'rhs_jac_crossings', keys, tuple(roots),
+                          [*tail, '    return F, J, g, G, D'], split_guards=split)
+    exec(compile(source, '<pml-reactions-crossings>', 'exec'), scope)
+    return scope['rhs_jac_crossings']
+
+
 def _compile_kernels(ir, keys):
     rhs = ir.dcdt
     size = len(rhs)
@@ -1014,7 +1062,8 @@ def _compile_kernels(ir, keys):
         scope.update(_ph=_implicit_ph, PH=ir.nodes[ir.ph_root][2])
     exec(compile(source, '<pml-reactions>', 'exec'), scope)
     rates_jvp = _compile_rates_jvp(ir, keys, split, scope)
-    return source, scope['rhs'], scope['rhs_jac'], scope['rates'], rates_jvp
+    crossings = _compile_crossings(ir, keys, split, scope, (*rhs, *jac_roots), [*rhs_tail, *jac_tail])
+    return source, scope['rhs'], scope['rhs_jac'], scope['rates'], rates_jvp, crossings
 
 
 @dataclass(frozen=True)
@@ -1029,6 +1078,14 @@ class ReactionProgram:
     _rhs_jac: object
     _rates: object
     _rates_jvp: object
+    _rhs_jac_crossings: object = None
+
+    @property
+    def crossings(self):
+        return self.ir.crossings
+
+    def rhs_jac_crossings(self, Y, C, nodes):
+        return self._evaluate(self._rhs_jac_crossings, Y, C, nodes)
 
     def __deepcopy__(self, memo):
         return self
@@ -1146,9 +1203,23 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
         _lower(graph, bindings, assigned, 'dcdt', name, plan.dcdt[name],
                display=dcdt[name], origins=plan.origins)
         for name in species)
-    jacobian, rate_jac = _Tangents(graph).jacobian(seeds, outputs, ph_root, extra_outputs=rate_ids)
+    tangents = _Tangents(graph)
+    clamps = tangents.crossing_rates(outputs) if non_negative_rates and _CROSSING_CONTROL else ()
+    arguments = [graph.nodes[index][1][0] for index in clamps]
+    jacobian, rate_jac = tangents.jacobian(seeds, outputs, ph_root, extra_outputs=[*rate_ids, *arguments])
+    crossings = ()
+    if clamps:
+        gradients = [[] for _ in clamps]
+        offset = len(rate_ids)
+        for (row, column), derivative in rate_jac.items():
+            if row >= offset:
+                gradients[row - offset].append((column, derivative))
+        feeds = _Tangents(graph).crossing_feeds(outputs, clamps)
+        crossings = tuple((arg, tuple(gradient), tuple(feed))
+                          for arg, gradient, feed in zip(arguments, gradients, feeds))
+        rate_jac = {key: derivative for key, derivative in rate_jac.items() if key[0] < offset}
     return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs,
-                      MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac))
+                      MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac), crossings)
 
 
 def compile_reactions(species, functions, constants, rates, dcdt, *, N,

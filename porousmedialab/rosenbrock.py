@@ -23,6 +23,12 @@ _E3 = 0.22354069897811569627360909276199
 _POSITIVITY_NORM = 8.0
 _POSITIVITY_REJECTION = True  # private: tests and emergency escape only
 
+_CROSSING_LIMIT = 24
+_CROSSING_MIN_FACTOR = 1e-4
+_CROSSING_MAX_FACTOR = 0.2
+_CROSSING_TAKEOVER = 2.0
+_CROSSING_END = 1.0 / _GAMMA - 1.0
+
 
 @dataclass(frozen=True)
 class ReactionSolverStats:
@@ -30,6 +36,7 @@ class ReactionSolverStats:
 
     Backend calls count successful compiled integrations. The last backend
     and its fallback describe ROS3 routing. SciPy routing has its own fields.
+    Crossing steps accepted when no crossing retry is available count as unresolved.
     """
 
     calls: int = 0
@@ -51,6 +58,7 @@ class ReactionSolverStats:
     backend_calls: int = 0
     last_backend: str | None = None
     last_backend_fallback: str | None = None
+    node_crossing_unresolved: int = 0
 
 
 class SingularTangent(RuntimeError):
@@ -75,6 +83,7 @@ class _Work:
     node_positivity_rejected: int = 0
     last_backend: str | None = None
     last_backend_fallback: str | None = None
+    node_crossing_unresolved: int = 0
 
 
 def _factor_blocks(matrix, work):
@@ -131,7 +140,7 @@ def _ros3_step(program, constants, nodes, y, f0, J, h, eye, work):
     trial = y + k1 + _M2 * k2 + _M3 * k3
     error = _E1 * k1 + _E2 * k2 + _E3 * k3
     valid &= np.isfinite(trial).all(axis=0)
-    return trial, error, valid
+    return trial, error, valid, k1, factors
 
 
 def _crosses_floor(y, f, trial, lower):
@@ -156,6 +165,38 @@ def _factor_and_accept(y, trial, error, valid, rtol, atol, lower=None, f=None):
     return factor, accept, positivity
 
 
+def _crossing_norm(h, J, k1, late, g, G, D, scale, eye, work):
+    """Measure the reverse transfer in tolerance units at two linear states."""
+    active = g > 0.0
+    worst, linear = 0.0, g
+    for change in (k1, k1 + _CROSSING_END * late):
+        rates = g + G @ change
+        reverse = np.where(active & (rates < 0.0), -rates, 0.0)
+        norm = np.fmax.reduce(h * (np.abs(D) @ reverse) / scale)
+        if norm > worst:
+            worst, linear = norm, rates
+
+    # If an idle rate takes over, test the net change after both switches.
+    starts = (g <= 0.0) & (linear > 0.0)
+    if worst <= 1.0 or not starts.any():
+        return worst
+    stops = active & (linear < 0.0)
+    switched = starts | stops
+    weights = np.where(starts[switched], 1.0, -1.0)
+    feeds = D[:, switched] * weights
+    matrix = eye - (_GAMMA * h) * (J + feeds @ G[switched])
+    rhs = h * (feeds @ linear[switched])
+    work.lu_node_factors += 1
+    try:
+        change = np.linalg.solve(matrix, rhs)
+    except np.linalg.LinAlgError:
+        return worst
+    corrected = np.max(np.abs(change) / scale)
+    if not np.isfinite(corrected):
+        return worst
+    return corrected if corrected > _CROSSING_TAKEOVER else 0.0
+
+
 class _Integration:
     def __init__(self, Y, dt):
         self.Y = np.array(Y, dtype=np.float64, copy=True, order='C')
@@ -169,6 +210,7 @@ class _Integration:
         self.J = np.empty((size, species, species))
         self.eye = np.eye(species)
         self.work = _Work()
+        self.crossings = None
 
     def _fail(self, reason, node, step):
         hint = '. Increase ode_max_substeps to allow more attempts.' if reason == 'attempt_limit' else ''
@@ -196,7 +238,12 @@ class _Integration:
         fresh = nodes[self.fresh[nodes]]
         if not fresh.size:
             return
-        f, J = program.rhs_jac(self.Y[:, fresh], constants, fresh)
+        if self.crossings is None:
+            f, J = program.rhs_jac(self.Y[:, fresh], constants, fresh)
+        else:
+            f, J, *data = program.rhs_jac_crossings(self.Y[:, fresh], constants, fresh)
+            for cached, values in zip(self.crossings, data):
+                cached[..., fresh] = values
         self.work.rhs_calls += 1
         self.work.jac_calls += 1
         self.work.rhs_node_evals += len(fresh)
@@ -228,18 +275,51 @@ class _Integration:
         if positivity is not None:
             self.work.node_positivity_rejected += int(np.count_nonzero(positivity))
 
+    def _control_crossings(self, nodes, step, y, trial, k1, factors, rtol, atol, factor, accept):
+        g, G, D = (values[..., nodes] for values in self.crossings)
+        # Extrapolate from gamma*h to screen out rates that cannot cross in this step.
+        linear = g + np.einsum('rjn,jn->rn', G, k1)
+        candidates = accept & ((g > 0.0) & (linear <= (1.0 - _GAMMA) * g)).any(axis=0)
+        if not candidates.any():
+            return
+        solved = candidates.copy()
+        late = _solve_stage(factors, k1, solved)
+        late[:, ~solved] = 0.0
+        scale = atol + rtol * np.maximum(np.abs(y), np.abs(trial))
+        for k in np.flatnonzero(candidates):
+            node, h = nodes[k], step[k]
+            norm = _crossing_norm(h, self.J[node], k1[:, k], late[:, k], g[:, k], G[..., k],
+                                  D[..., k], scale[:, k], self.eye, self.work)
+            if norm <= 1.0:
+                continue
+            shrink = min(max(0.9 / norm, _CROSSING_MIN_FACTOR), _CROSSING_MAX_FACTOR)
+            t = self.t[node]
+            if self.crossing_rejects[node] < _CROSSING_LIMIT and t + h * shrink > t:
+                self.crossing_rejects[node] += 1
+                accept[k], factor[k] = False, shrink
+            else:
+                self.work.node_crossing_unresolved += 1
+
     def run(self, program, constants, rtol, atol, max_attempts, lower=None):
         self._check_initial()
+        rates = len(program.crossings)
+        if rates:
+            species, size = self.Y.shape
+            self.crossings = (np.empty((rates, size)), np.empty((rates, species, size)),
+                              np.empty((species, rates, size)))
+            self.crossing_rejects = np.zeros(size, dtype=int)
         while (nodes := np.flatnonzero(self.t < self.dt)).size:
             step = self._steps(nodes, max_attempts)
             self._refresh(program, constants, nodes)
             y = self.Y[:, nodes]
             f = self.f[:, nodes]
-            trial, error, valid = _ros3_step(
+            trial, error, valid, k1, factors = _ros3_step(
                 program, constants, nodes, y, f, self.J[nodes], step,
                 self.eye, self.work)
             factor, accept, positivity = _factor_and_accept(
                 y, trial, error, valid, rtol, atol, lower, f)
+            if rates:
+                self._control_crossings(nodes, step, y, trial, k1, factors, rtol, atol, factor, accept)
             self._advance(nodes, step, trial, factor, accept, positivity)
 
 
