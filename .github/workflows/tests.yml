@@ -106,31 +106,15 @@ jobs:
       - name: Run tests (shard ${{ matrix.shard }}/4)
         env:
           SHARD: ${{ matrix.shard }}
-          TOTAL_SHARDS: 4
-        run: |
-          python3 - <<'PY'
-          import os
-          import pathlib
-          import subprocess
-          import sys
+        run: poetry run python .github/scripts/fast_shards.py fast-shard-reports --shard "$SHARD"
 
-          shard = int(os.environ["SHARD"]) - 1
-          total = int(os.environ["TOTAL_SHARDS"])
-          if not (0 <= shard < total):
-              raise SystemExit(f"Invalid shard index {shard + 1}/{total}")
-
-          paths = sorted(p.as_posix() for p in pathlib.Path("tests").rglob("test_*.py"))
-          selected = [p for i, p in enumerate(paths) if i % total == shard]
-          if not selected:
-              raise SystemExit(f"No test files selected for shard {shard + 1}/{total}")
-
-          print(f"Shard {shard + 1}/{total}: {len(selected)}/{len(paths)} test files", flush=True)
-          for path in selected:
-              print(f"  {path}", flush=True)
-
-          result = subprocess.run(["poetry", "run", "pytest", *selected], check=False)
-          sys.exit(result.returncode)
-          PY
+      - name: Upload shard coverage
+        uses: actions/upload-artifact@v7
+        with:
+          name: fast-shard-${{ matrix.shard }}
+          path: fast-shard-reports/shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
 
   test-fast:
     name: test-fast
@@ -147,3 +131,15 @@ jobs:
             echo "test-fast-shard finished with result: $SHARD_RESULT" >&2
             exit 1
           fi
+
+      - uses: actions/checkout@v7
+
+      - name: Download shard coverage
+        uses: actions/download-artifact@v8
+        with:
+          pattern: fast-shard-*
+          path: fast-shard-reports
+          merge-multiple: true
+
+      - name: Verify every collected test completed exactly once
+        run: python3 .github/scripts/fast_shards.py fast-shard-reports
