@@ -17,18 +17,6 @@ on:
   pull_request:
     branches:
       - master
-    paths:
-      - 'docs/**'
-      - 'examples/**'
-      - 'porousmedialab/**'
-      - 'README.md'
-      - 'CHANGELOG.md'
-      - 'CONTRIBUTING.md'
-      - 'pyproject.toml'
-      - 'tools/check_readme_snippets.py'
-      - '.github/workflows/docs.yml'
-      - '.github/workflows/tests.yml'
-      - '.github/scripts/fast_shards.py'
   workflow_dispatch:
 
 permissions:

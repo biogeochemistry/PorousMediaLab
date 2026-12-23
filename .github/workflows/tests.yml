@@ -106,7 +106,7 @@ jobs:
       - name: Run tests (shard ${{ matrix.shard }}/4)
         env:
           SHARD: ${{ matrix.shard }}
-        run: poetry run python .github/scripts/fast_shards.py fast-shard-reports --shard "$SHARD"
+        run: poetry run python -P .github/scripts/fast_shards.py fast-shard-reports --shard "$SHARD"
 
       - name: Upload shard coverage
         uses: actions/upload-artifact@v7

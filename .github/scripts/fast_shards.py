@@ -79,8 +79,11 @@ def verify_coverage(reports):
         if expected is not None and collected != expected:
             raise SystemExit(f"Shard {shard} collected a different set of node IDs")
         expected = collected
-        completed.update(report["completed"])
-        print(f"Shard {shard}: {len(report['completed'])} completed tests")
+        shard_completed = report["completed"]
+        if not shard_completed:
+            raise SystemExit(f"Shard {shard} completed no tests")
+        completed.update(shard_completed)
+        print(f"Shard {shard}: {len(shard_completed)} completed tests")
 
     missing = expected.keys() - completed.keys()
     unexpected = completed.keys() - expected.keys()
