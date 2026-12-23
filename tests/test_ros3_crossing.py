@@ -1,5 +1,6 @@
 """Accuracy, retry bounds, and backend parity for automatically clamped rates."""
 
+import ast
 from hashlib import sha256
 from math import cos, log1p
 import pickle
@@ -397,9 +398,12 @@ def test_k17_compiled_template_and_constants():
         'DENSE_ROUTE_SOURCE': 'c36471003d091fecbd0e71ca5fb7c630b83cdfc8275abff1714eb4985b9fb47e',
     }.items():
         assert sha256(getattr(_ros3_numba, source).encode()).hexdigest() == expected
-    driver = _ros3_numba.crossing_driver()
-    scope = {'jit': lambda fn: fn, 'parallel_jit': lambda fn: fn, '_GAMMA': rosenbrock._GAMMA}
-    exec(compile(driver, '<crossing-driver>', 'exec'), scope)
+    compile(_ros3_numba.crossing_driver(), '<crossing-driver>', 'exec')
+    # Evaluate the constants without importing the optional native engine.
+    constants = ast.parse(_ros3_numba.CROSSING_SOURCE)
+    constants.body = [node for node in constants.body if isinstance(node, ast.Assign)]
+    scope = {'_GAMMA': rosenbrock._GAMMA}
+    exec(compile(constants, '<crossing-constants>', 'exec'), scope)
     for name in ('LIMIT', 'MIN_FACTOR', 'MAX_FACTOR', 'TAKEOVER', 'END'):
         constant = f'_CROSSING_{name}'
         assert scope[constant] == getattr(rosenbrock, constant)
