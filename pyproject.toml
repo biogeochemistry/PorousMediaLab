@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "porousmedialab"
-version = "4.32.1"
+version = "4.33.0"
 description = "Batch and 1D reactive transport modelling in porous media: sediments, soils and aquifers"
 authors = ["Igor Markelov <is.markelov@gmail.com>"]
 license = "MIT"
@@ -15,7 +15,6 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -28,7 +27,7 @@ Changelog = "https://github.com/biogeochemistry/PorousMediaLab/blob/master/CHANG
 Issues = "https://github.com/biogeochemistry/PorousMediaLab/issues"
 
 [tool.poetry.dependencies]
-python = "^3.10"
+python = "^3.11"
 numpy = ">=1.20,<3"
 numexpr = ">=2.7"
 scipy = ">=1.10"
@@ -52,8 +51,8 @@ pyyaml = "^6.0"
 optional = true
 
 [tool.poetry.group.notebooks.dependencies]
-jupyter = "^1.1.1"
-nbconvert = "^7.17.0"
+jupyter = { version = "^1.1.1", python = ">=3.11.5" }
+nbconvert = { version = "^7.17.0", python = ">=3.11.5" }
 
 [build-system]
 requires = ["poetry-core"]

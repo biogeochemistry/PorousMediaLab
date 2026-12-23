@@ -1,14 +1,14 @@
-# Pinned documentation build dependencies (Python 3.12+).
+# Pinned documentation build dependencies (Python 3.13+).
 # Installed alongside `pip install -e ".[export]"` in CI and local scratch venvs.
-sphinx==9.1.1
+sphinx==9.2.0
 pydata-sphinx-theme==0.25.0
-myst-parser==5.2.0
+myst-parser==5.2.1
 sphinx-copybutton==0.5.2
 sphinx-design==0.8.0
 sphinx-gallery==0.22.1
-docutils==0.22.4
-markdown-it-py==4.3.0
-mdit-py-plugins==0.7.0
+docutils==0.23.2
+markdown-it-py==4.4.0
+mdit-py-plugins==0.8.0
 accessible-pygments==0.0.5
 beautifulsoup4==4.15.0
 pygments==2.21.0

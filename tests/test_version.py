@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def poetry_version():
     # The project uses a single-line quoted version in the [tool.poetry] table.
-    # This also runs on Python 3.10, before tomllib was added.
     project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     poetry = re.search(
         r"^\[tool\.poetry\]\n(.*?)(?=^\[|\Z)", project, re.MULTILINE | re.DOTALL
@@ -109,9 +108,6 @@ def test_publish_workflow_uses_release_trigger_and_job_scoped_oidc(publish_workf
     ],
 )
 def test_publish_workflow_release_guard(publish_workflow, tmp_path, version, fallback, env_overrides, error):
-    if sys.version_info < (3, 11):
-        pytest.skip("The workflow guard uses tomllib on Python 3.11 or newer")
-
     guard = next(step for step in publish_workflow["jobs"]["build"]["steps"] if step.get("id") == "release")
     assert guard["env"] == {
         "RELEASE_TAG": "${{ github.event.release.tag_name }}",

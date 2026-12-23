@@ -27,14 +27,14 @@ Batch and 1D reactive transport modelling of sediments, soils, and aquifers in P
 
 ## Installation
 
-PorousMediaLab supports Python 3.10 to 3.13.
+PorousMediaLab supports Python 3.11 to 3.13.
 
 | Install target | Command | Includes |
 | --- | --- | --- |
 | Core | `pip install porousmedialab` | NumPy, SciPy, numexpr, Matplotlib, Seaborn, h5py |
 | Compiled reactions | `pip install "porousmedialab[fast]"` | Optional Numba backend for `batched_stiff` and monolithic runs |
 | Scientific export | `pip install "porousmedialab[export]"` | Optional `xarray` support for `to_xarray()` |
-| Development | `poetry install --with notebooks` | Test suite, coverage, and Jupyter notebooks |
+| Development | `poetry install --with notebooks` | Test suite, coverage, and Jupyter notebooks (Python 3.11.5 or later) |
 
 ## Quickstarts
 

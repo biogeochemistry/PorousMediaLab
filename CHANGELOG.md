@@ -7,7 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [4.32.1] - 2026-12-16
+## [4.33.0] - 2026-12-23
+
+### Changed
+- PorousMediaLab now requires Python 3.11 or later. Version 4.32.1 is the last release that supports Python 3.10.
+- The optional Jupyter notebook dependencies require Python 3.11.5 or later. The documentation build uses Python 3.13.
+
+### Security
+- Updated the locked Pillow, Tornado and Soup Sieve dependencies and the documentation build's Docutils pin.
+
+## [4.32.1] - 2026-12-22
 
 ### Fixed
 - The monolithic solver avoids repeated steps across the chemistry rate floor for slightly negative concentrations driven upward. The chemistry Jacobian and conservation ledger use the same tangent state.
