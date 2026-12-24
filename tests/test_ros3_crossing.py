@@ -146,6 +146,79 @@ def test_k1_scope_and_source_identity(monkeypatch, case, expected):
             reaction_backend._cache_key(right, template, tableau, None))
 
 
+CROSSING_EXPRESSIONS = [
+    'A * n - 0.5',
+    '(A > 0.1) * A * n - 0.5',
+    'A * where(A > 0.1, n, 2) - 0.5',
+    'A * where(n < 3, n, 3) - where(A > 0.5, A, 0.5)',
+    'A * min(n, 3) - max(A, 0.5)',
+    '(A * n) ** 2 - 0.5',
+    '(A > 0.1) * (B > 0.2) * A - 0.5',
+    'where(A > 0.1, A, B) * Q - 0.5',
+    'sqrt(A > 0.1) * A - 0.5',
+]
+
+
+@pytest.mark.parametrize('expression', CROSSING_EXPRESSIONS)
+@pytest.mark.parametrize('n', [2, 2.0, np.array([2, 3]), np.array([2.0, 3.0])],
+                         ids=['int', 'float', 'int-array', 'float-array'])
+@pytest.mark.parametrize('feed', ['direct', 'predicate', 'indirect', 'product'])
+@pytest.mark.parametrize('operand', ['A - 0.5', 'where(B > 0.2, A, B) - 0.5'])
+def test_crossing_lowering_preserves_eligibility(monkeypatch, expression, n, feed, operand):
+    rates = {'Q': operand, 'R': expression}
+    if feed == 'indirect':
+        rates['S'] = 'R - 0.1'
+    rhs = {'direct': '-R', 'predicate': 'where(R > 0, -A, 0.0)',
+           'indirect': '-S', 'product': '-Q * R'}[feed]
+    constants = {'n': n}
+
+    def lower():
+        program = None
+        try:
+            program = reaction_ir.compile_reactions(('A', 'B'), {}, constants, rates,
+                                                    {'A': rhs, 'B': '0.0'}, N=2)
+            lowering = reaction_lowering.lower(program)
+            lowering.params(constants, 2)
+        except reaction_ir.UnsupportedReaction as error:
+            return error.reason, program.crossings if program is not None else None, None
+        return None, program.crossings, lowering
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reaction_ir, '_CROSSING_CONTROL', False)
+        off_error, _, off = lower()
+    on_error, crossings, on = lower()
+    assert on_error == off_error
+    if crossings is not None:
+        assert bool(crossings) == (feed != 'predicate')
+    if on is not None and not crossings:
+        assert (on.source, on.key) == (off.source, off.key)
+        driver = reaction_backend._selected_source(on)
+        assert driver == reaction_backend._selected_source(off)
+        tableau = {name: getattr(rosenbrock, name) for name in reaction_backend._TABLEAU}
+        assert reaction_backend._cache_key(on, driver, tableau, None) == (
+            reaction_backend._cache_key(off, driver, tableau, None))
+
+
+@pytest.mark.parametrize('expression, later, rhs', [
+    ('(A > 0.1) * A * n - 0.5', {}, 'where(R > 0, -A, 0.0)'),
+    ('A * n - 0.5', {}, '-R'),
+    ('(A > 0.1) * A - 0.5', {'S': 'R - 0.1'}, '-S * n'),
+], ids=['predicate-only', 'integer-gradient', 'predicate-gradient-indirect'])
+def test_integer_clamp_gradient_keeps_compiled_backend(monkeypatch, expression, later, rhs):
+    _require_backend('compiled')
+
+    def build():
+        return _batch('compiled', {'A': 1.0}, {'R': expression, **later}, {'A': rhs},
+                      {'n': 2}, tend=0.1)
+
+    off, _ = _off(monkeypatch, build, ('A',))
+    model = build()
+    reaction_backend.prepare(model)
+    y, stats = _solve(model, ('A',))
+    np.testing.assert_allclose(y, off, rtol=RTOL, atol=ATOL)
+    assert stats.backend_calls == stats.calls
+
+
 @pytest.mark.parametrize('policy', ['clip', 'raise'])
 def test_k2_trace_reactant_crossing(backend, policy):
     def build(engine):
@@ -545,6 +618,16 @@ def test_n1_n2_n3_inactive_rates_preserve_sat(backend, rate):
     y, stats = _solve(model, names)
     _bitwise(y, reference)
     assert stats == reference_stats
+
+
+def test_n3_stationary_absent_mineral_preserves_pair_takeover(backend):
+    model = _pair(backend, 1e9)
+    model.add_species('Z', 0.0, negative_policy='allow')
+    model.rates['Rz'] = 'sqrt(Z) * (0.1 - C)'
+    model.dcdt['Z'] = '-Rz'
+    y, stats = _solve(model, ('Mn', 'C', 'M', 'Z'))
+    _accurate(y, [*PAIR_REFERENCE[1e9], 0.0])
+    assert stats.node_attempts <= 300
 
 
 def test_n4_overflowing_takeover_does_not_accept_step(backend):
