@@ -37,7 +37,7 @@ class Batch(BatchPlottingMixin, Lab):
             scipy_method (str): solve_ivp method for scipy and the batched_stiff fallback.
                 Choices are 'LSODA' (default), 'BDF', 'Radau', 'RK45', 'RK23'
                 and 'DOP853'. 'scipy_sequential' supports 'LSODA' only.
-            ode_max_substeps (int): attempts per node and batched reaction call
+            ode_max_substeps (int): attempts per node and solver pass
                 (default: 4096).
             non_negative_rates (bool): True (default) sets negative rate
                 values to zero. False keeps them for reversible kinetics.

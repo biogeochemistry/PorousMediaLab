@@ -34,7 +34,7 @@ Set `negative_policy` on `Batch` or `Column`, and override per species via `add_
 
 | Policy | Behavior |
 | --- | --- |
-| `'clip'` (default) | Legacy floor applied at the reaction commit only (`0` for explicit solvers; `[1e-16, 1e16]` for SciPy and `batched_stiff`). Clamping requires kinetics. |
+| `'clip'` (default) | Legacy floor applied at the reaction commit only (`0` for explicit solvers; `[1e-16, 1e16]` for SciPy and `batched_stiff`). Clamping requires kinetics. Operator-split `batched_stiff` also retries a reaction step in which such a species runs out. |
 | `'raise'` | Checks inputs and every transport, equilibrium, and reaction stage before committing outputs; raises `NegativeConcentrationError` if any value falls below `-tolerance`, retaining small negatives within tolerance. |
 | `'allow'` | Permits signed concentrations (such as background charge `Bg` or `Temperature`). |
 
@@ -53,9 +53,38 @@ Set `negative_policy` on `Batch` or `Column`, and override per species via `add_
 - Explicit `negative_tol >= 0`: fixed absolute threshold in concentration units (`0.0` rejects any finite negative value).
 - On adaptive solvers, `'raise'` species enter regular rate positions as $\max(C, 0)$ and keep the $10^{-16}$ floor only inside singular positions (`log`, `log10`, `sqrt`, denominators, non-regular power bases, comparisons).
 - On `batched_stiff` ROS3 (both backends), `'raise'` species with positive tolerance reject trial steps crossing from $y \ge 0$ below $-\text{tol}$ and retry at $0.45 h$, counted in `reaction_solver_stats.node_positivity_rejected`.
+- On operator-split `batched_stiff` ROS3 (both backends), `'clip'` species use the same retry when a trial crosses below the negative of the larger of the species `atol` and $1.4 \times 10^{-14}$ of its initial profile peak. With a sink that vanishes at depletion and completes with this floor, clipping adds about that much or less per node and call. At `atol=1e-6` the round-off term dominates for a profile peak above about `7e7`. `negative_tol` does not set the `'clip'` floor.
+- A clip can still add mass in three cases: a sink that ignores its reactant (`R = k`), a concentration that transport has already made negative, and the rate floor $\max(C, 10^{-16})$, which adds up to $k\,\Delta t\,10^{-16}/K_m$ per call for a Monod sink.
+- If a node reaches `ode_max_substeps` or its step size underflows after such a retry, the solver repeats that node without the `'clip'` floor and keeps the `'raise'` floors. If the ROS3 call ends with a solver error after a positivity rejection, the solver repeats the whole call without the `'clip'` floors, including the usual backend and SciPy fallback paths. A repeat that passes the negative-concentration check gives one `RuntimeWarning` per model. The clip can add mass there. Set `atol` at or below the smallest half-saturation constant, or use a smaller `dt`. After a whole-call repeat, `reaction_solver_stats` reports only the replacement pass.
+- In a mixed `'clip'` and `'raise'` model, the finer steps can detect a negative value that an earlier version stepped over. The normal `'raise'` policy applies, and a value below its tolerance still raises `NegativeConcentrationError` without retrying the call.
 - On `batched_stiff` ROS3 (both backends), the solver also rejects a trial step when the predicted reverse transfer through a clamped rate exceeds tolerance. When another clamped rate takes over, the solver checks the net effect before rejecting. These rejections are part of `node_rejected`.
 - `model.clamp_count` returns a snapshot (`total`, `by_species`, `beyond_tolerance`, `max_correction`, `floor_lifts`, `ceiling_clips`) since the last reset.
 - Catch `NegativeConcentrationError` from `porousmedialab`; call `reset()` or `solve()` before restarting after an error.
+
+### Species that run out inside a step
+
+With `negative_policy='clip'`, a species that runs out inside a reaction step can end below zero. Clipping lifts it to the concentration floor and leaves the extra turnover in the products, which creates mass. The size depends on the reaction solver (`k` is the maximum rate):
+
+| Reaction solver | Mass created per node and step |
+| --- | --- |
+| `batched_stiff`, operator-split | About one `atol`, or $1.4 \times 10^{-14}$ of the initial profile peak if that is larger, for a sink that vanishes with its reactant and completes with the depletion floor. The 4.34.0 tests reached about `0.56 * k * dt` for a Monod sink with `Km` far below `k * dt` and about `0.8 * k * dt` for a fast-dissolving mineral. |
+| `rk4`, `butcher5` | Up to `k * dt`, and more for `k * A / (Km + A)`, because a negative `A` can come close to `-Km`. These solvers have no error control. |
+| `scipy`, `scipy_sequential` | In a test with a Monod sink (`Km = 1e-9`, `k * dt = 0.1`) at default tolerances: 0.7 times `atol` with `'LSODA'`, 2 times with `'Radau'`, 14 times with `'BDF'` and 335 times with `'RK45'`. A smaller `Km` can give more. With a fast-dissolving mineral and the same `k * dt`: about `0.2 * k * dt` with `'LSODA'`. |
+| `batched_stiff` with `coupling='monolithic'` | Up to `0.5 * k * dt` in the same test at default tolerances. |
+
+**How to see it**
+
+- `model.mass_balance()['O2'].clamp` is the amount that clipping added. Compare it with `.reaction`.
+- A balance can still satisfy `closes()` because clipping is a term in the balance.
+- `model.clamp_count.beyond_tolerance` above zero means that at least one clip was larger than the tolerance. `max_correction` is the largest one.
+- For `rk4` and `butcher5`, `solve()` checks the initial state for `ReactionStepWarning`. A warning can signal inaccurate product amounts. Check the balance and the products for depletion that develops later in the run.
+- The concentration of the species itself can look right. Check its products.
+
+**What to do**
+
+- Use operator-split `batched_stiff` when a species can run out.
+- With `rk4` and `butcher5`, a smaller `dt` may not help if `Km` is small. Set `negative_policy='raise'` to stop at the first such step.
+- With SciPy solvers and monolithic coupling, lower `rtol` and `atol`. For monolithic coupling, `negative_policy='raise'` also makes the solver retry with a smaller step.
 
 ## Transport stability and positivity
 
