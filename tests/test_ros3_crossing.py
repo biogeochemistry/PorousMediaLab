@@ -215,20 +215,23 @@ def test_crossing_lowering_preserves_eligibility(monkeypatch, crossing_model, cr
             reaction_backend._cache_key(off, driver, tableau, None))
 
 
-@pytest.mark.parametrize('coefficient', [
-    2, np.int32(2), np.int64(2), 2.0,
-    np.array([2, -3], dtype=np.int32), np.array([2, -3], dtype=np.int64),
-    np.array([2.0, -3.0]),
-], ids=['int', 'int32', 'int64', 'float', 'int32-array', 'int64-array', 'float-array'])
-@pytest.mark.parametrize('rate, rhs, crossing', [
-    ('A - 0.5', '-2 * R * (A > 0.1) * n', True),
-    ('A - 0.5', '0 - (A > 0.1) * (R * n) * 2', True),
-    ('-n', '1.0 * R - A', False),
-    ('where(A > 0.5, 3, 0) - 1', '-(R ** (A > 0.2))', False),
-], ids=['scaled', 'scaled-distributed', 'constant', 'piecewise'])
+@pytest.mark.parametrize('rate, rhs, crossing, coefficient', [
+    pytest.param(rate, rhs, crossing, coefficient, id=f'{case}-{kind}')
+    for case, rate, rhs, crossing in (
+        ('scaled', 'A - 0.5', '-2 * R * (A > 0.1) * n', True),
+        ('scaled-distributed', 'A - 0.5', '0 - (A > 0.1) * (R * n) * 2', True),
+        ('constant', '-n', '1.0 * R - A', False),
+    )
+    for kind, coefficient in (
+        ('int', 2), ('int32', np.int32(2)), ('int64', np.int64(2)), ('float', 2.0),
+        ('int32-array', np.array([2, -3], dtype=np.int32)),
+        ('int64-array', np.array([2, -3], dtype=np.int64)),
+        ('float-array', np.array([2.0, -3.0])),
+    )
+] + [pytest.param('where(A > 0.5, 3, 0) - 1', '-(R ** (A > 0.2))', False, None, id='piecewise')])
 def test_crossing_feeds_preserve_binding(monkeypatch, rate, rhs, crossing, coefficient):
     def lower():
-        constants = {'n': coefficient}
+        constants = {} if coefficient is None else {'n': coefficient}
         program = reaction_ir.compile_reactions(('A',), {}, constants, {'R': rate}, {'A': rhs}, N=2)
         lowered = reaction_lowering.lower(program)
         lowered.params(constants, 2)
@@ -418,6 +421,23 @@ def test_k2_integer_feed_keeps_compiled_backend():
     _accurate(y, [0.3, 0.2])
     assert stats.node_rejected > 0
     assert stats.backend_calls == stats.calls
+
+
+@pytest.mark.parametrize('first', [-1.0, 0.0], ids=['negative', 'zero'])
+def test_crossing_feed_unit_with_nonpositive_first_species(backend, first):
+    ca = 0.5 + 5e-13
+    model = _batch(backend, {'X': first, 'Ca': ca, 'M': 0.2},
+                   {'Rp': 'k * (Ca - K)', 'Rs': 'Ca / (Ca + 1e-9)'},
+                   {'X': '0', 'Ca': '-Rp - Rs', 'M': 'Rp'}, {'k': 1e8, 'K': 0.5})
+    model.species['X']['negative_policy'] = 'allow'
+    program = model_program(model)
+    _, _, _, _, feeds = program.rhs_jac_crossings(
+        np.array([[first], [ca], [0.2], [0.0]]), model._reaction_constants(), np.array([0]))
+
+    y, stats = _solve(model, ('Ca', 'M'))
+    assert stats.node_attempts == 13
+    assert y[1, 0] == pytest.approx(0.19999987469167002, rel=0, abs=ATOL)
+    assert_array_equal(feeds[:, 0, 0], [0.0, -1.0, 1.0, 0.0])
 
 
 @pytest.mark.parametrize('policy', ['clip', 'raise'])
@@ -768,9 +788,10 @@ def test_n1_n2_n3_inactive_rates_preserve_sat(backend, rate):
     reference, reference_stats = _solve(_sat(backend, tend=tend), names)
     model = _sat(backend, tend=tend)
     if rate == 'idle_infinite_feed':
-        model.constants['Offset'] = 0.1
-        model.rates['Rb'] = '-Offset'
-        model.dcdt.update(Ca='-Rp - Rs + sqrt(Rb)', M='Rp + sqrt(Rb)')
+        model.constants.update(a=1e200, b=1e200)
+        model.rates['Rb'] = '-Ca'
+        model.dcdt.update(Ca='-Rp - Rs + a * (b * Rb)', M='Rp + a * (b * Rb)')
+        assert reference_stats.node_attempts == 13
     elif rate == 'unfed_overflow':
         model.add_species('X', 13.0)
         model.rates['Q'] = '1e308 * sin(X)'
