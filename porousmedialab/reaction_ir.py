@@ -196,8 +196,9 @@ def _merge_kind(lkind, rkind):
 class _Tangents:
     """Forward-mode derivatives, with absent directions represented structurally."""
 
-    def __init__(self, graph):
+    def __init__(self, graph, *, preserve_unit_products=False):
         self.graph = graph
+        self._preserve_unit_products = preserve_unit_products
         self.add = graph.add
         self.zero, self.one = graph.lit(0.0), graph.lit(1.0)
         self._zero_raw = {}
@@ -314,10 +315,11 @@ class _Tangents:
         return self.add(op, a, b)
 
     def _multiply(self, a, b):
-        if a == self.one:
-            return b
-        if b == self.one:
-            return a
+        if not self._preserve_unit_products:
+            if a == self.one:
+                return b
+            if b == self.one:
+                return a
         return self._binop('mul', a, b)
 
     def _mask1(self, col, derivative):
@@ -1214,7 +1216,9 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
         for (row, column), derivative in rate_jac.items():
             if row >= offset:
                 gradients[row - offset].append((column, derivative))
-        feeds = _Tangents(graph).crossing_feeds(outputs, clamps)
+        # A floating perturbation keeps derivative arithmetic in binary64 even
+        # when the rate is scaled by predicates or integer constants.
+        feeds = _Tangents(graph, preserve_unit_products=True).crossing_feeds(outputs, clamps)
         crossings = tuple((arg, tuple(gradient), tuple(feed))
                           for arg, gradient, feed in zip(arguments, gradients, feeds))
         rate_jac = {key: derivative for key, derivative in rate_jac.items() if key[0] < offset}

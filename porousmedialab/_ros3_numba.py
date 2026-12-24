@@ -342,15 +342,36 @@ _CROSSING_END = 1.0 / _GAMMA - 1.0
 
 
 @jit
-def _linear_rates(g, G, change, rates):
-    falls = False
+def _has_feed(D, r):
+    for i in range(len(D)):
+        if D[i, r] != 0.0:
+            return True
+    return False
+
+
+@jit
+def _linear_rate(g, slope, change):
+    delta = 0.0
+    for j in range(len(change)):
+        if change[j] != 0.0:
+            delta += slope[j] * change[j]
+    return g + delta
+
+
+@jit
+def _may_reverse(g, G, D, k1):
     for r in range(len(g)):
-        delta = 0.0
-        for j in range(len(change)):
-            delta += G[r, j] * change[j]
-        rates[r] = g[r] + delta
-        falls |= g[r] > 0.0 and rates[r] <= (1.0 - _GAMMA) * g[r]
-    return falls
+        if g[r] > 0.0 and not _linear_rate(g[r], G[r], k1) > (1.0 - _GAMMA) * g[r]:
+            if _has_feed(D, r):
+                return True
+    return False
+
+
+@jit
+def _linear_rates(g, G, D, change, rates):
+    for r in range(len(g)):
+        # Leaving an unfed argument at its base value prevents either switch.
+        rates[r] = _linear_rate(g[r], G[r], change) if _has_feed(D, r) else g[r]
 
 
 @jit
@@ -359,30 +380,33 @@ def _reverse_norm(y, trial, h, g, D, rates, rtol, atol):
     for i in range(len(y)):
         reverse = 0.0
         for r in range(len(g)):
-            if g[r] > 0.0 and rates[r] < 0.0:
+            if g[r] > 0.0 and not rates[r] >= 0.0 and D[i, r] != 0.0:
                 reverse += abs(D[i, r]) * -rates[r]
         scale = atol[i] + rtol * max(abs(y[i]), abs(trial[i]))
-        worst = max(worst, h * reverse / scale)
+        norm = h * reverse / scale
+        if not np.isfinite(norm):
+            return np.inf
+        worst = max(worst, norm)
     return worst
 
 
 @jit
 def _switch(g, linear):
-    if g > 0.0 and linear < 0.0:
+    if g > 0.0 and not linear >= 0.0:
         return -1.0
-    if g <= 0.0 and linear > 0.0:
+    if g <= 0.0 and not linear <= 0.0:
         return 1.0
     return 0.0
 
 
 @jit
-def _switched_norm(y, trial, h, J, matrix, pivots, b, g, G, D, rates, rtol, atol):
+def _switched_norm(y, trial, h, J, matrix, pivots, b, g, G, D, rates, rtol, atol, counters):
     for i in range(len(y)):
         b[i] = 0.0
         matrix[i, :] = 0.0
         for r in range(len(g)):
             switch = _switch(g[r], rates[r])
-            if switch == 0.0:
+            if switch == 0.0 or D[i, r] == 0.0:
                 continue
             feed = D[i, r] * switch
             b[i] += feed * rates[r]
@@ -391,6 +415,9 @@ def _switched_norm(y, trial, h, J, matrix, pivots, b, g, G, D, rates, rtol, atol
         b[i] *= h
         for j in range(len(y)):
             matrix[i, j] = (1.0 if i == j else 0.0) - (_GAMMA * h) * (J[i, j] + matrix[i, j])
+    if _first_nonfinite(matrix.ravel()) != -1 or _first_nonfinite(b) != -1:
+        return np.nan
+    counters[2] += 1
     if not _lu(matrix, pivots) or not _solve(matrix, pivots, b):
         return np.nan
     norm = 0.0
@@ -405,24 +432,29 @@ def _crossing_norm(y, h, stages, J, original, lu, b, matrix, pivots, late, rates
                    rtol, atol, counters):
     g, G, D = watch
     k1, trial = stages[0], stages[4]
-    if not _linear_rates(g, G, k1, rates):
+    if not _may_reverse(g, G, D, k1):
         return 0.0
+    if not _late_solve(k1, late, h, J, original, lu, matrix, pivots, counters):
+        return np.inf
+    for i in range(len(y)):
+        late[i] = k1[i] + _CROSSING_END * late[i]
+    if _first_nonfinite(late) != -1:
+        return np.inf
+    _linear_rates(g, G, D, k1, rates)
     worst = _reverse_norm(y, trial, h, g, D, rates, rtol, atol)
-    if _late_solve(k1, late, original, lu, matrix, pivots):
-        for i in range(len(y)):
-            late[i] = k1[i] + _CROSSING_END * late[i]
-        _linear_rates(g, G, late, rates)
-        norm = _reverse_norm(y, trial, h, g, D, rates, rtol, atol)
-        if norm > worst:
-            worst = norm
-        else:
-            _linear_rates(g, G, k1, rates)
-    if worst <= 1.0:
+    if worst == np.inf:
+        return worst
+    _linear_rates(g, G, D, late, rates)
+    norm = _reverse_norm(y, trial, h, g, D, rates, rtol, atol)
+    if norm > worst:
+        worst = norm
+    else:
+        _linear_rates(g, G, D, k1, rates)
+    if worst <= 1.0 or worst == np.inf:
         return worst
     for r in range(len(g)):
         if _switch(g[r], rates[r]) > 0.0:
-            counters[2] += 1
-            adjusted = _switched_norm(y, trial, h, J, matrix, pivots, b, g, G, D, rates, rtol, atol)
+            adjusted = _switched_norm(y, trial, h, J, matrix, pivots, b, g, G, D, rates, rtol, atol, counters)
             if not np.isfinite(adjusted):
                 return worst
             return adjusted if adjusted > _CROSSING_TAKEOVER else 0.0
@@ -433,7 +465,7 @@ def _crossing_norm(y, h, stages, J, original, lu, b, matrix, pivots, late, rates
 CROSSING_DENSE_SOURCE = r"""
 
 @jit
-def _late_solve(k1, late, original, lu, matrix, pivots):
+def _late_solve(k1, late, h, J, original, lu, matrix, pivots, counters):
     late[:] = k1
     return _solve(matrix, pivots, late)
 """
@@ -442,15 +474,22 @@ def _late_solve(k1, late, original, lu, matrix, pivots):
 CROSSING_SPARSE_SOURCE = r"""
 
 @jit
-def _late_solve(k1, late, original, lu, matrix, pivots):
-    # The dense fallback overwrites the marker set before _attempt.
-    if pivots[0] >= 0:
-        late[:] = k1
-        return _solve(matrix, pivots, late)
-    tiny = np.inf
-    for value in original:
-        tiny = _min_nonzero(tiny, abs(value))
-    return _sparse_solve(lu, original, k1, late, tiny)
+def _late_solve(k1, late, h, J, original, lu, matrix, pivots, counters):
+    # A dense stage attempt already replaced the marker and kept its factors.
+    if pivots[0] < 0:
+        tiny = np.inf
+        for value in original:
+            tiny = _min_nonzero(tiny, abs(value))
+        if _sparse_solve(lu, original, k1, late, tiny):
+            return True
+        # The sparse factors can pass the stages and decline this right-hand side.
+        if not _form_matrix(matrix, J, _GAMMA * h):
+            return False
+        counters[2] += 1
+        if not _lu(matrix, pivots):
+            return False
+    late[:] = k1
+    return _solve(matrix, pivots, late)
 """
 
 

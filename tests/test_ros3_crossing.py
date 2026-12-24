@@ -1,16 +1,19 @@
 """Accuracy, retry bounds, and backend parity for automatically clamped rates."""
 
 import ast
+from dataclasses import replace
 from hashlib import sha256
-from math import cos, log1p
+from math import cos, exp, log1p
 import pickle
+import sys
 
 import numpy as np
 from numpy.testing import assert_array_equal
 import pytest
 
 from benchmarks.benchmark_batched_reactions import build_case
-from porousmedialab import Batch, Column, _ros3_numba, reaction_backend, reaction_ir, reaction_lowering, rosenbrock
+from porousmedialab import Batch, Column, NumericalInstabilityError, Recorder
+from porousmedialab import _ros3_numba, reaction_backend, reaction_ir, reaction_lowering, rosenbrock
 from tests.test_reaction_lowering import model_program, workload
 from tests.test_relu_kink import _s1_batch
 
@@ -154,6 +157,32 @@ def test_k2_trace_reactant_crossing(backend, policy):
     _backend_parity(model, stats, build, ('A', 'P'))
 
 
+def test_k2_reverse_transfer_below_tolerance_is_accepted(backend):
+    model = _batch(backend, {'A': 1.0 + 1e-10}, {'R': 'A - 1'}, {'A': 'R - 2'}, {},
+                   tend=1e-8, dt=1e-8)
+    y, stats = _solve(model, ('A',))
+    _accurate(y, [1.0 + 1e-10 - 2e-8])
+    assert (stats.node_accepted, stats.node_rejected) == (1, 0)
+
+
+def test_k2_integer_feed_keeps_compiled_backend():
+    _require_backend('compiled')
+    model = _batch('compiled', {'A': 1.0}, {'R': 'k * (A - K)'}, {'A': '0 - (A > 0) * R * n'},
+                   {'k': 1.0, 'K': 0.5, 'n': 2})
+    reaction_backend.prepare(model)
+    y, stats = _solve(model, ('A',))
+    _accurate(y, [0.5 + 0.5 * exp(-0.4)])
+    assert stats.backend_calls == stats.calls
+
+    model = _sat('compiled')
+    model.constants['n'] = 2
+    model.dcdt.update(Ca='0 - (Ca > 0) * Rp * n - Rs', M='(Ca > 0) * Rp * n')
+    y, stats = _solve(model, ('Ca', 'M'))
+    _accurate(y, [0.3, 0.2])
+    assert stats.node_rejected > 0
+    assert stats.backend_calls == stats.calls
+
+
 @pytest.mark.parametrize('policy', ['clip', 'raise'])
 def test_k3_larger_reactant_is_unchanged(monkeypatch, backend, policy):
     def build(engine):
@@ -223,13 +252,24 @@ def test_k7_chatter_runs_unchanged(monkeypatch, backend):
     _backend_parity(model, stats, _chatter, names)
 
 
-@pytest.mark.parametrize('k', [1e8, 1e10])
-def test_k7_late_crossing(backend, k):
+def _late_crossing(backend, k):
     model = _batch(backend, {'Ca': 0.5, 'M': 0.2}, {'Rp': 'k * (Ca - K)'},
                    {'Ca': 'X - Rp', 'M': 'Rp'}, {'k': k, 'K': 0.5}, tend=1.0, dt=1.0)
     model.add_species('X', 1.0, negative_policy='allow')
     model.dcdt['X'] = '-1.25'
-    y, _ = _solve(model, ('Ca', 'M'))
+    return model
+
+
+@pytest.mark.parametrize('k', [1e8, 1e10])
+def test_k7_late_crossing(backend, k):
+    y, _ = _solve(_late_crossing(backend, k), ('Ca', 'M'))
+    _accurate(y, [0.475, 0.6])
+
+
+def test_k7_late_crossing_forced_sparse(monkeypatch):
+    _require_backend('compiled')
+    monkeypatch.setattr(reaction_backend, '_STAGE_LU', 'sparse')
+    y, _ = _solve(_late_crossing('compiled', 1e8), ('Ca', 'M'))
     _accurate(y, [0.475, 0.6])
 
 
@@ -305,16 +345,23 @@ def test_k12_failed_takeover_solve(monkeypatch, backend):
         with monkeypatch.context() as patch:
             patch.setattr(reaction_backend, '_STAGE_LU', 'dense')
             if backend == 'numpy':
-                def fail(matrix, rhs):
+                solve = rosenbrock._switched_change
+
+                def fail(matrix, rhs, work):
                     if fault == 'singular':
-                        raise np.linalg.LinAlgError('singular takeover system')
+                        return solve(np.zeros_like(matrix), rhs, work)
+                    solve(matrix, rhs, work)
                     return np.full_like(rhs, float(fault))
-                patch.setattr(np.linalg, 'solve', fail)
+
+                patch.setattr(rosenbrock, '_switched_change', fail)
             else:
                 anchor = '    if not _lu(matrix, pivots) or not _solve(matrix, pivots, b):'
                 source = _ros3_numba.CROSSING_SOURCE
                 assert source.count(anchor) == 1
                 injection = '    matrix[:, :] = 0.0\n' if fault == 'singular' else f'    return np.{fault}\n'
+                if fault != 'singular':
+                    anchor = '    norm = 0.0\n    for i in range(len(y)):\n        scale = atol[i]'
+                    assert source.count(anchor) == 1
                 patch.setattr(_ros3_numba, 'CROSSING_SOURCE', source.replace(anchor, injection + anchor))
             y, stats = _solve(_pair(backend, 1e9), names, unresolved=None)
             assert stats.lu_node_factors > stats.node_attempts
@@ -323,6 +370,73 @@ def test_k12_failed_takeover_solve(monkeypatch, backend):
     for y, stats in results[1:]:
         _bitwise(y, results[0][0])
         assert stats == results[0][1]
+
+
+@pytest.mark.parametrize('failed', [False, True], ids=['successful', 'failed'])
+def test_k12_weak_takeover_still_rejects_crossing(monkeypatch, backend, failed):
+    monkeypatch.setattr(reaction_backend, '_STAGE_LU', 'dense')
+    if failed and backend == 'numpy':
+        solve = rosenbrock._switched_change
+
+        def singular(matrix, rhs, work):
+            return solve(np.zeros_like(matrix), rhs, work)
+
+        monkeypatch.setattr(rosenbrock, '_switched_change', singular)
+    elif failed:
+        anchor = '    if not _lu(matrix, pivots) or not _solve(matrix, pivots, b):'
+        source = _ros3_numba.CROSSING_SOURCE
+        assert source.count(anchor) == 1
+        monkeypatch.setattr(_ros3_numba, 'CROSSING_SOURCE', source.replace(
+            anchor, '    matrix[:, :] = 0.0\n' + anchor))
+
+    model = _sat(backend)
+    model.rates['Rd'] = 'kd * M * (K - Ca)'
+    model.constants['kd'] = 1e-3
+    model.dcdt.update(Ca='-Rp + Rd - Rs', M='Rp - Rd')
+    y, stats = _solve(model, ('Ca', 'M'))
+    # After the early crossing, Ca is approximately K - t and dM/dt is
+    # approximately -kd * t * M. The sink correction is below tolerance.
+    mineral = 0.2 * exp(-1e-3 * 0.2**2 / 2)
+    _accurate(y, [0.3 + 0.2 - mineral, mineral])
+    assert stats.node_rejected > 0
+    assert stats.lu_node_factors > stats.node_attempts
+
+
+@pytest.mark.parametrize('nonfinite', ['matrix', 'rhs'])
+def test_n4_nonfinite_takeover_inputs_keep_reverse_norm(monkeypatch, backend, nonfinite):
+    # The second rate takes over. Its switched contribution overflows only
+    # the specified input, while the first rate gives a finite reverse norm.
+    if nonfinite == 'matrix':
+        k1 = np.array([rosenbrock._GAMMA * 1.1])
+        g, G, D = np.array([3.0, -9e307]), np.array([[-4.0], [1e308]]), np.array([[1.0, -2.0]])
+    else:
+        k1 = np.array([5.0])
+        g, G, D = np.array([3.0, -0.1]), np.array([[-4.0], [0.25]]), np.array([[1.0, 1e308]])
+    y, trial, J = np.array([1.0]), np.array([2.1]), np.zeros((1, 1))
+    scale = ATOL + RTOL * trial
+    expected = -(g[0] - 4.0 * k1[0] / rosenbrock._GAMMA) / scale[0]
+
+    if backend == 'numpy':
+        def unexpected(*args):
+            pytest.fail('A nonfinite takeover system reached the linear solver')
+        monkeypatch.setattr(rosenbrock, 'dgetrf', unexpected)
+        with np.errstate(over='ignore'):
+            norm = rosenbrock._crossing_norm(1.0, J, k1, k1, g, G, D, scale, np.eye(1), rosenbrock._Work())
+    else:
+        name = '_test_ros3_nonfinite_takeover'
+        source = _ros3_numba.crossing_driver() + _ros3_numba.CROSSING_DENSE_SOURCE
+        native = reaction_backend._module(reaction_backend._import_numba(), name, source, None,
+                                          {'_GAMMA': rosenbrock._GAMMA})
+        try:
+            stages = np.zeros((5, 1))
+            stages[0], stages[4] = k1, trial
+            norm = native._crossing_norm(
+                y, 1.0, stages, J, np.empty(1), np.empty(1), np.empty(1), np.eye(1),
+                np.zeros(1, dtype=np.int64), np.empty(1), np.empty(2), (g, G, D),
+                RTOL, np.array([ATOL]), np.zeros(8, dtype=np.int64))
+        finally:
+            sys.modules.pop(name)
+    assert norm == pytest.approx(expected)
 
 
 def test_k13_sediment_work_and_endpoints(monkeypatch, backend):
@@ -407,3 +521,124 @@ def test_k17_compiled_template_and_constants():
     for name in ('LIMIT', 'MIN_FACTOR', 'MAX_FACTOR', 'TAKEOVER', 'END'):
         constant = f'_CROSSING_{name}'
         assert scope[constant] == getattr(rosenbrock, constant)
+
+
+
+@pytest.mark.parametrize('rate', ['idle_infinite_feed', 'unfed_overflow', 'absent_mineral'])
+def test_n1_n2_n3_inactive_rates_preserve_sat(backend, rate):
+    names = ('Ca', 'M')
+    tend = 0.1 if rate == 'unfed_overflow' else 0.2
+    reference, reference_stats = _solve(_sat(backend, tend=tend), names)
+    model = _sat(backend, tend=tend)
+    if rate == 'idle_infinite_feed':
+        model.constants['Offset'] = 0.1
+        model.rates['Rb'] = '-Offset'
+        model.dcdt.update(Ca='-Rp - Rs + sqrt(Rb)', M='Rp + sqrt(Rb)')
+    elif rate == 'unfed_overflow':
+        model.add_species('X', 13.0)
+        model.rates['Q'] = '1e308 * sin(X)'
+        model.dcdt['X'] = 'where(X > 20, Q, -100)'
+    else:
+        model.add_species('Z', 0.0, negative_policy='allow')
+        model.rates['Rz'] = 'sqrt(Z) * (0.1 - Ca)'
+        model.dcdt['Z'] = '-Rz'
+    y, stats = _solve(model, names)
+    _bitwise(y, reference)
+    assert stats == reference_stats
+
+
+def test_n4_overflowing_takeover_does_not_accept_step(backend):
+    model = _batch(backend, {'A': 1.0}, {'R1': '3 - 4 * (A - 1)', 'R2': '1e308 * ((A - 1) - 0.9)'},
+                   {'A': 'R1 - 2 * R2 + 4 * (A - 1) - 1.9'}, {}, tend=1.0, dt=1.0)
+    with np.errstate(over='ignore', invalid='ignore'), pytest.raises(NumericalInstabilityError, match=r"species 'A'"):
+        model.solve(verbose=False)
+
+
+@pytest.mark.parametrize('dt', [None, 0.1, 3.0], ids=['sat', 'decay-short', 'decay-long'])
+def test_n5_infinite_counted_feed_retries(backend, dt):
+    names = ('Ca', 'M')
+    if dt is None:
+        model = _sat(backend)
+        _, plain = _solve(_sat(backend), names)
+        reference = [0.3, 0.2]
+        model.dcdt['Ca'] = '-a * (b * Rp) - Rs'
+    else:
+        model = _decay(backend, dt)
+        _, plain = _solve(_decay(backend, dt), names)
+        reference = [0.211404773, 0.538808159]
+        model.dcdt['Ca'] = 'Rx - a * (b * Rp) - Rs'
+    model.constants.update(k=1e-301, a=1e155, b=1e154)
+    model.dcdt['M'] = 'a * (b * Rp)'
+    y, stats = _solve(model, names)
+    _accurate(y, reference)
+    assert stats.node_rejected > plain.node_rejected
+    if dt is not None:
+        assert stats.node_attempts <= 2 * plain.node_attempts
+
+
+def test_n6_failed_late_solve_retries(monkeypatch, backend):
+    monkeypatch.setattr(reaction_backend, '_STAGE_LU', 'dense')
+    if backend == 'numpy':
+        step = rosenbrock._ros3_step
+
+        def invalid_late_factors(*args):
+            trial, error, valid, k1, factors = step(*args)
+            # The ordinary stages are complete. Only the diagnostic solve
+            # receives these factors.
+            bad_factors = [(k, np.full_like(lu, np.nan), pivots) for k, lu, pivots in factors]
+            return trial, error, valid, k1, bad_factors
+
+        monkeypatch.setattr(rosenbrock, '_ros3_step', invalid_late_factors)
+    else:
+        source = _ros3_numba.CROSSING_DENSE_SOURCE
+        anchor = 'return _solve(matrix, pivots, late)'
+        assert source.count(anchor) == 1
+        monkeypatch.setattr(_ros3_numba, 'CROSSING_DENSE_SOURCE', source.replace(anchor, 'return False'))
+    y, stats = _solve(_sat(backend), ('Ca', 'M'))
+    _accurate(y, [0.3, 0.2])
+    assert stats.node_rejected > 2
+
+
+def test_n6_refused_sparse_late_solve_uses_dense_factors(monkeypatch):
+    _require_backend('compiled')
+    monkeypatch.setattr(reaction_backend, '_STAGE_LU', 'sparse')
+    names = ('Ca', 'M')
+    reference, reference_stats = _solve(_late_crossing('compiled', 1e8), names)
+    source = _ros3_numba.CROSSING_SPARSE_SOURCE
+    anchor = 'if _sparse_solve(lu, original, k1, late, tiny):'
+    assert source.count(anchor) == 1
+    monkeypatch.setattr(_ros3_numba, 'CROSSING_SPARSE_SOURCE', source.replace(anchor, 'if False:'))
+    y, stats = _solve(_late_crossing('compiled', 1e8), names)
+    _bitwise(y, reference)
+    assert stats == replace(reference_stats, lu_node_factors=reference_stats.lu_node_factors + 13)
+
+
+def test_n7_old_recorder_stats_read_attach_append_export(tmp_path):
+    import pandas as pd
+
+    model = _batch('numpy', {'A': 0.7, 'P': 0.2}, {'R': 'A / (A + 1)'},
+                   {'A': '-R', 'P': 'R'}, {}, streaming=True)
+    recorder = Recorder(model)
+    recorder.append(model.step(0.1))
+    state = recorder.__getstate__()
+    # Represent a 4.33.0 state and also exercise short numeric and text columns.
+    del state['_reaction_stats']['node_crossing_unresolved']
+    state['_clamp_summary']['max_correction'] = []
+    state['_reaction_stats']['last_route'] = []
+    del state['_monolithic_stats']['backend']
+
+    restored = Recorder.__new__(Recorder)
+    restored.__setstate__(state)
+    column = 'reaction_node_crossing_unresolved'
+    old = restored.solver_stats()
+    assert np.isnan(old[column].iloc[0])
+    assert np.isnan(old['clamp_max_correction'].iloc[0])
+    assert old['reaction_last_route'].iloc[0] is None
+    assert restored._monolithic_stats['backend'] == [None]
+
+    restored.attach(model)
+    restored.append(model.step(0.1))
+    assert_array_equal(restored.solver_stats()[column], [np.nan, 0.0])
+    path = tmp_path / 'solver-stats.csv'
+    restored.solver_stats().to_csv(path, index=False)
+    assert_array_equal(pd.read_csv(path)[column], [np.nan, 0.0])

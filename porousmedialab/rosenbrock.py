@@ -165,31 +165,56 @@ def _factor_and_accept(y, trial, error, valid, rtol, atol, lower=None, f=None):
     return factor, accept, positivity
 
 
+def _linear_rates(g, G, change):
+    moving = change != 0.0
+    return g + G[:, moving] @ change[moving]
+
+
+def _reverse_norm(h, g, D, linear, scale):
+    counted = (g > 0.0) & ~(linear >= 0.0)
+    feeds, reversed_rates = np.abs(D[:, counted]), -linear[counted]
+    if not (np.isfinite(feeds).all() and np.isfinite(reversed_rates).all()):
+        return np.inf
+    norm = np.max(h * (feeds @ reversed_rates) / scale)
+    return norm if np.isfinite(norm) else np.inf
+
+
+def _switched_change(matrix, rhs, work):
+    """Reuse the stage solver for the switched system and its finite checks."""
+    if not np.isfinite(rhs).all():
+        return None
+    factors, valid = _factor_blocks(matrix[None], work)
+    change = _solve_stage(factors, rhs[:, None], valid)
+    return change[:, 0] if valid[0] else None
+
+
 def _crossing_norm(h, J, k1, late, g, G, D, scale, eye, work):
     """Measure the reverse transfer in tolerance units at two linear states."""
-    active = g > 0.0
+    fed = (D != 0.0).any(axis=0)
+    g, G, D = g[fed], G[fed], D[:, fed]
+    end = k1 + _CROSSING_END * late
+    if not np.isfinite(end).all():
+        return np.inf
+
     worst, linear = 0.0, g
-    for change in (k1, k1 + _CROSSING_END * late):
-        rates = g + G @ change
-        reverse = np.where(active & (rates < 0.0), -rates, 0.0)
-        norm = np.fmax.reduce(h * (np.abs(D) @ reverse) / scale)
+    for change in (k1, end):
+        rates = _linear_rates(g, G, change)
+        norm = _reverse_norm(h, g, D, rates, scale)
         if norm > worst:
             worst, linear = norm, rates
 
     # If an idle rate takes over, test the net change after both switches.
-    starts = (g <= 0.0) & (linear > 0.0)
-    if worst <= 1.0 or not starts.any():
+    starts = (g <= 0.0) & ~(linear <= 0.0)
+    if worst <= 1.0 or not np.isfinite(worst) or not starts.any():
         return worst
-    stops = active & (linear < 0.0)
-    switched = starts | stops
-    weights = np.where(starts[switched], 1.0, -1.0)
-    feeds = D[:, switched] * weights
-    matrix = eye - (_GAMMA * h) * (J + feeds @ G[switched])
-    rhs = h * (feeds @ linear[switched])
-    work.lu_node_factors += 1
-    try:
-        change = np.linalg.solve(matrix, rhs)
-    except np.linalg.LinAlgError:
+    switched = starts | ((g > 0.0) & ~(linear >= 0.0))
+    feeds = D[:, switched] * np.where(starts[switched], 1.0, -1.0)
+    slopes, rates = G[switched], linear[switched]
+    if not (np.isfinite(feeds).all() and np.isfinite(slopes).all() and np.isfinite(rates).all()):
+        return worst
+    matrix = eye - (_GAMMA * h) * (J + feeds @ slopes)
+    change = _switched_change(matrix, h * (feeds @ rates), work)
+    if change is None:
         return worst
     corrected = np.max(np.abs(change) / scale)
     if not np.isfinite(corrected):
@@ -278,18 +303,21 @@ class _Integration:
     def _control_crossings(self, nodes, step, y, trial, k1, factors, rtol, atol, factor, accept):
         g, G, D = (values[..., nodes] for values in self.crossings)
         # Extrapolate from gamma*h to screen out rates that cannot cross in this step.
-        linear = g + np.einsum('rjn,jn->rn', G, k1)
-        candidates = accept & ((g > 0.0) & (linear <= (1.0 - _GAMMA) * g)).any(axis=0)
+        active = accept & (g > 0.0) & (D != 0.0).any(axis=0)
+        slopes = np.where(active[:, None, :] & (k1 != 0.0), G, 0.0)
+        linear = g + np.einsum('rjn,jn->rn', slopes, k1)
+        candidates = (active & ~(linear > (1.0 - _GAMMA) * g)).any(axis=0)
         if not candidates.any():
             return
         solved = candidates.copy()
         late = _solve_stage(factors, k1, solved)
-        late[:, ~solved] = 0.0
         scale = atol + rtol * np.maximum(np.abs(y), np.abs(trial))
         for k in np.flatnonzero(candidates):
             node, h = nodes[k], step[k]
-            norm = _crossing_norm(h, self.J[node], k1[:, k], late[:, k], g[:, k], G[..., k],
-                                  D[..., k], scale[:, k], self.eye, self.work)
+            norm = np.inf
+            if solved[k]:
+                norm = _crossing_norm(h, self.J[node], k1[:, k], late[:, k], g[:, k], G[..., k],
+                                      D[..., k], scale[:, k], self.eye, self.work)
             if norm <= 1.0:
                 continue
             shrink = min(max(0.9 / norm, _CROSSING_MIN_FACTOR), _CROSSING_MAX_FACTOR)
