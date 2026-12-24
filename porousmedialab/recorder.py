@@ -1049,3 +1049,12 @@ class Recorder:
     def __setstate__(self, state):
         self.__dict__.update(state)
         self._model = None
+        rows = len(self._step_data['t1'])
+        for columns, fields in (
+            (self._clamp_summary, ((name, True) for name in _CLAMP_SUMMARY_FIELDS)),
+            (self._reaction_stats, _REACTION_STATS_FIELDS),
+            (self._monolithic_stats, _MONOLITHIC_STATS_FIELDS),
+        ):
+            for name, numeric in fields:
+                values = columns.setdefault(name, [])
+                values.extend([np.nan if numeric else None] * (rows - len(values)))

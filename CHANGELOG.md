@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ReactionSolverStats.node_crossing_unresolved` counts steps accepted when the crossing check calls for a retry and none is available.
 
 ### Fixed
-- `batched_stiff` detects reverse transfer when an automatically clamped rate switches off inside an operator-split step and retries with a smaller step (#162). Earlier versions could remove mineral through a precipitation-only rate or deplete a product. Results change for models whose clamped net rates can change sign, such as `k * (Omega - 1)`.
+- `batched_stiff` detects reverse transfer when an automatically clamped rate switches off inside an operator-split step and retries with a smaller step (#162). Earlier versions could remove mineral through a precipitation-only rate or deplete a product. Results change for models whose clamped net rates can change sign, such as `k * (Omega - 1)`. Models without such rates are bitwise unchanged.
 
 ## [4.33.0] - 2026-12-23
 
