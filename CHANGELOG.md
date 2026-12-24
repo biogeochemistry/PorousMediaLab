@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [4.34.0] - 2026-12-23
+## [4.34.0] - 2026-12-24
 
 ### Added
 - `ReactionSolverStats.node_crossing_unresolved` counts steps accepted when the crossing check calls for a retry and none is available.

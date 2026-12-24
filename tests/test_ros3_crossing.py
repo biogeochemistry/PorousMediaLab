@@ -215,6 +215,44 @@ def test_crossing_lowering_preserves_eligibility(monkeypatch, crossing_model, cr
             reaction_backend._cache_key(off, driver, tableau, None))
 
 
+@pytest.mark.parametrize('coefficient', [
+    2, np.int32(2), np.int64(2), 2.0,
+    np.array([2, -3], dtype=np.int32), np.array([2, -3], dtype=np.int64),
+    np.array([2.0, -3.0]),
+], ids=['int', 'int32', 'int64', 'float', 'int32-array', 'int64-array', 'float-array'])
+@pytest.mark.parametrize('rate, rhs, crossing', [
+    ('A - 0.5', '-2 * R * (A > 0.1) * n', True),
+    ('A - 0.5', '0 - (A > 0.1) * (R * n) * 2', True),
+    ('-n', '1.0 * R - A', False),
+    ('where(A > 0.5, 3, 0) - 1', '-(R ** (A > 0.2))', False),
+], ids=['scaled', 'scaled-distributed', 'constant', 'piecewise'])
+def test_crossing_feeds_preserve_binding(monkeypatch, rate, rhs, crossing, coefficient):
+    def lower():
+        constants = {'n': coefficient}
+        program = reaction_ir.compile_reactions(('A',), {}, constants, {'R': rate}, {'A': rhs}, N=2)
+        lowered = reaction_lowering.lower(program)
+        lowered.params(constants, 2)
+        return program, lowered
+
+    if crossing and np.ndim(coefficient) and coefficient.dtype == np.int32:
+        # The existing compiled ABI cannot pack a live int32 array.
+        for enabled in (False, True):
+            with monkeypatch.context() as patch:
+                patch.setattr(reaction_ir, '_CROSSING_CONTROL', enabled)
+                with pytest.raises(reaction_ir.UnsupportedReaction, match='unsupported_compiled_binding'):
+                    lower()
+        return
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reaction_ir, '_CROSSING_CONTROL', False)
+        off_program, off = lower()
+    on_program, on = lower()
+    assert on.crossings == crossing
+    if not crossing:
+        assert on_program.source == off_program.source
+        assert (on.source, on.key) == (off.source, off.key)
+
+
 def _crossing_and_jacobian_gradients(monkeypatch, dcdt, rates, constants, states, zero_floor, kink,
                                      *, allow_negative=()):
     """Use the step Jacobian's own differentiation pass for the raw rate arguments."""
@@ -286,6 +324,7 @@ def test_t4_crossing_gradient_keeps_boolean_kink_classification(monkeypatch):
     assert_array_equal(g_on, g_off)
     assert g_on[0, 2] == 0.0
     assert_array_equal(on, off)
+    assert_array_equal(on[0, 0], [1.0, 0.0, 1.0])
     assert on_nodes == off_nodes
 
 

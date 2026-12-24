@@ -196,9 +196,8 @@ def _merge_kind(lkind, rkind):
 class _Tangents:
     """Forward-mode derivatives, with absent directions represented structurally."""
 
-    def __init__(self, graph, *, preserve_unit_products=False):
+    def __init__(self, graph):
         self.graph = graph
-        self._preserve_unit_products = preserve_unit_products
         self.add = graph.add
         self.zero, self.one = graph.lit(0.0), graph.lit(1.0)
         self._zero_raw = {}
@@ -315,11 +314,10 @@ class _Tangents:
         return self.add(op, a, b)
 
     def _multiply(self, a, b):
-        if not self._preserve_unit_products:
-            if a == self.one:
-                return b
-            if b == self.one:
-                return a
+        if a == self.one:
+            return b
+        if b == self.one:
+            return a
         return self._binop('mul', a, b)
 
     def _mask1(self, col, derivative):
@@ -497,8 +495,12 @@ class _Tangents:
         return tuple(i for i in _reachable(nodes, outputs)
                      if nodes[i][0] == 'relu' and not self._nonneg(nodes[i][1][0]))
 
-    def crossing_feeds(self, outputs, clamps):
+    def crossing_feeds(self, outputs, clamps, raw):
         """Differentiate the RHS with respect to perturbations of clamp outputs."""
+        # Broadcast one like a step tangent. A scalar literal could hoist the
+        # first product and erase its floating type in compiled lowering.
+        gate = self.add('gt', raw, self.zero)
+        unit = self.add('where', gate, self.one, self.one)
         slots = {index: r for r, index in enumerate(clamps)}
         previous = [{} for _ in range(max(outputs) + 1)]
         for index in _reachable(self.graph.nodes, outputs):
@@ -508,7 +510,7 @@ class _Tangents:
             directions = self._derive(index, op, args, previous)
             if index in slots:
                 # A nested clamp carries its input directions and its own perturbation.
-                directions = {**directions, slots[index]: (0, self.one)}
+                directions = {**directions, slots[index]: (0, unit)}
             previous[index] = directions
         feeds = [[] for _ in clamps]
         for row, output in enumerate(outputs):
@@ -1181,6 +1183,31 @@ def _lower_rates(graph, bindings, assigned, plan, rates, non_negative_rates):
     return rate_ids
 
 
+def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, non_negative_rates):
+    tangents = _Tangents(graph)
+    clamps = tangents.crossing_rates(outputs) if non_negative_rates and _CROSSING_CONTROL else ()
+    arguments = [graph.nodes[index][1][0] for index in clamps]
+    # Share the Jacobian's derivative operations and kink decisions. Casting
+    # a seed early can change integer arithmetic before the binary64 store.
+    offset = len(rate_ids)
+    jacobian, rates = tangents.jacobian(seeds, outputs, ph_root, extra_outputs=[*rate_ids, *arguments])
+    rate_jac, gradients = {}, {}
+    for (row, column), derivative in rates.items():
+        if row < offset:
+            rate_jac[row, column] = derivative
+        else:
+            gradients.setdefault(row - offset, []).append((column, derivative))
+    if not gradients:
+        return jacobian, rate_jac, ()
+    # A clamp without a gradient cannot switch in the linear model.
+    watched = tuple(clamps[row] for row in gradients)
+    feeds = _Tangents(graph).crossing_feeds(outputs, watched, raw[0])
+    # Predicate-only uses have no feed derivative.
+    crossings = tuple((arguments[row], tuple(gradients[row]), tuple(feed))
+                      for row, feed in zip(gradients, feeds) if feed)
+    return jacobian, rate_jac, crossings
+
+
 def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative,
               implicit_ph=None, zero_floor=()):
     effective_zero = frozenset(zero_floor) - frozenset(allow_negative) if zero_floor else ()
@@ -1206,25 +1233,8 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
         _lower(graph, bindings, assigned, 'dcdt', name, plan.dcdt[name],
                display=dcdt[name], origins=plan.origins)
         for name in species)
-    tangents = _Tangents(graph)
-    clamps = tangents.crossing_rates(outputs) if non_negative_rates and _CROSSING_CONTROL else ()
-    arguments = [graph.nodes[index][1][0] for index in clamps]
-    # Share the Jacobian's derivative operations and kink decisions. Casting
-    # a seed early can change integer arithmetic before the binary64 store.
-    jacobian, rate_jac = tangents.jacobian(seeds, outputs, ph_root, extra_outputs=[*rate_ids, *arguments])
-    crossings = ()
-    if clamps:
-        offset = len(rate_ids)
-        gradients = [[] for _ in clamps]
-        for (row, column), derivative in rate_jac.items():
-            if row >= offset:
-                gradients[row - offset].append((column, derivative))
-        rate_jac = {key: derivative for key, derivative in rate_jac.items() if key[0] < offset}
-        # Feed sensitivities are separate binary64 perturbations of clamp outputs.
-        feeds = _Tangents(graph, preserve_unit_products=True).crossing_feeds(outputs, clamps)
-        # A clamp reached through predicates alone cannot transfer material.
-        crossings = tuple((arg, tuple(gradient), tuple(feed))
-                          for arg, gradient, feed in zip(arguments, gradients, feeds) if feed)
+    jacobian, rate_jac, crossings = _crossing_jacobians(
+        graph, seeds, outputs, rate_ids, ph_root, raw, non_negative_rates)
     return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs,
                       MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac), crossings)
 
