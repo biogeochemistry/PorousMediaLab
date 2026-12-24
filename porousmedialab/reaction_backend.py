@@ -552,7 +552,7 @@ def _live_params(model, lowering, constants, size):
     return params, guards
 
 
-def integrate(model, program, Y0, constants, counts):
+def integrate(model, program, Y0, constants, counts, clip=True):
     """Advance the raw states using the model's compiled backend configuration."""
     numba = _import_numba()
     if model.ode_max_substeps > _MAX_ATTEMPTS:
@@ -571,16 +571,41 @@ def integrate(model, program, Y0, constants, counts):
     params, guards = _live_params(model, lowering, constants, size)
     threads = model.reaction_threads
     run = _dispatcher(numba, lowering, threads > 1)
-    lower = model._positivity_floor(Y)
+    lower = model._positivity_floor(Y, clip=clip)
     work = np.zeros((size, 8), dtype=np.int64)
     failures = np.zeros((size, 5), dtype=np.int64)
     clocks = np.zeros((size, 2))
-    args = (Y, dt, params, guards, float(model.rtol), model._reaction_atol(), lower,
-            model.ode_max_substeps, work, failures, clocks)
-    if threads == 1:
-        run(*args)
-    else:
-        _run_parallel(numba, threads, run, args)
+    rtol, atol = float(model.rtol), model._reaction_atol()
+
+    def advance(states, parameters, guard_rows, floor, counters, status, times):
+        args = (states, dt, parameters, guard_rows, rtol, atol, floor,
+                model.ode_max_substeps, counters, status, times)
+        if threads == 1:
+            run(*args)
+        else:
+            _run_parallel(numba, threads, run, args)
+
+    advance(Y, params, guards, lower, work, failures, clocks)
+    repeated = {}
+    codes = failures[:, 0]
+    if clip and codes.any() and work[:, 6].any():
+        repeat_lower = model._positivity_floor(Y0, clip=False)
+        counts.clip_pass_rejected = not np.array_equal(lower, repeat_lower)
+        stopped = np.flatnonzero(((codes == 2) | (codes == 3)) & (work[:, 6] > 0))
+        if counts.clip_pass_rejected and stopped.size:
+            states = np.ascontiguousarray(Y0[:, stopped], dtype=np.float64)
+            retry_work = np.zeros_like(work[stopped])
+            retry_failures = np.zeros_like(failures[stopped])
+            retry_clocks = np.zeros_like(clocks[stopped])
+            advance(states, np.ascontiguousarray(params[:, stopped]),
+                    np.ascontiguousarray(guards[:, stopped]), repeat_lower,
+                    retry_work, retry_failures, retry_clocks)
+            repeated = {int(node): _FAILURES[codes[node]] for node in stopped}
+            Y[:, stopped] = states
+            work[stopped] += retry_work
+            failures[stopped] = retry_failures
+            clocks[stopped] = retry_clocks
     _raise_failure(failures, clocks, dt)
+    counts.repeated.update(repeated)
     _accumulate(counts, work)
     return Y, counts

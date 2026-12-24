@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.34.1] - 2026-12-24
+
+### Fixed
+- Operator-split `batched_stiff` limits the mass created when a `negative_policy='clip'` species runs out inside a reaction step for sinks that vanish with their reactant and complete with the depletion floor. The amount is about one `atol` per node and call, or `1.4e-14` of the initial profile peak if that is larger. Both ROS3 backends reject a trial that crosses below the negative of that limit and retry with a smaller step, as they already do for `'raise'` species. Earlier versions accepted the step, gave the products the full turnover and clipped the reactant. Results change for models in which a `'clip'` species runs out. `'raise'` and `'allow'` models are bitwise unchanged. `node_positivity_rejected` includes the new retries. Sinks that ignore their reactant can require more attempts and still rely on the clip.
+- If a node reaches `ode_max_substeps` or its step size underflows after a positivity rejection, the solver repeats that node without the `'clip'` floor and keeps any `'raise'` floors. If a solver error still ends a call after a positivity rejection, the solver repeats the whole call with the 4.34.0 floors and fallback order. A successful repeat warns once per model. The reported attempt count can reach twice `ode_max_substeps` after a node repeat. After a whole-call repeat, only the replacement pass contributes to the statistics.
+- In mixed `'clip'` and `'raise'` models, the finer steps can detect negative values that earlier versions stepped over. `NegativeConcentrationError` still applies at commit. With the default `negative_tol`, a small solver error can also trigger a stop, as in earlier versions. An explicit `negative_tol` lets you choose that limit.
+
 ## [4.34.0] - 2026-12-24
 
 ### Added

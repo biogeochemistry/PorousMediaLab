@@ -1,6 +1,6 @@
 """Per-node adaptive ROS3 for autonomous, pointwise reaction systems."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.linalg.lapack import dgetrf, dgetrs
@@ -84,6 +84,8 @@ class _Work:
     last_backend: str | None = None
     last_backend_fallback: str | None = None
     node_crossing_unresolved: int = 0
+    repeated: dict[int, str] = field(default_factory=dict)
+    clip_pass_rejected: bool = False
 
 
 def _factor_blocks(matrix, work):
@@ -146,7 +148,7 @@ def _ros3_step(program, constants, nodes, y, f0, J, h, eye, work):
 def _crosses_floor(y, f, trial, lower):
     # Guard nonnegative starts and upward-moving starts in [floor, 0).
     # A genuine crossing from the band reaches the concentration check at commit.
-    floor = lower[:, None]
+    floor = lower[:, None] if lower.ndim == 1 else lower
     guarded = (y >= 0.0) | ((y >= floor) & (f > 0.0))
     return ((trial < floor) & guarded).any(axis=0)
 
@@ -223,7 +225,7 @@ def _crossing_norm(h, J, k1, late, g, G, D, scale, eye, work):
 
 
 class _Integration:
-    def __init__(self, Y, dt):
+    def __init__(self, Y, dt, repeat_lower):
         self.Y = np.array(Y, dtype=np.float64, copy=True, order='C')
         species, size = self.Y.shape
         self.dt = dt
@@ -236,6 +238,24 @@ class _Integration:
         self.eye = np.eye(species)
         self.work = _Work()
         self.crossings = None
+        self.repeat_lower = repeat_lower
+        if repeat_lower is not None:
+            self.initial = np.asarray(Y, dtype=np.float64)
+            self.positivity_rejected = np.zeros(size, dtype=bool)
+            self.prior_tries = np.zeros(size, dtype=int)
+
+    def _restart(self, nodes, exhausted):
+        self.work.repeated.update(
+            (int(node), 'attempt_limit' if limit else 'step_underflow')
+            for node, limit in zip(nodes, exhausted))
+        self.Y[:, nodes] = self.initial[:, nodes]
+        self.t[nodes] = 0.0
+        self.h[nodes] = self.dt
+        self.prior_tries[nodes] = self.tries[nodes]
+        self.tries[nodes] = 0
+        self.fresh[nodes] = True  # Recompute the RHS, Jacobian and crossing data.
+        if self.crossings is not None:
+            self.crossing_rejects[nodes] = 0
 
     def _fail(self, reason, node, step):
         hint = '. Increase ode_max_substeps to allow more attempts.' if reason == 'attempt_limit' else ''
@@ -248,6 +268,14 @@ class _Integration:
         step = np.minimum(self.h[nodes], self.dt - t)
         exhausted = self.tries[nodes] >= max_attempts
         blocked = (t + step == t) | (step <= 0)
+        if self.repeat_lower is not None:
+            restart = ((exhausted | blocked) & self.positivity_rejected[nodes]
+                       & (self.prior_tries[nodes] == 0))
+            if restart.any():
+                self._restart(nodes[restart], exhausted[restart])
+                step[restart] = self.dt
+                exhausted[restart] = False
+                blocked[restart] = False
         failed = np.flatnonzero(exhausted | blocked)
         if failed.size:
             k = failed[0]
@@ -344,21 +372,30 @@ class _Integration:
             trial, error, valid, k1, factors = _ros3_step(
                 program, constants, nodes, y, f, self.J[nodes], step,
                 self.eye, self.work)
+            floors = lower
+            if self.work.repeated:
+                floors = np.where(self.prior_tries[nodes] != 0, self.repeat_lower[:, None], lower[:, None])
             factor, accept, positivity = _factor_and_accept(
-                y, trial, error, valid, rtol, atol, lower, f)
+                y, trial, error, valid, rtol, atol, floors, f)
+            if self.repeat_lower is not None:
+                self.positivity_rejected[nodes] |= positivity
             if rates:
                 self._control_crossings(nodes, step, y, trial, k1, factors, rtol, atol, factor, accept)
             self._advance(nodes, step, trial, factor, accept, positivity)
 
 
-def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=None, lower=None):
+def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=None, lower=None,
+              repeat_lower=None):
     """Advance species-major states, returning the raw endpoint and work counts.
 
     ``lower`` is the per-species positivity floor (``-inf`` = unguarded), or
-    None for no positivity rejection. ``atol`` is a scalar or one value per
-    species row of ``Y0``.
+    None for no positivity rejection. After a step limit with a positivity
+    rejection, the affected node can start over once with ``repeat_lower``.
+    ``atol`` is a scalar or one value per species row of ``Y0``.
     """
-    workspace = _Integration(Y0, dt)
+    if np.array_equal(lower, repeat_lower):
+        repeat_lower = None
+    workspace = _Integration(Y0, dt, repeat_lower)
     if np.ndim(atol):
         atol = np.asarray(atol, dtype=np.float64)
         if atol.shape != workspace.Y.shape[:1]:
@@ -372,5 +409,10 @@ def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=No
             if workspace.Y.size:
                 workspace.run(program, constants, rtol, atol, max_attempts, lower)
     finally:
-        workspace.work.max_node_attempts = int(workspace.tries.max(initial=0))
+        if workspace.repeat_lower is not None:
+            workspace.work.clip_pass_rejected = bool(workspace.positivity_rejected.any())
+        tries = workspace.tries
+        if workspace.work.repeated:
+            tries = tries + workspace.prior_tries
+        workspace.work.max_node_attempts = int(tries.max(initial=0))
     return workspace.Y, workspace.work

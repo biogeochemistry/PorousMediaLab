@@ -515,23 +515,22 @@ def test_t4b_parked_state_parity():
 
 
 # ---------------------------------------------------------------------------
-# T5: negative_tol=0.0, all-'clip', 'allow', and _POSITIVITY_REJECTION=False
+# T5: negative_tol=0.0, 'allow', and _POSITIVITY_REJECTION=False
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize('backend', BACKENDS)
-@pytest.mark.parametrize('policy', ('clip', 'allow'))
-def test_t5_clip_and_allow_bitwise_unchanged(backend, policy, monkeypatch):
+def test_t5_allow_bitwise_unchanged(backend, monkeypatch):
     _require_backend(backend)
-    on_col = _monod_column(backend, atol=1e-6, tend=0.5, negative_policy=policy, negative_tol=1e-8)
+    on_col = _monod_column(backend, atol=1e-6, tend=0.5, negative_policy='allow', negative_tol=1e-8)
     on_col.solve(verbose=False)
-    on_batch = _zero_order_batch(backend, negative_policy=policy, negative_tol=1e-8)
+    on_batch = _zero_order_batch(backend, negative_policy='allow', negative_tol=1e-8)
     on_batch.solve(verbose=False)
 
     with monkeypatch.context() as m:
         m.setattr(rosenbrock, '_POSITIVITY_REJECTION', False)
-        off_col = _monod_column(backend, atol=1e-6, tend=0.5, negative_policy=policy, negative_tol=1e-8)
+        off_col = _monod_column(backend, atol=1e-6, tend=0.5, negative_policy='allow', negative_tol=1e-8)
         off_col.solve(verbose=False)
-        off_batch = _zero_order_batch(backend, negative_policy=policy, negative_tol=1e-8)
+        off_batch = _zero_order_batch(backend, negative_policy='allow', negative_tol=1e-8)
         off_batch.solve(verbose=False)
 
     assert on_col.reaction_solver_stats == off_col.reaction_solver_stats
@@ -605,11 +604,12 @@ def test_t6_positivity_floor_vector(monkeypatch):
     lower = model._positivity_floor(initial)
     assert lower.dtype == np.float64
     assert lower.flags['C_CONTIGUOUS']
-    assert_array_equal(lower, [-1e-8, -np.inf, -np.inf, -np.inf])
+    assert_array_equal(lower, [-1e-8, -1e-5, -np.inf, -np.inf])
+    assert_array_equal(model._positivity_floor(initial, clip=False), [-1e-8, -np.inf, -np.inf, -np.inf])
 
-    # negative_tol = 0.0 -> all -inf
+    # negative_tol = 0.0 disables the 'raise' floor only
     model.negative_tol = 0.0
-    assert_array_equal(model._positivity_floor(initial), np.full(4, -np.inf))
+    assert_array_equal(model._positivity_floor(initial), [-np.inf, -1e-5, -np.inf, -np.inf])
 
     # negative_tol = None -> -(atol + rtol * max_finite |row|), NaN ignored, uses initial (not profiles)
     model.negative_tol = None
@@ -621,12 +621,12 @@ def test_t6_positivity_floor_vector(monkeypatch):
         [10.0, 15.0, 20.0],
     ])
     expected_tol = model.atol + model.rtol * 4.0
-    assert_array_equal(model._positivity_floor(probe), [-expected_tol, -np.inf, -np.inf, -np.inf])
+    assert_array_equal(model._positivity_floor(probe), [-expected_tol, -1e-5, -np.inf, -np.inf])
 
     # All-NaN row uses scale 0 -> -atol
     all_nan = probe.copy()
     all_nan[0, :] = np.nan
-    assert_array_equal(model._positivity_floor(all_nan), [-model.atol, -np.inf, -np.inf, -np.inf])
+    assert_array_equal(model._positivity_floor(all_nan), [-model.atol, -1e-5, -np.inf, -np.inf])
 
     # Private escape disables guarding completely
     with monkeypatch.context() as m:
@@ -637,7 +637,9 @@ def test_t6_positivity_floor_vector(monkeypatch):
     clip_model = Batch(1.0, 0.1, 'batched_stiff', N=2, negative_policy='clip', negative_tol=1e-7)
     clip_model.add_species('A', [1.0, 2.0])
     clip_model.add_species('B', [1.0, 2.0], negative_policy='raise')
-    assert_array_equal(clip_model._positivity_floor(np.ones((2, 2))), [-np.inf, -1e-7])
+    assert_array_equal(clip_model._positivity_floor(np.ones((2, 2))), [-1e-6, -1e-7])
+    clip_model.atol = 1e-18  # below the round-off of the profile
+    assert_array_equal(clip_model._positivity_floor(np.full((2, 2), 3.0)), [-3.0 * 64 * 2.0**-52, -1e-7])
 
     # Implicit pH: solver-owned pH and Bg are unguarded; physical 'raise' species guarded
     ph_model = _implicit_ph_model('batch', 'numpy')

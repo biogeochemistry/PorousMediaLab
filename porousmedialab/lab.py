@@ -474,7 +474,7 @@ class Lab:
                 ``'batched_stiff'`` fallback: ``'LSODA'`` (default), ``'BDF'``,
                 ``'Radau'``, ``'RK45'``, ``'RK23'``, or ``'DOP853'``.
                 ``'scipy_sequential'`` supports ``'LSODA'`` only.
-            ode_max_substeps (int): Attempts per node and batched reaction call
+            ode_max_substeps (int): Attempts per node and solver pass
                 (default: 4096).
             non_negative_rates (bool): ``True`` (default) sets negative rate
                 values to zero. ``False`` keeps them, for reversible kinetics.
@@ -1162,7 +1162,7 @@ class Lab:
 
     @property
     def ode_max_substeps(self):
-        """Maximum ROS3 attempts per node in one reaction call."""
+        """Maximum ROS3 attempts per node in one solver pass."""
         return self._ode_max_substeps
 
     @ode_max_substeps.setter
@@ -2704,13 +2704,13 @@ class Lab:
                 policies[name] = model
         return policies
 
-    def _positivity_floor(self, initial):
+    def _positivity_floor(self, initial, *, clip=True):
         """Per-species floor for batched ROS3 positivity rejection.
 
         Species with policy 'raise' and a positive reaction-stage tolerance
-        get -tolerance; every other species gets -inf (unguarded). With
-        negative_tol=None the tolerance uses the initial profile only, so it
-        never exceeds the tolerance of the reaction-stage check.
+        get -tolerance, based on the initial profile. Clip species use their
+        absolute solver tolerance with a round-off allowance, unless this is a
+        second pass. Other rows are unguarded.
         """
         lower = np.full(len(initial), -np.inf, dtype=np.float64)
         if not rosenbrock._POSITIVITY_REJECTION:
@@ -2720,6 +2720,11 @@ class Lab:
                 tolerance = float(self._negative_tolerance(initial[idx], None, self._atol_of(name)))
                 if tolerance > 0.0:
                     lower[idx] = -tolerance
+            elif clip and policy == 'clip' and not (name == 'pH' and self.ph_coupling == 'implicit'):
+                profile = initial[idx]
+                peak = np.max(np.abs(profile), where=np.isfinite(profile), initial=0.0)
+                round_off = 64 * np.finfo(np.float64).eps * peak
+                lower[idx] = -max(self._atol_of(name), round_off)
         return lower
 
     def _zero_floor_species(self, policies=None):
@@ -3209,7 +3214,7 @@ class Lab:
         counters = {
             name: value + getattr(previous, name)
             for name, value in vars(work).items()
-            if name not in ('last_backend', 'last_backend_fallback')
+            if name not in ('last_backend', 'last_backend_fallback', 'repeated', 'clip_pass_rejected')
         }
         counters['max_node_attempts'] = max(previous.max_node_attempts, work.max_node_attempts)
         correction = np.abs(clipped - raw)
@@ -3223,6 +3228,17 @@ class Lab:
             max_clip_correction=max(previous.max_clip_correction, float(correction.max(initial=0))),
             **counters)
 
+    def _warn_clip_repeat(self, cause, count):
+        if self.__dict__.get('_clip_repeat_warned', False):
+            return
+        warnings.warn(
+            f'batched_stiff: {cause}. '
+            f"{count} node(s) solved again without the 'clip' depletion check. "
+            'Clipping can create mass there. Set atol at or below the smallest '
+            'half-saturation constant, or use a smaller dt.',
+            RuntimeWarning, stacklevel=_reaction_warning_stacklevel())
+        self._clip_repeat_warned = True
+
     def _warn_reaction_backend(self, key, reason, location, message):
         notices = self.__dict__.setdefault('_reaction_fallback_warnings', set())
         notice = (key, reason, location)
@@ -3232,9 +3248,9 @@ class Lab:
             notices.add(notice)
         return f'{reason} at {location}' if location else reason
 
-    def _try_compiled_reactions(self, initial, key, program, constants, work):
+    def _try_compiled_reactions(self, initial, key, program, constants, work, clip):
         try:
-            return reaction_backend.integrate(self, program, initial, constants, work), None
+            return reaction_backend.integrate(self, program, initial, constants, work, clip), None
         except reaction_backend._Unavailable as exc:
             detail = '' if exc.reason == 'backend_not_installed' else f': {exc.detail}'
             reason = self._warn_reaction_backend(key, exc.reason, None,
@@ -3244,6 +3260,8 @@ class Lab:
             reason = self._warn_reaction_backend(key, exc.reason, exc.location,
                                                  f'cannot {action} {exc.location} ({exc.detail})')
         except rosenbrock.SingularTangent as exc:
+            if work.clip_pass_rejected:
+                raise
             location = f'dcdt[{tuple(self.species)[exc.row]!r}]'
             reason = self._warn_reaction_backend(
                 key, 'compiled_singular_analytical_jacobian', location,
@@ -3252,27 +3270,51 @@ class Lab:
 
     def _solve_batched_reactions(self, initial, key, program, classification):
         work = rosenbrock._Work()
+        try:
+            result, work, route, reason = self._solve_reaction_call(
+                initial, key, program, classification, work, clip=True)
+            repeat = None
+            if route == 'ros3' and work.repeated:
+                node = min(work.repeated)
+                repeat = f'{work.repeated[node]} at node {node}', len(work.repeated)
+            return result, work, route, reason, repeat
+        except (desolver.ODESolverError, rosenbrock.SingularTangent) as exc:
+            if not work.clip_pass_rejected:
+                raise
+            cause = str(exc).removeprefix('batched_stiff: ').partition(', ')[0]
+            if isinstance(exc, rosenbrock.SingularTangent):
+                cause = f'singular_analytical_jacobian at {cause}'
+
+        # Replay the original call from its initial state and publish only that pass's work.
+        done = self._solve_reaction_call(initial, key, program, classification, rosenbrock._Work(), clip=False)
+        return (*done, (cause, self.N))
+
+    def _solve_reaction_call(self, initial, key, program, classification, work, *, clip):
         if classification is None:
             try:
                 constants = self._reaction_constants()
                 reaction_ir.validate_constants(constants, self.N)
                 if self.reaction_backend == 'compiled':
                     done, work.last_backend_fallback = self._try_compiled_reactions(
-                        initial, key, program, constants, work)
+                        initial, key, program, constants, work, clip)
                     if done is not None:
                         work.last_backend = 'compiled'
                         return (*done, 'ros3', None)
                 work.last_backend = 'numpy'
+                legacy_floor = self._positivity_floor(initial, clip=False)
                 result, work = rosenbrock.integrate(
                     program, initial, self.dt, constants, rtol=self.rtol,
                     atol=self._reaction_atol(), max_attempts=self.ode_max_substeps, counts=work,
-                    lower=self._positivity_floor(initial))
+                    lower=self._positivity_floor(initial) if clip else legacy_floor,
+                    repeat_lower=legacy_floor if clip else None)
                 return result, work, 'ros3', None
             except reaction_ir.UnsupportedReaction as exc:
                 if self.ph_coupling == 'implicit':
                     raise
                 classification = exc.reason, exc.location, str(exc)
             except rosenbrock.SingularTangent as exc:
+                if work.clip_pass_rejected:
+                    raise
                 work.last_backend = None
                 name = tuple(self.species)[exc.row]
                 location = f'dcdt[{name!r}]'
@@ -3289,7 +3331,8 @@ class Lab:
         initial = np.asarray([self.profiles[name] for name in names], dtype=float)
         initial = initial.reshape(len(names), self.N)
         policies = self._negative_policies()
-        raw, work, route, reason = self._solve_batched_reactions(initial, *self._batched_program(policies))
+        raw, work, route, reason, repeat = self._solve_batched_reactions(
+            initial, *self._batched_program(policies))
         result = self._clip_reaction_concentrations(names, raw)
         if self.ph_coupling == 'implicit':
             ph_row = names.index('pH')
@@ -3306,6 +3349,8 @@ class Lab:
             self.species[name]['concentration'][:, i] = result[idx]
             self.profiles[name] = result[idx]
             self._refresh_transport_after_reaction(name, i)
+        if repeat is not None:
+            self._warn_clip_repeat(*repeat)
 
     def _record_stream_reaction(self, names, raw, result):
         initial = np.asarray([self.profiles[name] for name in names])

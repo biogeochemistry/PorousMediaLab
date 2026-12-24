@@ -900,7 +900,7 @@ def test_step_uses_local_telemetry_maxima_across_strang_halves(monkeypatch):
         attempts, endpoint = next(results)
         raw = initial.copy()
         raw[1] = endpoint
-        return raw, rosenbrock._Work(max_node_attempts=attempts), 'ros3', None
+        return raw, rosenbrock._Work(max_node_attempts=attempts), 'ros3', None, None
 
     monkeypatch.setattr(model, '_solve_batched_reactions', solve)
     first, second = model.step(H), model.step(H)
