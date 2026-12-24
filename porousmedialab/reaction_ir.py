@@ -201,6 +201,7 @@ class _Tangents:
         self._preserve_unit_products = preserve_unit_products
         self.add = graph.add
         self.zero, self.one = graph.lit(0.0), graph.lit(1.0)
+        self._primal_count = len(graph.nodes)
         self._zero_raw = {}
         self._zero_eq = {}
         self._masks = {}
@@ -535,9 +536,10 @@ class _Tangents:
         return {col: (kind, self.one)}
 
     def jacobian(self, seeds, outputs, ph_root=None, *, extra_outputs=None):
-        self._unsafe_mask = _unsafe_mask_nodes(self.graph.nodes)
+        primal = self.graph.nodes[:self._primal_count]
+        self._unsafe_mask = _unsafe_mask_nodes(primal)
         previous, masks = [], {}
-        for index, (op, args, payload) in enumerate(tuple(self.graph.nodes)):
+        for index, (op, args, payload) in enumerate(primal):
             if index in seeds:
                 previous.append(self._seed(seeds[index], args, payload, masks))
             else:
@@ -1207,21 +1209,24 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
         for name in species)
     tangents = _Tangents(graph)
     clamps = tangents.crossing_rates(outputs) if non_negative_rates and _CROSSING_CONTROL else ()
-    arguments = [graph.nodes[index][1][0] for index in clamps]
-    jacobian, rate_jac = tangents.jacobian(seeds, outputs, ph_root, extra_outputs=[*rate_ids, *arguments])
+    crossing_tangents = _Tangents(graph, preserve_unit_products=True) if clamps else None
+    jacobian, rate_jac = tangents.jacobian(seeds, outputs, ph_root, extra_outputs=rate_ids)
     crossings = ()
-    if clamps:
-        gradients = [[] for _ in clamps]
-        offset = len(rate_ids)
-        for (row, column), derivative in rate_jac.items():
-            if row >= offset:
-                gradients[row - offset].append((column, derivative))
-        # A floating perturbation keeps derivative arithmetic in binary64 even
-        # when the rate is scaled by predicates or integer constants.
-        feeds = _Tangents(graph, preserve_unit_products=True).crossing_feeds(outputs, clamps)
-        crossings = tuple((arg, tuple(gradient), tuple(feed))
-                          for arg, gradient, feed in zip(arguments, gradients, feeds))
-        rate_jac = {key: derivative for key, derivative in rate_jac.items() if key[0] < offset}
+    if crossing_tangents is not None:
+        feeds = crossing_tangents.crossing_feeds(outputs, clamps)
+        # Switches used only in predicates have no derivative with respect to
+        # the clamp output, so they cannot transfer mass across the boundary.
+        fed = [(graph.nodes[index][1][0], tuple(feed)) for index, feed in zip(clamps, feeds) if feed]
+        if fed:
+            arguments = [arg for arg, _ in fed]
+            # The diagnostic tangents are floating perturbations even when a
+            # primal coefficient or predicate has an integer or Boolean dtype.
+            entries = crossing_tangents.jacobian(seeds, arguments, ph_root)
+            gradients = [[] for _ in fed]
+            for (row, column), derivative in entries.items():
+                gradients[row].append((column, derivative))
+            crossings = tuple((arg, tuple(gradient), feed)
+                              for (arg, feed), gradient in zip(fed, gradients))
     return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs,
                       MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac), crossings)
 
