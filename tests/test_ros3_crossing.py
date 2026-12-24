@@ -14,7 +14,7 @@ import pytest
 from benchmarks.benchmark_batched_reactions import build_case
 from porousmedialab import Batch, Column, NumericalInstabilityError, Recorder
 from porousmedialab import _ros3_numba, reaction_backend, reaction_ir, reaction_lowering, rosenbrock
-from tests.test_reaction_lowering import model_program, workload
+from tests.test_reaction_lowering import _kernel_scope, model_program, workload
 from tests.test_relu_kink import _s1_batch
 
 
@@ -159,24 +159,40 @@ CROSSING_EXPRESSIONS = [
 ]
 
 
-@pytest.mark.parametrize('expression', CROSSING_EXPRESSIONS)
-@pytest.mark.parametrize('n', [2, 2.0, np.array([2, 3]), np.array([2.0, 3.0])],
-                         ids=['int', 'float', 'int-array', 'float-array'])
-@pytest.mark.parametrize('feed', ['direct', 'predicate', 'indirect', 'product'])
-@pytest.mark.parametrize('operand', ['A - 0.5', 'where(B > 0.2, A, B) - 0.5'])
-def test_crossing_lowering_preserves_eligibility(monkeypatch, expression, n, feed, operand):
-    rates = {'Q': operand, 'R': expression}
-    if feed == 'indirect':
+@pytest.fixture(params=CROSSING_EXPRESSIONS)
+def crossing_expression(request):
+    return request.param
+
+
+@pytest.fixture(params=[2, 2.0, np.array([2, 3]), np.array([2.0, 3.0])],
+                ids=['int', 'float', 'int-array', 'float-array'])
+def crossing_coefficient(request):
+    return request.param
+
+
+@pytest.fixture(params=['direct', 'predicate', 'indirect', 'product'])
+def crossing_feed(request):
+    return request.param
+
+
+@pytest.fixture(params=['A - 0.5', 'where(B > 0.2, A, B) - 0.5'])
+def crossing_model(crossing_expression, crossing_coefficient, crossing_feed, request):
+    rates = {'Q': request.param, 'R': crossing_expression}
+    if crossing_feed == 'indirect':
         rates['S'] = 'R - 0.1'
     rhs = {'direct': '-R', 'predicate': 'where(R > 0, -A, 0.0)',
-           'indirect': '-S', 'product': '-Q * R'}[feed]
-    constants = {'n': n}
+           'indirect': '-S', 'product': '-Q * R'}[crossing_feed]
+    return rates, {'A': rhs, 'B': '0.0'}, {'n': crossing_coefficient}
+
+
+def test_crossing_lowering_preserves_eligibility(monkeypatch, crossing_model, crossing_feed):
+    rates, rhs, constants = crossing_model
 
     def lower():
         program = None
         try:
             program = reaction_ir.compile_reactions(('A', 'B'), {}, constants, rates,
-                                                    {'A': rhs, 'B': '0.0'}, N=2)
+                                                    rhs, N=2)
             lowering = reaction_lowering.lower(program)
             lowering.params(constants, 2)
         except reaction_ir.UnsupportedReaction as error:
@@ -189,7 +205,7 @@ def test_crossing_lowering_preserves_eligibility(monkeypatch, expression, n, fee
     on_error, crossings, on = lower()
     assert on_error == off_error
     if crossings is not None:
-        assert bool(crossings) == (feed != 'predicate')
+        assert bool(crossings) == (crossing_feed != 'predicate')
     if on is not None and not crossings:
         assert (on.source, on.key) == (off.source, off.key)
         driver = reaction_backend._selected_source(on)
@@ -197,6 +213,115 @@ def test_crossing_lowering_preserves_eligibility(monkeypatch, expression, n, fee
         tableau = {name: getattr(rosenbrock, name) for name in reaction_backend._TABLEAU}
         assert reaction_backend._cache_key(on, driver, tableau, None) == (
             reaction_backend._cache_key(off, driver, tableau, None))
+
+
+def _crossing_and_jacobian_gradients(monkeypatch, dcdt, rates, constants, states, zero_floor, kink,
+                                     *, allow_negative=()):
+    """Use the step Jacobian's own differentiation pass for the raw rate arguments."""
+    jacobian = reaction_ir._Tangents.jacobian
+    reference = {}
+
+    def capture(tangents, seeds, outputs, ph_root=None, *, extra_outputs=None):
+        if extra_outputs is None:
+            return jacobian(tangents, seeds, outputs, ph_root)
+        arguments = [tangents.graph.nodes[index][1][0] for index in tangents.crossing_rates(outputs)]
+        offset = len(extra_outputs)
+        entries, rate_entries = jacobian(tangents, seeds, outputs, ph_root,
+                                         extra_outputs=[*extra_outputs, *arguments])
+        rate_jac = {}
+        for (row, column), derivative in rate_entries.items():
+            if row < offset:
+                rate_jac[row, column] = derivative
+            else:
+                reference.setdefault(arguments[row - offset], []).append((column, derivative))
+        return entries, rate_jac
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reaction_ir._Tangents, 'jacobian', capture)
+        patch.setattr(reaction_ir, '_RELU_KINK_RULE', kink)
+        program = reaction_ir.compile_reactions(tuple(dcdt), {}, constants, rates, dcdt,
+                                                N=states.shape[1], zero_floor=zero_floor,
+                                                allow_negative=allow_negative)
+    if not program.crossings:
+        return program.ir.nodes, None, None
+    nodes = np.arange(states.shape[1])
+    _, _, arguments, gradients, _ = program.rhs_jac_crossings(states, constants, nodes)
+    # Emit the reference gradients using the same NumPy evaluation rules.
+    oracle = replace(program.ir, crossings=tuple(
+        (arg, tuple(reference.get(arg, ())), feeds) for arg, _, feeds in program.crossings))
+    oracle_kernel = reaction_ir._compile_kernels(oracle, program.constant_names)[-1]
+    expected = program._evaluate(oracle_kernel, states, constants, nodes)[3]
+    assert gradients.dtype == np.float64
+    assert_array_equal(gradients, expected)
+    return program.ir.nodes, arguments, gradients
+
+
+@pytest.mark.parametrize('zero_floor', [(), ('A', 'B')], ids=['positive-floor', 'zero-floor'])
+def test_crossing_gradient_matches_step_jacobian(monkeypatch, crossing_model, crossing_feed, zero_floor):
+    rates, dcdt, constants = crossing_model
+    states = np.array([[0, 0, .25, .25, .5, .5, 1, 1, -1, -1, np.nan, 0],
+                       [0, 2, 0, .5, .5, 2, 1, 2, 0, 2, 1, np.nan]])
+    value = constants['n']
+    if isinstance(value, np.ndarray):
+        constants = {'n': np.tile(value, states.shape[1] // value.size)}
+    for kink in (False, True):
+        if 'min(' in rates['R']:
+            with pytest.raises(reaction_ir.UnsupportedReaction, match='unsupported_expression'):
+                _crossing_and_jacobian_gradients(
+                    monkeypatch, dcdt, rates, constants, states, zero_floor, kink)
+        else:
+            _, _, gradient = _crossing_and_jacobian_gradients(
+                monkeypatch, dcdt, rates, constants, states, zero_floor, kink)
+            assert (gradient is None) == (crossing_feed == 'predicate')
+
+
+def test_t4_crossing_gradient_keeps_boolean_kink_classification(monkeypatch):
+    rates = {'R': '(B > 1) * A - C'}
+    dcdt = {'A': '0', 'B': '0', 'C': '0', 'X': 'R'}
+    states = np.array([[0, 0, 1e-16], [2, .5, 2], [0, 0, 0], [0, 0, 0]], dtype=float)
+    off_nodes, g_off, off = _crossing_and_jacobian_gradients(
+        monkeypatch, dcdt, rates, {}, states, ('A',), False)
+    on_nodes, g_on, on = _crossing_and_jacobian_gradients(
+        monkeypatch, dcdt, rates, {}, states, ('A',), True)
+    assert_array_equal(g_on, g_off)
+    assert g_on[0, 2] == 0.0
+    assert_array_equal(on, off)
+    assert on_nodes == off_nodes
+
+
+def test_nested_crossing_gradient_respects_kink_rule(monkeypatch):
+    rates = {'R': 'C - A', 'S': 'R - C'}
+    dcdt = {'A': '0', 'B': '0', 'C': '0', 'X': 'S'}
+    states = np.array([[0, 0, 1], [2, .5, 2], [0, 0, 0], [0, 0, 0]], dtype=float)
+    _, g_off, off = _crossing_and_jacobian_gradients(
+        monkeypatch, dcdt, rates, {}, states, ('A',), False, allow_negative=('C',))
+    _, g_on, on = _crossing_and_jacobian_gradients(
+        monkeypatch, dcdt, rates, {}, states, ('A',), True, allow_negative=('C',))
+    assert_array_equal(g_on, g_off)
+    assert_array_equal(g_on[:, 0], 0.0)
+    assert_array_equal(off[:, 0, 0], [-1.0, -1.0])
+    assert_array_equal(on[:, 0, 0], [-1.0, 0.0])
+
+
+def test_crossing_gradient_preserves_hoisted_integer_arithmetic(monkeypatch):
+    # Both coefficients fit in binary64, but their product wraps in the step's
+    # int64 derivative. Converting the seed before the product gives 2**64.
+    constants = {name: np.full(2, 2**32, dtype=np.int64) for name in ('n', 'm')}
+    dcdt = {'A': '-R'}
+    rates = {'R': 'A * n * m - 0.5'}
+    y = np.array([[1.0, 0.0]])
+    for kink in (False, True):
+        _, _, gradient = _crossing_and_jacobian_gradients(
+            monkeypatch, dcdt, rates, constants, y, ('A',), kink)
+        assert_array_equal(gradient, 0.0)
+    program = reaction_ir.compile_reactions(('A',), {}, constants, rates, dcdt, N=2, zero_floor=('A',))
+    lowering = reaction_lowering.lower(program)
+    p, pg = lowering.params(constants, 2)
+    f, g = np.empty_like(y), np.empty_like(y)
+    J, G, D = (np.empty((1, 1, 2)) for _ in range(3))
+    _kernel_scope(lowering)['_rhs_jac_crossings'](y, p, pg, f, J, g, G, D)
+    assert_array_equal(G, -J)
+    assert_array_equal(G, 0.0)
 
 
 @pytest.mark.parametrize('expression, later, rhs', [
