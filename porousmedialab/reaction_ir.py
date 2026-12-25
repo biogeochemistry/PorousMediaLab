@@ -3,6 +3,7 @@
 import ast
 import math
 from dataclasses import dataclass, field
+from functools import cache
 from types import MappingProxyType
 
 import numpy as np
@@ -207,7 +208,6 @@ class _Tangents:
         self._unsafe_mask = set()
         self._state = []
         self._nonneg_memo = {}
-        self._same_memo = {}
 
     def _depends_on_state(self, index):
         nodes, state = self.graph.nodes, self._state
@@ -218,19 +218,25 @@ class _Tangents:
 
     def _same(self, a, b):
         # Equal up to the floor of species leaves (comparisons read 1e-75 aliases).
-        if a == b:
-            return True
-        key = (a, b)
-        memo = self._same_memo
-        if key not in memo:
-            (oa, aa, pa), (ob, ab, pb) = self.graph.nodes[a], self.graph.nodes[b]
+        # Long sums can exceed Python's recursion limit. Visit shared subtrees once.
+        nodes = self.graph.nodes
+        pending, seen = [(a, b)], set()
+        while pending:
+            a, b = pair = pending.pop()
+            if a == b or pair in seen:
+                continue
+            seen.add(pair)
+            (oa, aa, pa), (ob, ab, pb) = nodes[a], nodes[b]
             if oa != ob or len(aa) != len(ab):
-                memo[key] = False
-            elif oa == 'clip':
-                memo[key] = aa == ab
+                return False
+            if oa == 'clip':
+                if aa != ab:
+                    return False
+            elif pa == pb:
+                pending.extend(zip(aa, ab))
             else:
-                memo[key] = pa == pb and all(self._same(x, y) for x, y in zip(aa, ab))
-        return memo[key]
+                return False
+        return True
 
     def _clamp_idiom(self, condition, value):
         # Match strict where(a - b > 0, a - b, 0), where(p > q, p - q, 0), and
@@ -520,10 +526,78 @@ class _Tangents:
             return self._unary(op, args[0], directions[0], index)
         return self._binary(op, args, *directions, index)
 
-    def crossing_rates(self, outputs):
+    def _hand_clamp(self, condition, value, zero, signs):
+        """Recognize the written form of sign * max(z, 0) and return (z, sign, factors).
+
+        The value is F * (a - b) or F * (b - a) for the compared terms a and b, or F * a
+        if b is 0. The returned factor nodes can include a recognized clamp.
+        """
+        nodes, literal = self.graph.nodes, self.graph.literal
+        op, args, _ = nodes[condition]
+        if op not in ('gt', 'ge', 'lt', 'le'):
+            return None
+        high, low = args if op in ('gt', 'ge') else args[::-1]
+        if literal(value) == 0:
+            high, low, value, zero = low, high, zero, value
+        if literal(zero) != 0 or self._nonneg(value):
+            return None
+
+        def same_term(x, y):
+            # Compare a literal threshold by value, even if its spelling differs.
+            return self._same(x, y) or (literal(x) is not None and literal(x) == literal(y))
+
+        rest, factors = value, []
+        while True:
+            op, args, _ = nodes[rest]
+            for sign, a, b in ((1, high, low), (-1, low, high)):
+                if literal(b) == 0 and self._same(rest, a) or (
+                        op == 'sub' and same_term(args[0], a) and same_term(args[1], b)):
+                    argument = value if sign > 0 else self._negate(value)
+                    return argument, sign, factors
+            if op == 'mul' and signs[args[0]] > 0:
+                factor, rest = args
+            elif op in ('mul', 'div') and signs[args[1]] > 0:
+                rest, factor = args
+            else:
+                return None
+            factors.append(factor)
+
+    def crossing_rates(self, outputs, rates):
+        """Return (node, z, sign, inside) for each watched clamp with the value sign * max(z, 0).
+
+        The clamps among the nodes in ``inside`` are factors of z, so z replaces them.
+        """
         nodes = self.graph.nodes
-        return tuple(i for i in _reachable(nodes, outputs)
-                     if nodes[i][0] == 'relu' and not self._nonneg(nodes[i][1][0]))
+        reachable = _reachable(nodes, outputs)
+        clamps = [(i, nodes[i][1][0], 1, ()) for i in reachable
+                  if nodes[i][0] == 'relu' and not self._nonneg(nodes[i][1][0])]
+        if clamps:
+            # A hand-written clamp next to them could excuse a reverse step that the check rejects.
+            return clamps
+        if not any(nodes[i][0] == 'where' and 0 in map(self.graph.literal, nodes[i][1][1:]) for i in reachable):
+            return []
+        written, signs = {}, {}
+        in_rates = set(_reachable(nodes, rates))
+        for i in reachable:
+            op, args, _ = nodes[i]
+            nonneg = self._nonneg(i)  # Arguments come first. This keeps the recursion shallow.
+            signs[i] = (-signs[args[0]] if op == 'neg' else signs[args[0]] * signs[args[1]]
+                        if op in ('mul', 'div') else int(nonneg))
+            if op == 'where' and (clamp := self._hand_clamp(*args, signs)):
+                # The clamps among its factors belong to z, as in a product of clamps.
+                written[i] = clamp
+                signs[i] = clamp[1]
+            for side in {'neg': (0,), 'mul': (0, 1), 'div': (0,)}.get(op, ()):
+                # A factor belongs to z, up to the whole rate, as in the automatic clamp.
+                factor = -1 if op == 'neg' else signs[args[1 - side]]
+                if args[side] in written and factor and (i in in_rates or args[side] not in rates):
+                    z, sign, _ = written[args[side]]
+                    if op != 'neg':
+                        z = self.add(op, *(z if k == side else arg for k, arg in enumerate(args)))
+                        z = z if factor > 0 else self._negate(z)
+                    # The other factor can be a clamp too.
+                    written[i] = (z, sign if factor > 0 else -sign, [arg for arg in args if arg in written])
+        return [(i, *clamp) for i, clamp in written.items()]
 
     def crossing_feeds(self, outputs, clamps, raw):
         """Differentiate the RHS with respect to perturbations of clamp outputs."""
@@ -531,16 +605,27 @@ class _Tangents:
         # first product and erase its floating type in compiled lowering.
         gate = self.add('gt', raw, self.zero)
         unit = self.add('where', gate, self.one, self.one)
-        slots = {index: r for r, index in enumerate(clamps)}
+        slots = {index: {r: (0, unit if sign > 0 else self._negate(unit))}
+                 for r, (index, _, sign, _) in enumerate(clamps)}
+        inside = {clamp[0]: clamp[-1] for clamp in clamps}
+        hand_written = any(self.graph.nodes[index][0] != 'relu' for index in slots)
         previous = [{} for _ in range(max(outputs) + 1)]
         for index in _reachable(self.graph.nodes, outputs):
             op, args, _ = self.graph.nodes[index]
             if op in ('ph', 'ph_alpha'):
                 continue
-            directions = self._derive(index, op, args, previous)
+            if op == 'relu' and hand_written:
+                # This clamp acts only if a constant is negative. Keep the slope at zero.
+                passes = self.add('ge', args[0], self.zero)
+                directions = {slot: (kind, self.add('where', passes, slope, self.zero))
+                              for slot, (kind, slope) in previous[args[0]].items()}
+            else:
+                directions = self._derive(index, op, args, previous)
             if index in slots:
                 # A nested clamp carries its input directions and its own perturbation.
-                directions = {**directions, slots[index]: (0, unit)}
+                # The clamps that its argument replaces are not input directions.
+                replaced = {r for part in inside[index] for r in slots.get(part, ())}
+                directions = {r: way for r, way in directions.items() if r not in replaced} | slots[index]
             previous[index] = directions
         feeds = [[] for _ in clamps]
         for row, output in enumerate(outputs):
@@ -1058,8 +1143,6 @@ def _compile_rates_jvp(ir, keys, split, base_scope):
 
 
 def _compile_crossings(ir, keys, split, scope, rhs_jac_roots, rhs_jac_tail):
-    if not ir.crossings:
-        return None
     rates, species = len(ir.crossings), len(ir.dcdt)
     roots = list(rhs_jac_roots)
     tail = [
@@ -1104,7 +1187,17 @@ def _compile_kernels(ir, keys):
         scope.update(_ph=_implicit_ph, PH=ir.nodes[ir.ph_root][2])
     exec(compile(source, '<pml-reactions>', 'exec'), scope)
     rates_jvp = _compile_rates_jvp(ir, keys, split, scope)
-    crossings = _compile_crossings(ir, keys, split, scope, (*rhs, *jac_roots), [*rhs_tail, *jac_tail])
+    crossings = None
+    if ir.crossings:
+        # Compiled ROS3 lowers the crossing IR directly. Build the NumPy
+        # kernel only when NumPy runs the crossing check, including fallback.
+        @cache
+        def crossing_kernel():
+            return _compile_crossings(ir, keys, split, scope, (*rhs, *jac_roots), [*rhs_tail, *jac_tail])
+
+        def crossings(Y, K):
+            return crossing_kernel()(Y, K)
+
     return source, scope['rhs'], scope['rhs_jac'], scope['rates'], rates_jvp, crossings
 
 
@@ -1221,10 +1314,10 @@ def _lower_rates(graph, bindings, assigned, plan, rates, non_negative_rates):
     return rate_ids
 
 
-def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, non_negative_rates, closed):
+def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, closed):
     tangents = _Tangents(graph, closed)
-    clamps = tangents.crossing_rates(outputs) if non_negative_rates and _CROSSING_CONTROL else ()
-    arguments = [graph.nodes[index][1][0] for index in clamps]
+    clamps = tangents.crossing_rates(outputs, rate_ids) if _CROSSING_CONTROL else []
+    arguments = [clamp[1] for clamp in clamps]
     # Share the Jacobian's derivative operations and kink decisions. Casting
     # a seed early can change integer arithmetic before the binary64 store.
     offset = len(rate_ids)
@@ -1272,7 +1365,7 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
                display=dcdt[name], origins=plan.origins)
         for name in species)
     jacobian, rate_jac, crossings = _crossing_jacobians(
-        graph, seeds, outputs, rate_ids, ph_root, raw, non_negative_rates,
+        graph, seeds, outputs, rate_ids, ph_root, raw,
         {i for i, name in enumerate(species) if name in closed})
     return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs,
                       MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac), crossings)

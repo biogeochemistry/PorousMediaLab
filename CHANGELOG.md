@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.35.1] - 2026-12-25
+
+### Fixed
+- The operator-split `batched_stiff` crossing check covers hand-written clamps in the form `k * M * where(Ca > K, Ca - K, 0)`, including when `non_negative_rates=False`. Earlier versions could reverse such a rate when it switched off inside a step. Results can change for models with such clamps. With `non_negative_rates=True`, hand-written clamps are not checked if the solver cannot tell from the formulas that every rate used in `dcdt` is nonnegative, for example because of a rate such as `k * (Ca - K)`, `k * (1 - O2 / (Km + O2))` or `where(Ca >= K, Ca - K, 0)`. A very stiff model with hand-written clamps can need more attempts than before; raise `ode_max_substeps` if a run stops at the attempt limit. Like the automatic clamp, the check can miss a reaction that switches on late inside a step. The values at the end of that step can then be wrong, also in a model that was right before this version. In 25 of 3,000 models built for this case, a right value became wrong for one step, by at most 16 %.
+
 ## [4.35.0] - 2026-12-25
 
 ### Added
