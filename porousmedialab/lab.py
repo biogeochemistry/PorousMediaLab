@@ -23,6 +23,7 @@ from porousmedialab.diagnostics import (
     CheckItem, MassBalance, NumericalCheck, UnusedNames, _REAL_AXIS_LIMIT, _STABILITY_TOL,
     _flux_totals, _limits, _species_balance, first_exit, stability_function,
 )
+from porousmedialab._selected_rate import InvalidRate, selected
 from porousmedialab.dotdict import DotDict
 import porousmedialab.saver as saver
 from porousmedialab import (
@@ -1000,8 +1001,8 @@ class Lab:
                             report = self._advance_stream_step(t0, width)
                         self._commit_stream_step(saved, report)
                         return report
-                    except FloatingPointError:
-                        location = self._instability_context()
+                    except FloatingPointError as error:
+                        location = self._instability_context(error)
                         raise
                 finally:
                     self.dt = nominal
@@ -1014,7 +1015,7 @@ class Lab:
                 check = self.check(dt=width)
             except Exception:
                 check = None
-            raise self._instability_error(location, self.step_index + 1, t1, check) from error
+            raise self._instability_error(location, self.step_index + 1, t1, check, error) from error
 
     def _prepare_stream_inputs(self, t0, t1):
         pass
@@ -1773,7 +1774,13 @@ class Lab:
             f"Use dt <= {item.dt_max:.4g} or ode_method='batched_stiff'.",
             desolver.ReactionStepWarning, stacklevel=_reaction_warning_stacklevel())
 
-    def _instability_context(self):
+    def _instability_context(self, error=None):
+        if isinstance(error, InvalidRate):
+            if not error.args:
+                return {}
+            node, row = divmod(error.args[0], len(self.species))
+            name = tuple(self.species)[row]
+            return dict(species=name, node=node, value=float(self.profiles[name][node]))
         largest = -1.0
         location = {}
         for name in self._physical_species():
@@ -1788,7 +1795,7 @@ class Lab:
                 location = dict(species=name, node=node, value=float(values[node]))
         return location
 
-    def _instability_error(self, location, index, time, report):
+    def _instability_error(self, location, index, time, report, error=None):
         node = location.get('node')
         grid = getattr(self, 'x', None)
         x = float(grid[node]) if grid is not None and node is not None else None
@@ -1799,6 +1806,13 @@ class Lab:
             result = f"reached {value:.4g}" if isfinite(value) else "became non-finite"
             message = (f"Numerical instability at time index {index} (t = {time:.4g}): "
                        f"species {location['species']!r} {result} at {where}.")
+        if isinstance(error, InvalidRate):
+            invalid = f"dcdt of species {location['species']!r} is NaN at {where}" if location else "a condition is NaN"
+            return NumericalInstabilityError(
+                f"Invalid reaction rate at time index {index} (t = {time:.4g}): {invalid}. Check the rates and functions "
+                "for a root, logarithm or fractional power of a negative number, for 0/0 and for inf - inf. Only a branch "
+                "that where() does not select may be invalid, not its condition.",
+                **location, x=x, time_index=index, time=time)
         dx_max, dt_max = (report.dx_max, report.dt_max) if report is not None else (None, None)
         spatial_label = 'spacing' if self._check_spacing_range() is not None else 'dx'
         advice = _limits(dx_max, dt_max, getattr(report, 'length_unit', None),
@@ -1836,7 +1850,7 @@ class Lab:
             if any(inst is error for error in self._history_input_errors):
                 raise
             raise self._instability_error(
-                self._instability_context(), i, float(self.time[i]), report) from inst
+                self._instability_context(inst), i, float(self.time[i]), report, inst) from inst
         finally:
             del self._history_input_errors
             # TIME is internal to the solve. reconstruct_rates() rebuilds it.
@@ -2895,7 +2909,7 @@ class Lab:
         self.dynamic_functions['dydt_str'] = func_str
         self.dynamic_functions['dydt'] = self._exec_ode_function(func_str, 'f')
         self.dynamic_functions['solver'] = desolver.create_solver(
-            self.dynamic_functions['dydt'], rtol=self.rtol, atol=self._scipy_atol(1))
+            selected(self.dynamic_functions['dydt'], func_str), rtol=self.rtol, atol=self._scipy_atol(1))
         self.dynamic_functions['depth_constants'] = desolver._depth_constants(
             self._expression_constants(), self.N)
 
@@ -2977,7 +2991,7 @@ class Lab:
             allow_negative=self._allow_negative_species(), layout='point',
             _live_constants=True, _zero_floor=self._zero_floor_species())
         code = compile(source, '<pml-reaction-fallback>', 'exec')
-        self.dynamic_functions['batched_stiff_fallback'] = source_key, code
+        self.dynamic_functions['batched_stiff_fallback'] = source_key, code, source
         return code
 
     def _compiled(self, key, compile_function):
@@ -3183,7 +3197,10 @@ class Lab:
                 try:
                     result[:, point] = desolver.ode_integrate_scipy(solver, yinit, self.dt)
                 except desolver.ODESolverError as error:
-                    result[:, point] = self._repeat_with_bdf(self.dynamic_functions['dydt'], yinit, error)
+                    result[:, point] = self._repeat_with_bdf(
+                        selected(self.dynamic_functions['dydt'], self.dynamic_functions['dydt_str']), yinit, error)
+                except InvalidRate as error:
+                    raise InvalidRate(*(entry + point * len(species_names) for entry in error.args)) from None
         finally:
             constants.update(depth_constants)
 
@@ -3218,7 +3235,8 @@ class Lab:
         initial_conc = np.empty((self.N, len(species_names)))
         for idx, name in enumerate(species_names):
             initial_conc[:, idx] = self.profiles[name]
-        result_flat = self._integrate_cells(dydt, initial_conc.ravel())
+        result_flat = self._integrate_cells(
+            selected(dydt, self.dynamic_functions['dydt_vectorized_str']), initial_conc.ravel())
 
         # (N, S) result viewed as (S, N) for the per-species clip and storage.
         raw = result_flat.reshape(self.N, -1).T
@@ -3255,7 +3273,8 @@ class Lab:
     def _batched_fallback_rhs(self, program):
         if self.ph_coupling != 'implicit':
             code = self._batched_fallback_code()
-            return self._exec_ode_function(code, 'f_vectorized', live_constants=True)
+            return selected(self._exec_ode_function(code, 'f_vectorized', live_constants=True),
+                            self.dynamic_functions['batched_stiff_fallback'][2])
         constants = self._reaction_constants()
         nodes = np.arange(self.N)
 
