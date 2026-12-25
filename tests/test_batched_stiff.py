@@ -226,10 +226,10 @@ def test_t10_exhausted_raw_state_is_projected_only_at_commit(monkeypatch):
     endpoint, = raw
     assert_allclose(endpoint[:2, 0], [initial - dt, 1.01], rtol=0, atol=2e-15)
     assert_allclose(endpoint[:2, 0].sum(), initial + 1, rtol=0, atol=2e-15)
-    assert model.A.concentration[0, -1] == 1e-16
+    assert model.A.concentration[0, -1] == 1e-75
     stats = model.reaction_solver_stats
     assert stats.clipped_entries == 1
-    assert_allclose(stats.max_clip_correction, dt - initial + 1e-16, rtol=0, atol=2e-15)
+    assert_allclose(stats.max_clip_correction, dt - initial, rtol=0, atol=2e-15)
 
 
 def test_t10_replenishment_from_exact_floor_uses_the_interior_tangent():

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.35.0] - 2026-12-25
+
+### Added
+- The first `solve()` or `step()` warns if a species starts at 0 and only grows from itself, as in `mu * B`, without another source, a boundary value or an equilibrium. Such a species stays at 0.
+
+### Changed
+- On `batched_stiff`, `scipy` and `scipy_sequential`, a `negative_policy='clip'` species that is used up is now practically 0: the solvers store `1e-75` instead of `1e-16`, and rates read this value or 0. A species that was never there stays at exactly 0. Monolithic coupling uses the same reads. Results change where a `'clip'` species runs out or starts at 0.
+- A `'clip'` species with a singular position anywhere in the model keeps `1e-16`, as before. Singular positions are the argument of `log`, `log10` or `sqrt`, a divisor that is 0 when its species are used up (`X / C`, `A / (A + B)`, `C / (C + 1e-20)`, not `X / (K + C)`), a comparison with a number above 0 and up to `1e-15`, the base of a power with a named, negative or fractional exponent, `%`, `//`, `and`, `or`, a conditional expression, and other functions such as `heaviside`. A named constant such as `eps = 1e-20` in `C / (C + eps)` is not recognised, and the solver can stop when the species runs out. Use `1e-6` there.
+- A `'clip'` species without a singular position that starts at exactly 0 no longer grows from a hidden `1e-16`, as for `'raise'` species since 4.27.0. If a species should grow from itself, set a small start value, for example `init_conc=1e-6`.
+- With a supply above a saturated uptake such as `V * A / (Km + A)`, `batched_stiff` can lose the supply of one step without a warning if `atol` is above a third of `Km` and `A` starts the step close to zero. Earlier versions did this from `1e-16` on, now it can happen from any value above 0. Lower the `atol` of the species.
+- Comparisons and divisors such as `K + C` read `max(c, 1e-75)` instead of `max(c, 1e-16)` for species without a singular position. For `'raise'` species this can change results in the last digits. On/off tests such as `C > 0` stay true at zero.
+- A state saved by an earlier version keeps its stored `1e-16`. Set it to 0 for a species that no reaction consumes.
+- `ClampCount.floor_lifts` counts only the species that keep `1e-16`.
+
+### Fixed
+- A saturation rate such as `k * (Me * S / Ksp - 1)` stops when the metal is gone. With `S / Ksp` above 1e16, earlier versions kept precipitating mineral from a metal that was no longer there. This applies to all adaptive solvers and to monolithic coupling. A rate with a singular position of the metal, such as `k * (1 - Ksp / (Me * S))` or `k * log(Me * S / Ksp)`, still continues. Multiply it by `Me / (Me + 1e-6)`, with a number at or above `atol`.
+- A hand-written clamp such as `where(Me * S / Ksp > 1, k * (Me * S / Ksp - 1), 0)` is 0 when `Me` is 0, unless `Me` is a `'raise'` species with a singular position. With `'raise'`, earlier versions could dissolve mineral through this precipitation-only rate.
+- With `negative_policy='raise'`, a clamped rate with a negative fixed factor, such as `k * (1 - Om) * A` with a constant `Om` above 1, stays 0. Since 4.27.0, `batched_stiff` and monolithic coupling could turn a supplied `A` into product through such a rate, without a warning.
+- If LSODA fails, or needs more than 50,000 evaluations in a tenth of a reaction step, `scipy`, `scipy_sequential` and the SciPy fallback of `batched_stiff` solve the step again with BDF and `rtol` of at most `1e-6`. Earlier versions raised `ODESolverError` or did not finish. If BDF fails too, or if a `'clip'` species ends below `-atol`, LSODA of `scipy` tries again with a limit of 50,000 evaluations in each 1 % of the step. If this also fails, its error is raised.
+- `scipy_method='BDF'` could stop at random with `NumericalInstabilityError`, because SciPy reads undefined memory in its first step.
+
 ## [4.34.1] - 2026-12-24
 
 ### Fixed

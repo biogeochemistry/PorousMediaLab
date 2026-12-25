@@ -197,15 +197,15 @@ def _count_monod_entries(model, samples):
     return negative, beyond
 
 
-def test_t5_counter_distinguishes_floor_lifts_and_signed_ceiling_clips():
+def test_t5_counter_counts_signed_ceiling_clips_and_no_floor_lifts():
     model = Batch(1, 1, N=4, ode_method='batched_stiff')
     model.add_species('A', [-1, 0, 2e16, -2e16])
     model.add_species('B', [-2e16, 0, 2e16, 1], negative_policy='allow')
     assert model.clamp_count == ClampCount()
     model.integrate_one_timestep(1)
     assert model.clamp_count == ClampCount(total=2, by_species={'A': 2}, beyond_tolerance=1,
-                                           max_correction=2e16, floor_lifts=1, ceiling_clips=3)
-    assert_array_equal(model.A.concentration[:, 1], [1e-16, 1e-16, 1e16, 1e-16])
+                                           max_correction=2e16, floor_lifts=0, ceiling_clips=3)
+    assert_array_equal(model.A.concentration[:, 1], [1e-75, 0, 1e16, 1e-75])
     assert_array_equal(model.B.concentration[:, 1], [-1e16, 0, 1e16, 1])
     _assert_reconciled(model)
     model.negative_policy = 'allow'
@@ -514,7 +514,7 @@ def test_t14_batch_one_of_four_cells_goes_negative(policy):
         assert_array_equal(model.A.concentration[:, 1], 0)
     else:
         model.solve(verbose=False)
-        assert_allclose(model.A.concentration[:, 1], [1, 0.9, 1e-16, 0.7])
+        assert_allclose(model.A.concentration[:, 1], [1, 0.9, 1e-75, 0.7])
         assert model.clamp_count.by_species == {'A': 1}
         _assert_reconciled(model)
 
@@ -537,9 +537,9 @@ def test_policy_change_between_batched_steps_takes_effect():
 
     col = build_column('clip', 'clip', True)
     r1 = col.step(0.05)
-    assert dict(col._batched_program_key()[0]) == {'A': False, 'B': False, 'C': True}
-    assert_allclose(col.state['A'], 1e-16, atol=1e-16)
-    assert_allclose(col.state['B'], 1e-16, atol=1e-16)
+    assert dict(col._batched_program_key()[0]) == {'A': 'clip', 'B': 'clip', 'C': 'allow'}
+    assert_array_equal(col.state['A'], 1e-75)
+    assert_array_equal(col.state['B'], 1e-75)
     assert np.all(col.state['C'] < -0.5)
     assert r1.clamp_counts.by_species == {'A': col.N, 'B': col.N}
 
@@ -548,17 +548,17 @@ def test_policy_change_between_batched_steps_takes_effect():
     col.negative_policy = 'allow'
     col.species['C']['allow_negative'] = False
     col.species['C']['negative_policy'] = 'clip'
-    assert dict(col._batched_program_key()[0]) == {'A': False, 'B': True, 'C': False}
+    assert dict(col._batched_program_key()[0]) == {'A': 'clip', 'B': 'allow', 'C': 'clip'}
 
     r2 = col.step(0.05)
     fresh = build_column('allow', 'clip', False, initial=post_step1)
     fresh.species['C']['negative_policy'] = 'clip'
     r_fresh = fresh.step(0.05)
 
-    assert dict(col._batched_program_key()[0]) == {'A': False, 'B': True, 'C': False}
-    assert_allclose(col.state['A'], 1e-16, atol=1e-16)
+    assert dict(col._batched_program_key()[0]) == {'A': 'clip', 'B': 'allow', 'C': 'clip'}
+    assert_array_equal(col.state['A'], 1e-75)
     assert np.all(col.state['B'] < -0.5)
-    assert_allclose(col.state['C'], 1e-16, atol=1e-16)
+    assert_array_equal(col.state['C'], 1e-75)
     assert r2.clamp_counts.by_species == r_fresh.clamp_counts.by_species == {'A': col.N, 'C': col.N}
     for name in ('A', 'B', 'C'):
         assert col.state[name].tobytes() == fresh.state[name].tobytes()
@@ -567,7 +567,7 @@ def test_policy_change_between_batched_steps_takes_effect():
 
     # Switching model negative_policy to 'raise' must take effect on B (inherits model policy).
     col.negative_policy = 'raise'
-    assert dict(col._batched_program_key()[0]) == {'A': False, 'B': False, 'C': False}
+    assert dict(col._batched_program_key()[0]) == {'A': 'clip', 'B': 'raise', 'C': 'clip'}
     with pytest.raises(NegativeConcentrationError) as caught:
         col.step(0.05)
     assert caught.value.species == 'B'

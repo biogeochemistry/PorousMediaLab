@@ -149,25 +149,25 @@ def test_t3_kink_jacobian_matches_one_sided_fd_and_parity(backend, species, rate
     assert_allclose(row, oracle, rtol=1e-5, atol=1e-6 * max(1.0, float(np.max(np.abs(oracle)))))
 
 
-# T4: Unchanged shapes produce bitwise-identical J with switch on vs off
+# T4: Unchanged shapes produce bitwise-identical J with switch on vs off. A rate with a sum or a where() always uses it.
 @pytest.mark.parametrize('backend', BACKENDS)
-@pytest.mark.parametrize('species,functions,consts,rates,dcdt,state', [
-    (('A', 'B'), {}, {'k': 5.0}, {'R': 'k * A * B'}, {'A': '-R', 'B': '-R'}, (0.0, 1.0)),
-    (('A', 'B'), {}, {'k': 2.0}, {'R': 'k * A**2 * B'}, {'A': '-R', 'B': '-R'}, (0.0, 1.0)),
+@pytest.mark.parametrize('species,functions,consts,rates,dcdt,state,same_program', [
+    (('A', 'B'), {}, {'k': 5.0}, {'R': 'k * A * B'}, {'A': '-R', 'B': '-R'}, (0.0, 1.0), True),
+    (('A', 'B'), {}, {'k': 2.0}, {'R': 'k * A**2 * B'}, {'A': '-R', 'B': '-R'}, (0.0, 1.0), True),
     (('A', 'B'), {}, {'k': 5.0, 'K': 0.1}, {'R': 'k * A / (K + A) * B'},
-     {'A': '-R', 'B': '-R'}, (0.0, 1.0)),
+     {'A': '-R', 'B': '-R'}, (0.0, 1.0), True),
     (('M', 'B'), {}, {'k': 3.0, 'K': 0.5},
-     {'R': 'k * M * where(1 - B / K > 0, 1 - B / K, 0)'}, {'M': '-R', 'B': 'R'}, (0.0, 1.0)),
+     {'R': 'k * M * where(1 - B / K > 0, 1 - B / K, 0)'}, {'M': '-R', 'B': 'R'}, (0.0, 1.0), False),
     (('A',), {}, {'k': 2.0, 'C': 0.5},
      {'R': 'k * where(A > C, A - C, 0) + k * where(C < A, A - C, 0)'
            ' + k * where(C > A, C - A, 0) + k * where(1 - A > 0, 1 - A, 0)'},
-     {'A': '-R'}, (0.0,)),
+     {'A': '-R'}, (0.0,), False),
     (('A', 'C'), {'Om': 'A / K'}, {'k': 1e5, 'K': 0.1},
      {'R1': 'k * A * C', 'R2': 'k * A / (K + A) * C + 0.0 * abs(log(Om)) + 0.0 * R1 / (1 + R1)'},
-     {'A': '-R2', 'C': '-R2'}, (0.0, 1.0)),
+     {'A': '-R2', 'C': '-R2'}, (0.0, 1.0), False),
 ])
 def test_t4_proven_shapes_match_switch_off_bitwise(monkeypatch, backend, species, functions, consts,
-                                                   rates, dcdt, state):
+                                                   rates, dcdt, state, same_program):
     _require_backend(backend)
     names = {s: {} for s in species}
 
@@ -177,8 +177,7 @@ def test_t4_proven_shapes_match_switch_off_bitwise(monkeypatch, backend, species
 
     prog_on = _compile_with_switch(monkeypatch, True, compile_prog)
     prog_off = _compile_with_switch(monkeypatch, False, compile_prog)
-    assert prog_on.ir.nodes == prog_off.ir.nodes
-    assert prog_on.source == prog_off.source
+    assert (prog_on.ir.nodes == prog_off.ir.nodes) == (prog_on.source == prog_off.source) == same_program
     y = np.array([[v] for v in state], dtype=float)
     f_on, j_on = _eval_rhs_jac(prog_on, y, consts, backend)
     f_off, j_off = _eval_rhs_jac(prog_off, y, consts, backend)
@@ -327,8 +326,8 @@ def test_t4_where_sign_changing_no_branch_gets_kink_rule(monkeypatch, backend):
     assert float(j_off[0, 3, 2]) == -1.0
 
 
-# T5: Proof coverage on mls_wc and all-'raise' vansjo
-def test_t5_proof_coverage_mls_and_vansjo_all_raise(monkeypatch):
+# T5: The rule does not change the values of mls_wc and all-'raise' vansjo
+def test_t5_rule_keeps_the_values_of_mls_and_vansjo_all_raise(monkeypatch):
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         mls_model = mls_wc.build()
@@ -339,8 +338,12 @@ def test_t5_proof_coverage_mls_and_vansjo_all_raise(monkeypatch):
         prog_on = _compile_with_switch(monkeypatch, True, lambda m=model: _compile_model_program(m))
         prog_off = _compile_with_switch(monkeypatch, False, lambda m=model: _compile_model_program(m))
         assert prog_on is not prog_off
-        assert prog_on.ir.nodes == prog_off.ir.nodes
-        assert prog_on.source == prog_off.source
+        state = np.array([species['concentration'][:, 0] for species in model.species.values()])
+        assert (state == 0).any()
+        constants = model._reaction_constants()
+        for on, off in zip(prog_on.rhs_jac(state, constants, np.arange(model.N)),
+                           prog_off.rhs_jac(state, constants, np.arange(model.N))):
+            _assert_bitwise(on, off)
 
 
 # T6: NumPy lazy kink path on sediment all-'raise' + shared kink tangent + _relu_gate_plan 3-tuple

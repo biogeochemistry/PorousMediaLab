@@ -1,14 +1,17 @@
-"""Choose the argument floor of each 'raise' species occurrence.
+"""Choose the argument floor of each species occurrence.
 
-A 'raise' species keeps its signed state, so reactions read it as ``max(y, 0)``
-where the value and first derivative stay finite at zero (sums, products,
-numerators, powers with a literal exponent 0 or >= 1, exp, abs, where branches).
-Singular positions (log/log10/sqrt arguments, denominators, other power bases,
-comparisons, other calls) keep ``max(y, 1e-16)`` through aliases.
+Reactions read a species as ``max(y, 0)`` where the value and first derivative
+stay finite at zero (sums, products, numerators, powers with a literal exponent
+0 or >= 1, exp, abs, where branches). Comparisons and divisors that stay above
+zero without the species, as ``K + C``, read ``max(y, 1e-75)``.
+Singular positions (log/log10/sqrt arguments, other divisors, other power bases,
+other calls) read ``max(y, 1e-16)``. If a species has one, its comparisons and
+divisors read 1e-16 too, and a 'clip' species reads 1e-16 in the whole model.
 """
 
 import ast
 from dataclasses import dataclass, field
+import functools
 import math
 
 import numpy as np
@@ -32,6 +35,7 @@ class FloorPlan:
     rates: dict
     dcdt: dict
     origins: dict = field(default_factory=dict)
+    low: frozenset = frozenset()
 
 
 def _regular_exponent(node):
@@ -48,6 +52,16 @@ def _regular_exponent(node):
     return math.isfinite(value) and (value == 0 or value >= 1)
 
 
+def _tiny(node):
+    """Return whether ``node`` is a number above 0 and up to 1e-15, such as 1e-20 or 10**(-20)."""
+    if any(isinstance(item, (ast.Name, ast.Call, ast.Attribute)) for item in ast.walk(node)):
+        return False
+    try:
+        return 0 < eval(ast.unparse(node), {'__builtins__': {}}) <= 1e-15
+    except Exception:  # not a number
+        return False
+
+
 def _call_name(func, assigned):
     if isinstance(func, ast.Name) and func.id not in assigned:
         return func.id
@@ -55,6 +69,75 @@ def _call_name(func, assigned):
             and func.value.id == 'np' and 'np' not in assigned):
         return 'abs' if func.attr == 'absolute' else func.attr
     raise ValueError('unsupported or shadowed callee')
+
+
+def _parse(expressions):
+    return {name: ast.parse(str(expression).strip(), mode='eval').body for name, expression in expressions.items()}
+
+
+class _Reads:
+    """Find the species that an expression reads, and those that it reads in a singular position."""
+
+    def __init__(self, species, functions, rates):
+        self.species, self.functions = species, _parse(functions)
+        self.definitions = {**_parse(rates), **self.functions}
+        # One visit for each part of an expression, or the work doubles with every nested function.
+        self.names, self.vanishing, self.singular = map(functools.cache, (self.names, self.vanishing, self.singular))
+
+    def names(self, node):
+        return frozenset().union(*(
+            self.names(self.definitions[item.id]) if item.id in self.definitions else self.species & {item.id}
+            for item in ast.walk(node) if isinstance(item, ast.Name)))
+
+    def vanishing(self, node, sure=False):
+        """Return the species without which ``node`` can be zero, or without which it is zero if ``sure``."""
+        if isinstance(node, ast.Name) and node.id in self.definitions:
+            tree = self.definitions[node.id]
+            return self.vanishing(tree, sure) - (self.singular(tree) if sure else frozenset())
+        if not sure and _tiny(node):  # C + 1e-20 is zero too, so return a name that no species has
+            return frozenset(('',))
+        op = getattr(node, 'op', None)
+        if isinstance(op, (ast.Add, ast.Sub) if sure else ast.Add):
+            left, right = self.vanishing(node.left, sure), self.vanishing(node.right, sure)
+            if sure:
+                return left & right
+            return left | right if left and right else frozenset()  # A + B can be zero, K + C cannot
+        if isinstance(op, ast.Mult):
+            return self.vanishing(node.left, sure) | self.vanishing(node.right, sure)
+        if isinstance(op, (ast.Pow, ast.Div) if sure else ast.Pow):
+            return self.vanishing(node.left, sure)
+        if isinstance(op, ast.USub):
+            return self.vanishing(node.operand, sure)
+        if sure and isinstance(node, ast.Call) and len(node.args) == 3:  # where(test, mu * C, 0)
+            return self.vanishing(node.args[1], True) & self.vanishing(node.args[2], True)
+        if sure and isinstance(node, ast.Constant) and node.value == 0:
+            return self.species
+        return self.names(node) if not sure or isinstance(node, ast.Name) else frozenset()
+
+    def singular(self, node):
+        if isinstance(node, ast.Name):
+            return self.singular(self.functions[node.id]) if node.id in self.functions else frozenset()
+        found, op = frozenset().union(*map(self.singular, ast.iter_child_nodes(node))), getattr(node, 'op', None)
+        if isinstance(op, ast.Div):
+            return found | self.vanishing(node.right) & self.species
+        if isinstance(op, ast.Pow) and not _regular_exponent(node.right):
+            return found | self.names(node.left)
+        other = isinstance(node, (ast.BoolOp, ast.IfExp, ast.Subscript)) or isinstance(op, (ast.Mod, ast.FloorDiv))
+        guard = isinstance(node, ast.Compare) and any(map(_tiny, (node.left, *node.comparators)))  # C > 1e-20
+        call = isinstance(node, ast.Call) and _call_name(node.func, ()) not in _REGULAR_CALLS | {'where'}
+        if other or guard or call:
+            return self.names(node)
+        return found
+
+
+@functools.lru_cache(maxsize=64)
+def singular_species(species, functions, rates, dcdt):
+    """Return the ``species`` with a singular position in ``rates`` or ``dcdt``, or all if a term is unclear."""
+    try:
+        reads = _Reads(species, dict(functions), dict(rates))
+        return frozenset().union(*map(reads.singular, [*_parse(dict(rates)).values(), *_parse(dict(dcdt)).values()]))
+    except (SyntaxError, ValueError, RecursionError):
+        return species
 
 
 class _Rewrite(ast.NodeTransformer):
@@ -199,6 +282,28 @@ def _attach_variants(new_functions, new_rates, variants, targets):
     return new_functions, ordered_rates, origins
 
 
+def _gains(node, sign=1):
+    """Return whether the sum ``node`` has a term with a plus sign."""
+    op = getattr(node, 'op', None)
+    if isinstance(op, (ast.Add, ast.Sub)):
+        return _gains(node.left, sign) or _gains(node.right, -sign if isinstance(op, ast.Sub) else sign)
+    if isinstance(op, (ast.Mult, ast.Div)):
+        return _gains(node.left, sign)
+    if isinstance(op, ast.USub):
+        return _gains(node.operand, -sign)
+    return sign > 0 and getattr(node, 'value', None) != 0
+
+
+def grown_from_itself(species, functions, rates, dcdt):
+    """Return the ``species`` that have a source, but whose ``dcdt`` is zero without them, as in ``mu * B``."""
+    try:
+        reads = _Reads(species, functions, rates)
+        return [name for name, term in _parse(dcdt).items() if name in species and _gains(term)
+                and name in reads.vanishing(term, True) - reads.singular(term)]
+    except (SyntaxError, ValueError, RecursionError):
+        return []
+
+
 def plan(species, constants, functions, rates, dcdt, zero_floor=()):
     """Split occurrences of the ``zero_floor`` species between the two floors."""
     from porousmedialab import desolver
@@ -215,6 +320,7 @@ def plan(species, constants, functions, rates, dcdt, zero_floor=()):
         expr_constants = _expression_constants(constants)
         ordered_functions = desolver._ordered_functions(functions, _deterministic=True)
         dependent = _dependent_names(floored, expr_constants, ordered_functions, rates)
+        singular = singular_species(frozenset(species), *(tuple(group.items()) for group in (functions, rates, dcdt)))
         prefix = _alias_prefix(assigned)
         targets = {name: prefix + name for name in dependent}
         _, c_hits = _rewrite_mapping(expr_constants, targets, assigned)
@@ -230,4 +336,5 @@ def plan(species, constants, functions, rates, dcdt, zero_floor=()):
         return legacy
     new_functions, ordered_rates, origins = _attach_variants(new_functions, new_rates, variants, targets)
     aliases = {name: targets[name] for name in sorted(floored & needed)}
-    return FloorPlan(floored, frozenset(dependent), aliases, new_functions, ordered_rates, new_dcdt, origins)
+    return FloorPlan(floored, frozenset(dependent), aliases, new_functions, ordered_rates, new_dcdt, origins,
+                     floored - singular)

@@ -49,8 +49,7 @@ def _created(model, names):
 def test_c1_monod_depletion_conserves_mass(backend, tolerance, km):
     model = _monod(backend, tolerance, km)
     _solve(model, backend)
-    leak = 0.1 * 1e-16 / (km + 1e-16)  # the rate reads max(A, 1e-16) after A has run out
-    assert np.max(np.abs(_created(model, 'AP'))) <= 1.05 * (TOLERANCES[tolerance][1] + leak)
+    assert np.max(np.abs(_created(model, 'AP'))) <= 1.05 * TOLERANCES[tolerance][1]
     assert model.reaction_solver_stats.max_node_attempts <= 300
 
 
@@ -95,7 +94,7 @@ def test_c4_sink_that_ignores_the_reactant_does_not_stall(backend, tolerance, li
     model.dcdt['A'] = '-R'
     _solve(model, backend)
     assert model.reaction_solver_stats.max_node_attempts <= limit
-    assert model.A.concentration[0, -1] == 1e-16
+    assert model.A.concentration[0, -1] == 1e-75
 
 
 def test_c5_atol_below_round_off_does_not_underflow(backend):
