@@ -1,0 +1,19 @@
+name: PR Entity Diff
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-entity-diff-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  entity-diff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: pycckuu/pr-entity-diff@v1.1.0
