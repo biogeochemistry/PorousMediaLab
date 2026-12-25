@@ -401,23 +401,30 @@ class _Tangents:
         """Return the node whose sign tells if a clamped rate can run at zero, and whether ``arg`` is a plain product.
 
         ``k * (1 - Om) * A`` is 0 there for both signs of ``1 - Om``. So take the fixed factors of a product.
-        A sum, a where() or a power with a named exponent can have any sign. A nested product can be very long.
+        A sum, a where() or a power with a named exponent can have any sign.
         """
-        fixed, rest, visits = None, [(arg, True)], 0
-        while rest:
+        fixed, rest = None, [(arg, True)]
+        for _ in range(100):  # a nested product can be very long
             index, numerator = rest.pop()
-            visits += 1
-            op, args, _ = self.graph.nodes[index]
-            if op != 'lit' and not self._depends_on_state(index):
+            if self.graph.nodes[index][0] != 'lit' and not self._depends_on_state(index):
                 fixed = index if fixed is None else self.add('mul', fixed, index)
-            elif op in ('mul', 'div', 'pos'):
-                rest += zip(args, (numerator, numerator and op == 'mul'))
-            elif op == 'pow' and self.graph.literal(args[1]) is not None:
-                if self.graph.literal(args[1]) % 2:  # an odd power keeps the sign, an even one is positive
-                    rest.append((args[0], numerator))
-            elif op == 'pow' or numerator and op in ('add', 'where') or visits > 100:
-                return arg, False
-        return arg if fixed is None else fixed, True
+            elif (parts := self._signed_parts(index, numerator)) is None:
+                break
+            else:
+                rest += parts
+            if not rest:
+                return arg if fixed is None else fixed, True
+        return arg, False
+
+    def _signed_parts(self, index, numerator):
+        """Return the arguments that set the sign of a node, or None if it can have any sign."""
+        op, args, _ = self.graph.nodes[index]
+        if op in ('mul', 'div', 'pos'):
+            return zip(args, (numerator, numerator and op == 'mul'))
+        if op == 'pow' and self.graph.literal(args[1]) is not None:
+            # An odd power keeps the sign, an even one is positive.
+            return [(args[0], numerator)] if self.graph.literal(args[1]) % 2 else []
+        return None if op == 'pow' or numerator and op in ('add', 'where') else []
 
     def _relu_derivatives(self, arg, directions):
         # Gate relu per direction: plain arg > 0 for every direction except

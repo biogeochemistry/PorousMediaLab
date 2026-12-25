@@ -2658,8 +2658,10 @@ class Lab:
         if self.__dict__.get('_growth_checked'):
             return
         self._growth_checked = True
+        explicit = self.ode_method in ('rk4', 'butcher5')  # they read the plain value
+        species = self.species.keys() - self._allow_negative_species() if explicit else self._zero_floor_species()
         grown = [name for name in _argument_floor.grown_from_itself(
-            self._zero_floor_species(), self.functions, self.rates, self._merged_dcdt()) if self._starts_absent(name)]
+            species, self.functions, self.rates, self._merged_dcdt()) if self._starts_absent(name)]
         if grown:
             warnings.warn(f"These species start at 0 and only grow from themselves, so they stay at 0: {grown}. Set a "
                           "small init_conc, for example 1e-6, for a species that should grow.", UserWarning,
@@ -2919,6 +2921,7 @@ class Lab:
             tuple((name, str(expr)) for name, expr in self.rates.items()),
             tuple(sorted((name, str(expr)) for name, expr in dcdt.items())),
             frozenset(self._expression_constants()), self.non_negative_rates, self.N,
+            self._zero_floor_species(policies),  # a constant with a new text can change it
         )
         if self.ph_coupling == 'implicit':
             return (*key, ('implicit', self._implicit_ph_structure()))
@@ -2939,7 +2942,6 @@ class Lab:
 
     def _compile_batched(self):
         dcdt = self._reaction_dcdt()
-        key = self._batched_program_key()
         try:
             program = self._compile_reaction_program(dcdt)
             classification = None
@@ -2947,7 +2949,7 @@ class Lab:
             if self.ph_coupling == 'implicit' or getattr(self, 'coupling', 'operator_split') == 'monolithic':
                 raise
             program, classification = None, (exc.reason, exc.location, str(exc))
-        self.dynamic_functions['batched_stiff'] = key, program, classification
+        self.dynamic_functions['batched_stiff'] = self._batched_program_key(), program, classification
 
     def _batched_program(self, policies=None):
         entry = self._compiled('batched_stiff', self._compile_batched)
@@ -3146,7 +3148,8 @@ class Lab:
                 jac_sparsity=desolver._pointwise_jac_sparsity(cells, len(self.species)) if cells > 1 else None)
         except (ArithmeticError, RuntimeError, ValueError):  # also an invalid operation or a singular matrix
             raise error
-        if np.any((result.reshape(cells, -1) < -atol) & (floors >= 0)):
+        lowest = np.minimum(initial, 0).reshape(cells, -1) - atol  # a pH can start below 0
+        if np.any((result.reshape(cells, -1) < lowest) & (floors >= 0)):
             raise error
         return result
 
