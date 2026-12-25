@@ -1,10 +1,11 @@
-"""Accuracy, retry bounds, and backend parity for automatically clamped rates."""
+"""Accuracy, retry bounds, and backend parity for clamped rates that switch off."""
 
 import ast
 from dataclasses import replace
 from hashlib import sha256
 from math import cos, exp, log1p
 import pickle
+import re
 import sys
 
 import numpy as np
@@ -53,6 +54,8 @@ def _solve(model, names, *, unresolved=0):
     stats = model.reaction_solver_stats
     assert stats.last_backend == model.reaction_backend
     assert stats.fallback_calls == 0
+    # The last call alone would hide a call that fell back to NumPy.
+    assert stats.backend_calls == (stats.calls if model.reaction_backend == 'compiled' else 0)
     if unresolved is not None:
         assert stats.node_crossing_unresolved == unresolved
     return np.array([model.species[n]['concentration'][:, -1] for n in names]), stats
@@ -83,8 +86,8 @@ def _backend_parity(model, stats, build, names):
         assert _attempts(stats) == _attempts(numpy_stats)
 
 
-def _sat(backend, *, ca=0.5 + 5e-13, **options):
-    return _batch(backend, {'Ca': ca, 'M': 0.2}, {'Rp': 'k * (Ca - K)', 'Rs': 'Ca / (Ca + 1e-9)'},
+def _sat(backend, *, ca=0.5 + 5e-13, rate='k * (Ca - K)', **options):
+    return _batch(backend, {'Ca': ca, 'M': 0.2}, {'Rp': rate, 'Rs': 'Ca / (Ca + 1e-9)'},
                   {'Ca': '-Rp - Rs', 'M': 'Rp'}, {'k': 1e8, 'K': 0.5}, **options)
 
 
@@ -95,24 +98,31 @@ def _decay(backend, dt):
                   {'k': 1e8, 'K': 0.5, 'sink': 0.3}, tend=3.0, dt=dt)
 
 
-def _pair(backend, k, distributed=False):
+def _pair(backend, k, distributed=False, *,
+          rates=('k * (Mn * C / K - 1)', 'k * M * (1 - Mn * C / K)'), **options):
     mn = 'Rx - Rs - x * Rp + x * Rd' if distributed else 'Rx - Rs - Rp + Rd'
     mineral = 'x * (Rp - Rd)' if distributed else 'Rp - Rd'
     return _batch(backend, {'X': 0.5, 'Mn': 1.0, 'C': 0.5, 'M': 0.05},
                   {'Rx': 'X', 'Rs': 'sink * Mn / (Mn + 1e-6)',
-                   'Rp': 'k * (Mn * C / K - 1)', 'Rd': 'k * M * (1 - Mn * C / K)'},
+                   'Rp': rates[0], 'Rd': rates[1]},
                   {'X': '-Rx', 'Mn': mn, 'C': '-Rp + Rd', 'M': mineral},
                   {'k': k, 'K': 0.5, 'sink': 0.3, **({'x': 1.0} if distributed else {})},
-                  tend=1.0, negative_policy='raise')
+                  tend=1.0, negative_policy='raise', **options)
+
+
+def _renumbered(source):
+    # The watched argument of a hand-written clamp shifts the numbers of later nodes.
+    names = {}
+    return re.sub(r'\b[agv]\d+\b', lambda name: names.setdefault(name[0], f'v{len(names)}'), source)
 
 
 @pytest.mark.parametrize('case, expected', [
-    ('mls', ()), ('vansjo', ()), ('monod', ()), ('signed', ()), ('s1', ('R',)),
+    ('vansjo', 16), ('monod', ()), ('signed', ()), ('s1', ('R',)),
     ('pair', ('Rp', 'Rd')), ('sediment', ('R21', 'R21m', 'R22', 'R22m', 'R23', 'R23m')),
 ])
 def test_k1_scope_and_source_identity(monkeypatch, case, expected):
     def build():
-        if case in ('mls', 'vansjo', 'sediment'):
+        if case in ('vansjo', 'sediment'):
             return workload(case)
         if case == 'monod':
             return _batch('numpy', {'A': 1.0}, {'R': 'A / (A + 1)'}, {'A': '-R'}, {})
@@ -131,10 +141,19 @@ def test_k1_scope_and_source_identity(monkeypatch, case, expected):
     arguments = {arg for arg, _, _ in enabled.crossings}
     names = {name for name, index in zip(model.rates, enabled.ir.rates)
              if enabled.ir.nodes[index][0] == 'relu' and enabled.ir.nodes[index][1][0] in arguments}
-    assert names == set(expected)
-    assert len(enabled.crossings) == len(expected)
+    if isinstance(expected, int):
+        # Hand-written where() clamps inside rates that are never negative.
+        assert not names
+        assert len(enabled.crossings) == expected
+    else:
+        assert names == set(expected)
+        assert len(enabled.crossings) == len(expected)
     left = reaction_lowering.lower(enabled, include_rates=bool(expected))
     right = reaction_lowering.lower(disabled, include_rates=bool(expected))
+    if isinstance(expected, int):
+        assert _renumbered(left.source) == _renumbered(right.source)
+        assert _renumbered(enabled.source) == _renumbered(disabled.source)
+        return
     assert left.source == right.source
     assert left.key == right.key
     assert enabled.source == disabled.source
@@ -156,6 +175,10 @@ CROSSING_EXPRESSIONS = [
     '(A > 0.1) * (B > 0.2) * A - 0.5',
     'where(A > 0.1, A, B) * Q - 0.5',
     'sqrt(A > 0.1) * A - 0.5',
+    'n * where(A >= 0.5, A - 0.5, 0)',
+    'n * where(A > 0.5, A - 0.5, 0)',
+    'where(A * n > 0.5, A * n - 0.5, 0)',
+    '-n * where(A > 0.5, 0.5 - A, 0)',
 ]
 
 
@@ -206,7 +229,9 @@ def test_crossing_lowering_preserves_eligibility(monkeypatch, crossing_model, cr
     assert on_error == off_error
     if crossings is not None:
         assert bool(crossings) == (crossing_feed != 'predicate')
-    if on is not None and not crossings:
+    if on is not None and not crossings and rates['R'].startswith('n * where('):
+        assert _renumbered(on.source) == _renumbered(off.source)
+    elif on is not None and not crossings:
         assert (on.source, on.key) == (off.source, off.key)
         driver = reaction_backend._selected_source(on)
         assert driver == reaction_backend._selected_source(off)
@@ -265,7 +290,7 @@ def _crossing_and_jacobian_gradients(monkeypatch, dcdt, rates, constants, states
     def capture(tangents, seeds, outputs, ph_root=None, *, extra_outputs=None):
         if extra_outputs is None:
             return jacobian(tangents, seeds, outputs, ph_root)
-        arguments = [tangents.graph.nodes[index][1][0] for index in tangents.crossing_rates(outputs)]
+        arguments = [clamp[1] for clamp in tangents.crossing_rates(outputs, ())]
         offset = len(extra_outputs)
         entries, rate_entries = jacobian(tangents, seeds, outputs, ph_root,
                                          extra_outputs=[*extra_outputs, *arguments])
@@ -557,23 +582,25 @@ def test_k9_nested_clamps(backend):
     _accurate(y, [0.3, 0.2])
 
 
-def _column(method, backend, policy):
+def _column(method, backend, policy, clamp=False):
     kwargs = dict(rtol=RTOL, atol=ATOL, reaction_backend=backend) if method == 'batched_stiff' else {
         'rtol': 1e-9, 'atol': 1e-13, 'scipy_method': 'LSODA'}
     model = Column(length=10, dx=0.5, tend=1.0, dt=0.1, ode_method=method, negative_policy=policy, **kwargs)
     model.add_species(name='Ca', theta=1.0, D=5.0, init_conc=0.5,
                       bc_top_value=1.0, bc_top_type='dirichlet', bc_bot_value=0.0, bc_bot_type='flux')
-    model.add_species(name='M', theta=1.0, init_conc=0.0, mobile=False)
-    model.rates.update(Rp='1e8 * (Ca / 0.5 - 1)', Rs='0.3 * Ca')
+    model.add_species(name='M', theta=1.0, init_conc=0.2 if clamp else 0.0, mobile=False)
+    rate = '1e8 * where(Ca / 0.5 > 1, Ca / 0.5 - 1, 0)' if clamp else '1e8 * (Ca / 0.5 - 1)'
+    model.rates.update(Rp=rate, Rs='0.3 * Ca')
     model.dcdt.update(Ca='-Rp - Rs', M='Rp')
     return model
 
 
-@pytest.mark.parametrize('policy', ['clip', 'raise'])
-def test_k10_column_matches_lsoda(backend, policy):
+# With mineral present, no positivity floor can catch the reversed hand-written clamp.
+@pytest.mark.parametrize('policy, clamp', [('clip', False), ('raise', False), ('clip', True)])
+def test_k10_column_matches_lsoda(backend, policy, clamp):
     names = ('Ca', 'M')
-    y, _ = _solve(_column('batched_stiff', backend, policy), names)
-    reference = _column('scipy', backend, policy)
+    y, _ = _solve(_column('batched_stiff', backend, policy, clamp), names)
+    reference = _column('scipy', backend, policy, clamp)
     reference.solve(verbose=False)
     expected = np.array([reference.species[n]['concentration'][:, -1] for n in names])
     assert np.max(np.abs(y - expected)) <= 1e-6
@@ -910,3 +937,315 @@ def test_n7_old_recorder_stats_read_attach_append_export(tmp_path):
     path = tmp_path / 'solver-stats.csv'
     restored.solver_stats().to_csv(path, index=False)
     assert_array_equal(pd.read_csv(path)[column], [np.nan, 0.0])
+
+
+CLAMP_FORMS = [
+    'k * where(Ca > K, Ca - K, 0)', 'k * where(Ca >= K, Ca - K, 0)', 'k * where(K < Ca, Ca - K, 0)',
+    'k * where(Ca <= K, 0, Ca - K)', 'k * where(Ca - K > 0, Ca - K, 0)',
+    'where(k * (Ca - K) > 0, k * (Ca - K), 0)', 'where(Ca > K, k * (Ca - K) * M / (M + 1e-12), 0)',
+    'k * M / (M + 1e-12) * where(Ca > K, Ca - K, 0)', 'where(M > 0, k * where(Ca > K, Ca - K, 0), 0)',
+    '-k * where(Ca > K, K - Ca, 0)', '-1 * where(k * (K - Ca) < 0, k * (K - Ca), 0)',
+    'k * where(K > Ca, 0, Ca - K)',
+    'k * K * where(Ca / K > 1.0, Ca / K - 1, 0)',
+    'k * K * where(1.0 < Ca / K, Ca / K - 1, 0)',
+    'k * K * where(Ca / K > 1, Ca / K - 1.0, 0)',
+    'k * K * where(1 < Ca / K, Ca / K - 1.0, 0)']
+
+
+@pytest.mark.parametrize('signed', [False, True], ids=['auto', 'signed'])
+@pytest.mark.parametrize('backend, form', [
+    *(('numpy', form) for form in CLAMP_FORMS), ('compiled', CLAMP_FORMS[0]), ('compiled', CLAMP_FORMS[9]),
+    ('compiled', CLAMP_FORMS[-4]), ('compiled', CLAMP_FORMS[-1])])
+def test_w1_hand_written_clamp_matches_automatic_clamp(backend, form, signed):
+    _require_backend(backend)
+    _, automatic = _solve(_sat(backend), ('Ca', 'M'))
+    model = _sat(backend, rate=form, non_negative_rates=not signed)
+    assert len(model_program(model).crossings) == 1
+    y, stats = _solve(model, ('Ca', 'M'))
+    _accurate(y, [0.3, 0.2])
+    assert stats.node_attempts == automatic.node_attempts
+
+
+_OMEGA = 'Mn * C / K'
+PAIR_FORMS = {
+    'greater': (f'k * where({_OMEGA} > 1, {_OMEGA} - 1, 0)', f'k * M * where({_OMEGA} < 1, 1 - {_OMEGA}, 0)'),
+    'greater-equal': (f'k * where({_OMEGA} >= 1, {_OMEGA} - 1, 0)', f'k * M * where({_OMEGA} <= 1, 1 - {_OMEGA}, 0)'),
+    'factor-inside': (f'where({_OMEGA} > 1, k * ({_OMEGA} - 1), 0)', f'where({_OMEGA} < 1, k * M * (1 - {_OMEGA}), 0)'),
+    'mirrored': (f'k * where({_OMEGA} > 1, {_OMEGA} - 1, 0)', f'-k * M * where({_OMEGA} < 1, {_OMEGA} - 1, 0)')}
+
+
+# With non_negative_rates=True, the other pairs use the automatic clamp and keep the steps of 4.34.1.
+@pytest.mark.parametrize('backend, form, signed', [
+    ('numpy', 'greater', False), ('compiled', 'greater', False),
+    *(('numpy', form, True) for form in PAIR_FORMS), ('compiled', 'greater-equal', True)])
+def test_w2_hand_written_pair_sees_the_takeover(monkeypatch, backend, form, signed):
+    _require_backend(backend)
+
+    def build():
+        return _pair(backend, 1e9, rates=PAIR_FORMS[form], non_negative_rates=not signed)
+    names = ('Mn', 'C', 'M')
+    assert len(model_program(build()).crossings) == 2
+    y, stats = _solve(build(), names)
+    _, off = _off(monkeypatch, build, names)
+    _accurate(y, PAIR_REFERENCE[1e9])
+    assert stats.node_attempts <= 1.25 * off.node_attempts
+
+
+def test_w2_mirrored_half_predicts_the_same_transfers():
+    def predictions(dissolution, sign=''):
+        program = reaction_ir.compile_reactions(
+            ('Ca', 'M'), {}, {'k': 2.0, 'K': 0.5}, {'R': 'k * where(Ca > K, Ca - K, 0)', 'Q': dissolution},
+            {'Ca': f'{sign}Q - R', 'M': f'R - ({sign}Q)'}, N=2, non_negative_rates=False)
+        assert len(program.crossings) == 2
+        return program.rhs_jac_crossings(np.array([[0.3, 0.8], [0.2, 0.7]]), {'k': 2.0, 'K': 0.5}, np.arange(2))
+    plain = predictions('k * M * where(Ca < K, K - Ca, 0)')
+    for mirrored in (predictions('-k * M * where(Ca < K, Ca - K, 0)'),
+                     predictions('k * M * where(Ca < K, Ca - K, 0)', '-')):
+        for expected, actual in zip(plain, mirrored):
+            assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize('rate', [
+    'where(Ca > K, k, 0)', 'where(Ca > K, Ca - 0.4, 0)', 'where(Ca > K, 2 * (Ca - K), Ca - K)',
+    'where(Ca > K, Ca / K - 1, 0)', 'where(Ca == K, 0, Ca - K)', 'where(M > 0, Ca - K, 0)', '(Ca - K) * (Ca > K)',
+    'where((Ca > K) & (M > 0.1), Ca - K, 0)', 'where(Ca > K, (Ca - K) ** 2, 0)', 'where(Ca > K, -k * (Ca - K), 0)',
+    'where(Ca > K, (M - 0.1) * (Ca - K), 0)', 'where(Ca > K, (Ca - K) / (M - 0.1), 0)',
+    'where(Ca > K, M - K, 0)', 'where(Ca > K, M / (Ca - K), 0)', 'k * where(M > 0, M, 0)', 'where(Ca > K, Ca - K, 1)'])
+def test_w3_other_forms_change_nothing(monkeypatch, rate):
+    def lower():
+        program = reaction_ir.compile_reactions(
+            ('Ca', 'M'), {}, {'k': 2.0, 'K': 0.5}, {'R': rate}, {'Ca': '-R', 'M': 'R'}, N=2, non_negative_rates=False)
+        return program.ir, reaction_lowering.lower(program).key
+    program = lower()
+    monkeypatch.setattr(reaction_ir, '_CROSSING_CONTROL', False)
+    assert program == lower()
+
+
+def test_w4_hand_written_clamp_next_to_an_automatic_clamp_keeps_its_checks(backend):
+    # R fades inside the step. If the check watched R too, R would excuse the
+    # reverse step of Q, and the first attempt would end 9e4 tolerance units off.
+    model = _batch(backend, {'A': 0.499999995, 'X': 0.0},
+                   {'R': 'k * exp(-1e4 * X) * where(A > K, A - K, 0)', 'Q': 'k * (K - A)'},
+                   {'A': '0.5 - R + Q', 'X': '1'}, {'k': 1e8, 'K': 0.5}, tend=0.1, dt=0.1)
+    assert len(model_program(model).crossings) == 1
+    y, _ = _solve(model, ('A',))
+    _accurate(y, [0.549510622198])
+
+
+@pytest.mark.parametrize('rates, digest', [
+    ({'R': 'k * (A - K)', 'S': '0.5 * R'}, '785fa588f0894c93'),
+    ({'R': 'A - B', 'S': 'B * R / (B + 1) - 0.1'}, 'a269c7a63c4f2b2b'),
+    ({'R': 'k * (A > K) * (A - K)', 'S': 'exp(-A) * R'}, 'b8dc4d0da0d336f0')], ids=['constant', 'nested', 'smooth'])
+def test_w5_model_without_where_keeps_the_program_of_4_34_1(rates, digest):
+    ir = reaction_ir.compile_reactions(('A', 'B'), {}, {'k': 2.0, 'K': 0.5}, rates, {'A': '-R - S', 'B': 'S'}, N=2).ir
+    assert ir.crossings
+    assert sha256(repr((ir.nodes, ir.crossings)).encode()).hexdigest()[:16] == digest
+
+
+@pytest.mark.parametrize('factor', ['(1 - 2)', '(a - b)'], ids=['literals', 'named-constants'])
+def test_w5_negative_constant_factor_keeps_steps(monkeypatch, backend, factor):
+    # The automatic clamp holds S at zero, so the reverse step of R moves nothing.
+    def build():
+        return _batch(backend, {'A': 0.51, 'P': 0.2}, {'R': 'k * where(A > K, A - K, 0)', 'S': f'{factor} * R'},
+                      {'A': '-S - 1', 'P': 'S'}, {'k': 1e8, 'K': 0.5, 'a': 1.0, 'b': 2.0}, ode_max_substeps=4)
+    y, stats = _solve(build(), ('A', 'P'))
+    off, off_stats = _off(monkeypatch, build, ('A', 'P'))
+    _bitwise(y, off)
+    assert stats.node_attempts == off_stats.node_attempts
+
+
+def test_w6_clamp_and_run_out_in_one_call(backend):
+    # The hand-written clamp switches off, then the clipped reactant runs out.
+    model = _sat(backend, rate='k * where(Ca > K, Ca - K, 0)', tend=0.8, dt=0.8)
+    y, stats = _solve(model, ('Ca', 'M'))
+    assert stats.node_positivity_rejected > 0
+    assert 0.0 <= y[0, 0] <= 2 * ATOL
+    _accurate(y[1:], [0.2])
+
+
+@pytest.mark.parametrize('rate', ['{0} * where(Ca > K, Ca - K, 0)', 'where(Ca > K, {0} * (Ca - K), 0)'],
+                         ids=['outside', 'inside'])
+def test_w7_compile_work_grows_linearly_with_shared_factors(rate):
+    def calls(depth):
+        functions = {'f0': 'M + 1', **{f'f{i + 1}': f'f{i} * f{i}' for i in range(depth)}}
+        count = 0
+
+        def profile(frame, event, argument):
+            nonlocal count
+            count += event in ('call', 'c_call')
+            if count > 200_000:
+                raise RuntimeError('the compile work grows with the number of paths')
+        previous = sys.getprofile()
+        sys.setprofile(profile)
+        try:
+            reaction_ir.compile_reactions(('Ca', 'M'), functions, {'K': 0.5}, {'R': rate.format(f'f{depth}')},
+                                          {'Ca': '-R', 'M': 'R'}, N=2, non_negative_rates=False, zero_floor=('Ca', 'M'))
+        finally:
+            sys.setprofile(previous)
+        return count
+    assert calls(24) <= 2.5 * calls(12)
+
+
+@pytest.mark.parametrize('rate', ['where(A > 0.1, f8, 0)', 'where(f8 > 0.1, f8 + c - 0.1, c)'],
+                         ids=['branch', 'compared'])
+def test_w7_long_sum_in_another_form_compiles(rate):
+    functions = {'f0': 'A', **{f'f{i + 1}': f'f{i}' + ' + c' * 100 for i in range(8)}}
+    program = reaction_ir.compile_reactions(
+        ('A',), functions, {'c': 1e-6}, {'R': rate}, {'A': '-R'}, N=2, non_negative_rates=False)
+    assert not program.crossings
+
+
+def test_w7_uncovered_sum_matches_crossing_control_off(monkeypatch, backend):
+    def build():
+        model = _batch(backend, {'A': 0.6}, {'R': 'where(f4 > K, f4 + c - K, 0)'},
+                       {'A': '-R'}, {'K': 0.5, 'c': 1e-6},
+                       tend=0.1, dt=0.1, non_negative_rates=False, negative_policy='raise')
+        model.functions['f0'] = 'A'
+        for i in range(4):
+            model.functions[f'f{i + 1}'] = f'f{i}' + ' + c' * 100
+        return model
+
+    model = build()
+    assert not model_program(model).crossings
+    y, stats = _solve(model, ('A',))
+    reference, reference_stats = _off(monkeypatch, build, ('A',))
+    _bitwise(y, reference)
+    assert stats.node_attempts == reference_stats.node_attempts
+
+
+@pytest.mark.parametrize('rate', [
+    'k * where(A >= K, A - K, 0) * where(M >= J, M - J, 0)',
+    'k * where(A >= K, A - K, 0) * where(M > J, M - J, 0)',
+    'k * where(A > K, A - K, 0) * where(M >= J, M - J, 0)',
+    'k * where(A >= K, (A - K) * where(M >= J, M - J, 0), 0)',
+    'k * where(M > J, (M - J) * where(A > K, A - K, 0), 0)',
+    'k * where(M >= J, w * where(A >= K, A - K, 0) * (M - J), 0)',
+    '-k * where(A >= K, K - A, 0) * where(J <= M, M - J, 0)',
+], ids=['both-inclusive', 'left-inclusive', 'right-inclusive', 'nested', 'nested-strict', 'nested-scaled', 'mirrored'])
+def test_w8_inclusive_clamp_factors_match_automatic(backend, rate):
+    def build(rate, automatic):
+        constants = {'k': 1e8, 'K': 0.5, 'J': 0.05}
+        if 'w *' in rate:
+            constants['w'] = 1.0
+        return _batch(backend, {'A': 0.500001, 'M': 0.25}, {'R': rate},
+                      {'A': '-1 - R', 'M': 'R'}, constants,
+                      tend=0.1, dt=0.1, non_negative_rates=automatic, negative_policy='raise')
+
+    names = ('A', 'M')
+    expected, automatic = _solve(build('k * (A - K) * (M - J)', True), names)
+    model = build(rate, False)
+    assert len(model_program(model).crossings) == 1
+    y, stats = _solve(model, names)
+    _accurate(y, expected[:, 0])
+    assert stats.node_attempts == automatic.node_attempts
+
+
+@pytest.mark.parametrize('comparison', ['>=', '>'], ids=['inclusive', 'strict'])
+def test_w8_nested_clamp_uses_same_attempts_with_small_limit(backend, comparison):
+    def build(rate, automatic):
+        return _batch(
+            backend, {'A': 0.500001529, 'M': 0.05122168}, {'R': rate},
+            {'A': '-eps - R', 'M': 'f + R'}, {'K': 0.5, 'J': 0.05, 'k': 1.2701e8, 'f': 0.026177, 'eps': 0.639421},
+            tend=0.12756, dt=0.12756, non_negative_rates=automatic, negative_policy='raise', ode_max_substeps=24)
+
+    names = ('A', 'M')
+    expected, automatic = _solve(build('k * (A - K) * (M - J)', True), names)
+    rate = f'k * where(M {comparison} J, (M - J) * where(A {comparison} K, A - K, 0), 0)'
+    y, stats = _solve(build(rate, False), names)
+    _accurate(y, expected[:, 0])
+    assert stats.node_attempts == automatic.node_attempts == 22
+
+
+@pytest.mark.parametrize('rate', [
+    'k * M * where(A > K, A - K, 0)', 'where(A > K, k * M * (A - K), 0)', 'where(A > K, A - K, 0) / tau * M',
+    '-k * M * where(A > K, K - A, 0)', 'M * where(A <= K, 0, k * (A - K))',
+    '-tau * k * where(A > K, K - A, 0) * k * M', '-where(A > K, K - A, 0) * k * M',
+    '(-1 / tau) * where(A > K, K - A, 0) * M', 'k * M * excess'])
+def test_w8_factors_belong_to_the_watched_rate(backend, rate):
+    # The linear model reverses the rate through M while A - K stays positive.
+    def growth(rate, automatic):
+        model = _batch(backend, {'A': 0.500001, 'M': 0.2}, {'R': rate}, {'A': '-1 - R', 'M': 'R'},
+                       {'k': 1e8, 'K': 0.5, 'tau': 1e-8}, tend=0.1, dt=0.1, non_negative_rates=automatic)
+        model.functions['excess'] = 'where(A > K, A - K, 0)'
+        return model
+    _, automatic = _solve(growth('k * M * (A - K)', True), ('A', 'M'))
+    y, stats = _solve(growth(rate, False), ('A', 'M'))
+    _accurate(y, [0.400000152, 0.200000848])
+    assert stats.node_attempts == automatic.node_attempts
+
+
+@pytest.mark.parametrize('rates', [
+    {'R': 'excess', 'S': 'k * M * excess'}, {'R': 'k * excess', 'S': 'k * excess * M'},
+    {'R': 'k * excess', 'S': 'M * R'}], ids=['bare', 'copy', 'rate-of-rate'])
+def test_w8_rates_that_share_a_clamp_match_automatic_clamps(backend, rates):
+    def shared(rates, excess, automatic):
+        model = _batch(backend, {'A': 0.500001, 'M': 0.2, 'N': 0.1}, rates, {'A': '-1 - R - S', 'M': 'S', 'N': 'R'},
+                       {'k': 1e8, 'K': 0.5}, tend=0.1, dt=0.1, non_negative_rates=automatic)
+        model.functions['excess'] = excess
+        return model
+    expected, automatic = _solve(shared(rates, 'A - K', True), ('A', 'M', 'N'))
+    y, stats = _solve(shared(rates, 'where(A > K, A - K, 0)', False), ('A', 'M', 'N'))
+    _accurate(y, expected[:, 0])
+    assert y[0, 0] == pytest.approx(0.4, abs=1e-5)
+    assert stats.node_attempts == automatic.node_attempts
+
+
+def test_w8_clamp_in_dcdt_is_watched_with_its_factors(backend):
+    def model(rates, source, automatic):
+        return _batch(backend, {'A': 0.500001, 'M': 0.2}, rates, {'A': '-1', 'M': source}, {'k': 1e8, 'K': 0.5},
+                      tend=0.1, dt=0.1, non_negative_rates=automatic)
+    _, automatic = _solve(model({'R': 'k * M * (A - K)'}, 'R', True), ('A', 'M'))
+    y, stats = _solve(model({}, 'k * M * where(A > K, A - K, 0)', False), ('A', 'M'))
+    _accurate(y, [0.400001, 0.20001000025])
+    assert stats.node_attempts == automatic.node_attempts
+
+
+@pytest.mark.parametrize('rates, watched', [
+    ({'R': 'M * f', 'S': '2 * f'}, 2), ({'R': 'M * f', 'S': 'M * R'}, 2), ({'R': 'M * f', 'S': 'M * f + f'}, 2),
+    ({'R': '(M - 0.1) * f + f', 'S': '0'}, 1), ({'R': 'f / (M + 1)', 'S': '(M + 1) / f + f'}, 2),
+    ({'R': 'M * where(M > H, M - H, 0) * f', 'S': '0'}, 1), ({'R': 'M * f * where(M > H, M - H, 0)', 'S': '0'}, 1),
+    ({'R': 'f', 'S': 'where(M > K, M - K, 1)'}, 1)],
+    ids=['two-rates', 'rate-of-rate', 'also-alone', 'unknown-sign', 'divisor', 'two-clamps', 'two-clamps-swapped',
+         'other-branch'])
+def test_w8_each_rate_is_watched_once(rates, watched):
+    program = reaction_ir.compile_reactions(
+        ('A', 'M'), {'f': 'where(A > K, A - K, 0)'}, {'K': 0.5, 'H': 0.1}, rates, {'A': '-R - S', 'M': 'R + S'}, N=2,
+        non_negative_rates=False)
+    assert len(program.crossings) == watched
+
+
+@pytest.mark.parametrize('rate, signed', [
+    ('k * M * where(A > K, A - K, 0)', True), ('k * M * where(A > K, A - K, 0)', False), ('k * M * (A - K)', False)],
+    ids=['hand-written-signed', 'hand-written-auto', 'automatic'])
+def test_w10_growth_from_exactly_zero_stays_zero(backend, rate, signed):
+    # The check follows any growth of M closely, so M must not start from a seed.
+    model = _batch(backend, {'A': 0.5, 'M': 0.0}, {'R': rate}, {'A': '1 - R', 'M': 'R'}, {'k': 1e8, 'K': 0.5},
+                   tend=0.5, non_negative_rates=not signed)
+    assert len(model_program(model).crossings) == 1
+    y, _ = _solve(model, ('A', 'M'))
+    _accurate(y, [1.0, 0.0])
+
+
+def test_w9_numpy_kernel_is_built_once_on_first_use(monkeypatch):
+    builds = []
+    compile_crossings = reaction_ir._compile_crossings
+    monkeypatch.setattr(reaction_ir, '_compile_crossings', lambda *args: builds.append(1) or compile_crossings(*args))
+    model = _sat('numpy', rate='k * where(Ca > K, Ca - K, 0)')
+    assert model_program(model).crossings
+    assert not builds
+    _solve(model, ('Ca', 'M'))
+    assert len(builds) == 1
+
+
+@pytest.mark.parametrize('max_substeps', [4096, 1])
+def test_n2_idle_unfed_overflow_needs_one_attempt(backend, max_substeps):
+    # The feed of Q is structurally present but zero for X <= 20. Without the
+    # runtime filter its overflowing prediction rejects the step.
+    model = _batch(backend, {}, {'Q': '1e308 * sin(X)'}, {}, {}, tend=1.0, dt=1.0,
+                   ode_max_substeps=max_substeps)
+    model.add_species('X', 13.0, negative_policy='allow')
+    model.dcdt['X'] = 'where(X > 20, Q, -12)'
+    assert len(model_program(model).crossings) == 1
+    y, stats = _solve(model, ('X',))
+    assert y[0, 0] == pytest.approx(1.0, rel=0, abs=ATOL)
+    assert stats.node_attempts == 1
