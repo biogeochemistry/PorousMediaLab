@@ -175,7 +175,7 @@ def zero_floor_species(policies, constants, functions, rates, dcdt):
     """Return the species that a program reads at max(y, 0). The storage of ``'clip'`` species must follow this.
 
     A ``'clip'`` species with a singular position is not one of them. The set is empty if ``plan`` keeps the old
-    reads, for example because a constant and a rate have the same name.
+    reads, for example because a constant and a rate have the same name, or a rate is named ``sqrt``.
     """
     singular = singular_species(frozenset(name for name, _ in policies), functions, rates, dcdt)
     zero = [name for name, policy in policies if policy == 'raise' or policy == 'clip' and name not in singular]
@@ -344,7 +344,7 @@ def plan(species, constants, functions, rates, dcdt, zero_floor=()):
     groups = (set(species), set(constants), set(functions), set(rates))
     assigned = set().union(*groups)
     legacy = FloorPlan(frozenset(), frozenset(), {}, dict(functions), dict(rates), dict(dcdt))
-    if sum(map(len, groups)) != len(assigned):
+    if sum(map(len, groups)) != len(assigned) or assigned & {'np', *_MATH}:  # what a name means must be clear
         return legacy
     try:
         expr_constants = _expression_constants(constants)
