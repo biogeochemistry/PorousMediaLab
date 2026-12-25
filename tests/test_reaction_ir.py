@@ -440,8 +440,9 @@ def test_t7_fallback_uses_live_constants_and_scipy_options(monkeypatch, scipy_me
     assert_allclose(model.A.concentration[:, -1], np.exp(-0.6), rtol=2e-7)
     expected = model._reaction_jacobian_options()
     assert len(options) == 2
+    expected_method = desolver._BDF if scipy_method == 'BDF' else scipy_method
     for call in options:
-        assert (call['rtol'], call['atol'], call['method']) == (1e-8, 1e-11, scipy_method)
+        assert (call['rtol'], call['atol'], call['method']) == (1e-8, 1e-11, expected_method)
         for key, value in expected.items():
             actual = call[key]
             if hasattr(value, 'toarray'):
