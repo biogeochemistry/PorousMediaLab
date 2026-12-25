@@ -196,8 +196,8 @@ def _merge_kind(lkind, rkind):
 class _Tangents:
     """Forward-mode derivatives, with absent directions represented structurally."""
 
-    def __init__(self, graph):
-        self.graph = graph
+    def __init__(self, graph, closed=()):
+        self.graph, self.closed = graph, closed
         self.add = graph.add
         self.zero, self.one = graph.lit(0.0), graph.lit(1.0)
         self._zero_raw = {}
@@ -217,7 +217,7 @@ class _Tangents:
         return state[index]
 
     def _same(self, a, b):
-        # Equal up to the floor of species leaves (comparisons read 1e-16 aliases).
+        # Equal up to the floor of species leaves (comparisons read 1e-75 aliases).
         if a == b:
             return True
         key = (a, b)
@@ -278,7 +278,7 @@ class _Tangents:
         Constants and state-independent subexpressions are assumed nonnegative
         (needed for rate constants and half-saturation constants). A clamped
         rate that places a negative constant in such a position keeps the
-        4.28.0 tangent.
+        4.28.0 tangent, except in the cases of ``_sign_at_zero``.
         """
         result = self._nonneg_memo.get(index)
         if result is None:
@@ -397,6 +397,26 @@ class _Tangents:
             zero_eq = self._zero_eq[col] = self.add('eq', self._zero_raw[col], self.zero)
         return self.add('where', zero_eq, ge, gt)
 
+    def _sign_at_zero(self, arg):
+        """Return the node whose sign tells if a clamped rate can run at zero, and whether ``arg`` is a plain product.
+
+        ``k * (1 - Om) * A`` is 0 there for both signs of ``1 - Om``. So take the fixed factors of a product.
+        A sum or a where() in the numerator can have any sign.
+        """
+        fixed, rest = None, [(arg, True)]
+        while rest:
+            index, numerator = rest.pop()
+            op, args, _ = self.graph.nodes[index]
+            if op != 'lit' and not self._depends_on_state(index):
+                fixed = index if fixed is None else self.add('mul', fixed, index)
+            elif op in ('mul', 'div', 'pos'):
+                rest += zip(args, (numerator, numerator and op == 'mul'))
+            elif op == 'pow':  # an odd power keeps the sign
+                rest.append((args[0], numerator))
+            elif numerator and op in ('add', 'where'):
+                return arg, False
+        return arg if fixed is None else fixed, True
+
     def _relu_derivatives(self, arg, directions):
         # Gate relu per direction: plain arg > 0 for every direction except
         # (j, 0) of a zero-floored species, which switches to arg >= 0 when
@@ -405,13 +425,14 @@ class _Tangents:
         add = self.add
         gt = add('gt', arg, self.zero)
         ge = None
+        sign, product = self._sign_at_zero(arg) if self._nonneg(arg) else (arg, False)
         result = {}
         for col, (kind, d) in directions.items():
             if kind == 0 and col in self._zero_raw:
                 if ge is None:
-                    ge = add('ge', arg, self.zero)
+                    ge = add('ge', sign, self.zero)
                 gate = self._relu_gate(gt, ge, col)
-                if _RELU_KINK_RULE and not self._is_bool(d) and not self._nonneg(arg):
+                if _RELU_KINK_RULE and not self._is_bool(d) and not product:
                     # At the kink (raw_j == 0, arg == 0) keep only the one-sided
                     # derivative from above, max(d, 0): a negative slope would
                     # linearize a reverse flux that the clamp forbids (#155).
@@ -529,10 +550,11 @@ class _Tangents:
         col, kind = slot
         raw, = args
         lo, hi = payload
-        if kind == 0 and lo == 0.0:
+        closed = kind == 0 and lo == 0.0 and col in self.closed  # no slope at exactly 0
+        if kind == 0 and lo == 0.0 and not closed:
             self._zero_raw[col] = raw
         masks[slot] = self._masks[slot] = self.add(
-            'and', self.add('ge', raw, self.graph.lit(lo)),
+            'and', self.add('gt' if closed else 'ge', raw, self.graph.lit(lo)),
             self.add('le', raw, self.graph.lit(hi)))
         return {col: (kind, self.one)}
 
@@ -784,7 +806,7 @@ def _match_relu_gate(nodes, zero_eq, index):
         return None
     z, ge, gt = args
     if (nodes[ge][0] != 'ge' or nodes[gt][0] != 'gt'
-            or nodes[ge][1] != nodes[gt][1] or nodes[nodes[ge][1][1]] != _ZERO_LIT):
+            or nodes[ge][1][1] != nodes[gt][1][1] or nodes[nodes[ge][1][1]] != _ZERO_LIT):
         return None
     return gt, ge, nodes[ge][1][0], z
 
@@ -903,7 +925,7 @@ def _emit_guard(guards, guard_exprs, target, index, checks):
 
 def _emit_nodes(ir, roots, keys, *, guard_lines=None, checked=None):
     slots = {key: i for i, key in enumerate(keys)}
-    lines, guards, array_ops = [], {}, set()
+    lines, guards, array_ops, floors = [], {}, set(), {}
     reachable = _reachable(ir.nodes, roots)
     if guard_lines is None:
         guard_exprs, target = None, lines
@@ -913,9 +935,15 @@ def _emit_nodes(ir, roots, keys, *, guard_lines=None, checked=None):
         zero_eq, gate_map, kink_map, skip = _relu_lazy_plan(ir.nodes, reachable, roots)
     dedup = guard_lines is not None
     for index in reachable:
-        op, args, _ = ir.nodes[index]
+        op, args, payload = ir.nodes[index]
         if op in ('species', 'clip', 'where') or any(arg in array_ops for arg in args):
             array_ops.add(index)
+        if op == 'clip' and ir.nodes[args[0]][0] == 'species':  # one call for the whole state costs less than one row
+            if payload not in floors:
+                floors[payload] = f'Y{len(floors)}'
+                lines.append(f'    {floors[payload]} = np.clip(Y, {payload[0]!r}, {payload[1]!r})')
+            lines.append(f'    v{index} = {floors[payload]}[{ir.nodes[args[0]][2]}]')
+            continue
         _emit_step(lines, index, ir.nodes[index], slots, index in array_ops,
                    zero_eq, gate_map, skip, kink_map)
         checks = _selected_checks(ir.nodes, op, args, guards, dedup=dedup)
@@ -1165,7 +1193,8 @@ def _species_bindings(graph, species, allow_negative, plan):
         seeds[index] = (i, 0)
         alias = plan.aliases.get(name)
         if alias is not None:
-            positive = graph.add('clip', node, payload=(_CLIP_MIN, _CLIP_MAX))
+            low = desolver._TRACE if name in plan.low else _CLIP_MIN
+            positive = graph.add('clip', node, payload=(low, _CLIP_MAX))
             bindings[alias] = positive
             seeds[positive] = (i, 1)
     return bindings, seeds, raw
@@ -1183,8 +1212,8 @@ def _lower_rates(graph, bindings, assigned, plan, rates, non_negative_rates):
     return rate_ids
 
 
-def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, non_negative_rates):
-    tangents = _Tangents(graph)
+def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, non_negative_rates, closed):
+    tangents = _Tangents(graph, closed)
     clamps = tangents.crossing_rates(outputs) if non_negative_rates and _CROSSING_CONTROL else ()
     arguments = [graph.nodes[index][1][0] for index in clamps]
     # Share the Jacobian's derivative operations and kink decisions. Casting
@@ -1209,7 +1238,7 @@ def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, non_negat
 
 
 def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative,
-              implicit_ph=None, zero_floor=()):
+              implicit_ph=None, zero_floor=(), closed=()):
     effective_zero = frozenset(zero_floor) - frozenset(allow_negative) if zero_floor else ()
     plan = _argument_floor.plan(species, keys, functions, rates, dcdt, effective_zero)
     graph = _Graph()
@@ -1234,15 +1263,20 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
                display=dcdt[name], origins=plan.origins)
         for name in species)
     jacobian, rate_jac, crossings = _crossing_jacobians(
-        graph, seeds, outputs, rate_ids, ph_root, raw, non_negative_rates)
+        graph, seeds, outputs, rate_ids, ph_root, raw, non_negative_rates,
+        {i for i, name in enumerate(species) if name in closed})
     return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs,
                       MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac), crossings)
 
 
 def compile_reactions(species, functions, constants, rates, dcdt, *, N,
-                      non_negative_rates=True, allow_negative=(), implicit_ph=None, zero_floor=()):
-    """Compile the model structure. Constant values are checked at integration time."""
+                      non_negative_rates=True, allow_negative=(), implicit_ph=None, zero_floor=(), closed=()):
+    """Compile the model structure. Constant values are checked at integration time.
+
+    Rates have no slope in the ``closed`` species where these are exactly 0.
+    """
     desolver._validate_dcdt_species(species, dcdt)
     keys = tuple(sorted(constants))
-    ir = _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative, implicit_ph, zero_floor)
+    ir = _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative, implicit_ph, zero_floor,
+                   closed)
     return ReactionProgram(ir, keys, N, *_compile_kernels(ir, keys))

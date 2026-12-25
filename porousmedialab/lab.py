@@ -40,7 +40,7 @@ _RESERVED_SPECIES_NAMES = frozenset((*expressions.GENERATED_LOCALS, 'TIME')).uni
 _LEGACY_ODE_FUNCTION_KEYS = ('dydt_str', 'dydt', 'solver', 'depth_constants',
                              'dydt_vectorized_str', 'dydt_vectorized')
 _BATCHED_FUNCTION_KEYS = (
-    'batched_stiff', 'batched_stiff_fallback', 'reaction_lowering', 'reaction_params',
+    'batched_stiff', 'batched_stiff_fallback', 'stored_floors', 'reaction_lowering', 'reaction_params',
     'monolithic_lowering', 'monolithic_workspace', 'monolithic_scc',
     'monolithic_banded_solver', 'monolithic_uniform_grid',
 )
@@ -2654,6 +2654,22 @@ class Lab:
             warnings.warn(expressions._solver_time_deprecation_message(solver_time), FutureWarning,
                           stacklevel=_reaction_warning_stacklevel())
         self._solver_time_warned = solver_time
+        if self.__dict__.get('_growth_checked'):
+            return
+        self._growth_checked = True
+        grown = [name for name in _argument_floor.grown_from_itself(
+            self._zero_floor_species(), self.functions, self.rates, self._merged_dcdt()) if self._starts_absent(name)]
+        if grown:
+            warnings.warn(f"These species start at 0 and only grow from themselves, so they stay at 0: {grown}. Set a "
+                          "small init_conc, for example 1e-6, for a species that should grow.", UserWarning,
+                          stacklevel=_reaction_warning_stacklevel())
+
+    def _starts_absent(self, name):
+        """Return whether a species starts at 0 and neither a boundary nor an equilibrium supplies it."""
+        species = self.species[name]
+        supply = species['concentration'][:, 0], species.get('bc_top_value', 0), species.get('bc_bot_value', 0)
+        return not (any(map(np.any, supply)) or species.get('bc_top_type') == 'reservoir'
+                    or self._is_equilibrium_species(name))
 
     def _acid_base_histories(self):
         return {
@@ -2728,12 +2744,16 @@ class Lab:
         return lower
 
     def _zero_floor_species(self, policies=None):
-        """'raise' species that reactions read at max(y, 0) where that is finite."""
+        """Species that reactions read at max(y, 0). A 'clip' species with a singular position is not one of them."""
         if not _argument_floor._ZERO_FLOOR:
             return frozenset()
         if policies is None:
             policies = self._negative_policies()
-        return frozenset(name for name, policy in policies.items() if policy == 'raise')
+        groups = self._expression_functions(), self.rates, self._reaction_dcdt()
+        singular = _argument_floor.singular_species(
+            frozenset(policies), *(tuple((name, str(expr)) for name, expr in group.items()) for group in groups))
+        return frozenset(name for name, policy in policies.items()
+                         if policy == 'raise' or policy == 'clip' and name not in singular)
 
     def _allow_negative_species(self):
         """Species exempt from the non-negative floor in generated RHS code."""
@@ -2853,8 +2873,7 @@ class Lab:
             self._legacy_reaction_function('solver', self._compile_sequential_functions)
 
     def _legacy_reaction_function(self, key, compile_function):
-        marker = (self._allow_negative_species(), self._species_atol_overrides(),
-                  self._zero_floor_species())
+        marker = self._negative_policies(), self._species_atol_overrides()
         if marker != self.__dict__.get('_legacy_function_key'):
             self._drop_compiled(_LEGACY_ODE_FUNCTION_KEYS)
             self._legacy_function_key = marker
@@ -2892,14 +2911,12 @@ class Lab:
         dcdt = self._reaction_dcdt()
         if policies is None:
             policies = self._negative_policies()
-        signed = {name for name, policy in policies.items() if policy == 'allow'}
-        zero = self._zero_floor_species(policies)
         key = (
-            tuple((name, name in signed) for name in self.species),
+            tuple(policies.items()),
             tuple((name, str(expr)) for name, expr in self._expression_functions().items()),
             tuple((name, str(expr)) for name, expr in self.rates.items()),
             tuple(sorted((name, str(expr)) for name, expr in dcdt.items())),
-            frozenset(self._expression_constants()), self.non_negative_rates, self.N, zero,
+            frozenset(self._expression_constants()), self.non_negative_rates, self.N,
         )
         if self.ph_coupling == 'implicit':
             return (*key, ('implicit', self._implicit_ph_structure()))
@@ -2915,7 +2932,8 @@ class Lab:
             self.species, self._expression_functions(), self._reaction_constants(), self.rates, dcdt,
             N=self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species(), implicit_ph=implicit,
-            zero_floor=self._zero_floor_species())
+            zero_floor=self._zero_floor_species(),
+            closed=[name for name, policy in self._negative_policies().items() if policy == 'clip'])
 
     def _compile_batched(self):
         dcdt = self._reaction_dcdt()
@@ -3091,6 +3109,42 @@ class Lab:
                 element] / self.dt
             self._refresh_transport_after_reaction(element, i)
 
+    def _integrate_cells(self, dydt, initial):
+        """Solve a reaction step of all cells, once more with BDF if LSODA fails or stalls."""
+        def solve(rhs):
+            return desolver.ode_integrate_vectorized(
+                rhs, initial, self.dt, method=self.scipy_method, rtol=self.rtol,
+                atol=self._scipy_atol(self.N), **self._reaction_jacobian_options())
+
+        if self.scipy_method != 'LSODA':
+            return solve(desolver._downhill(dydt))
+        try:
+            return solve(desolver._limited(dydt, self.dt))
+        except desolver.ODESolverError as error:
+            try:
+                return self._repeat_with_bdf(dydt, initial, error)
+            except desolver.ODESolverError:  # a stall that BDF cannot solve may still end
+                return solve(desolver._limited(dydt, self.dt, parts=100))
+
+    def _repeat_with_bdf(self, dydt, initial, error):
+        """Solve a step that LSODA could not finish, as next to a used-up species. This needs a small atol.
+
+        Raise the error of LSODA if BDF fails too, or if a 'clip' species ends below -atol because its rate goes on.
+        """
+        cells, atol = initial.size // len(self.species), self._scipy_atol(1)
+        floors = self._stored_floors(self.species, self._negative_policies())[:, 0]
+        small = np.where(floors == desolver.CONCENTRATION_CLIP_MIN, floors, 1e-13)
+        try:
+            result = desolver.ode_integrate_vectorized(
+                desolver._limited(dydt, self.dt), initial, self.dt, method='BDF', rtol=min(self.rtol, 1e-6),
+                atol=np.tile(np.minimum(atol, small), cells),
+                jac_sparsity=desolver._pointwise_jac_sparsity(cells, len(self.species)) if cells > 1 else None)
+        except desolver.ODESolverError:
+            raise error
+        if np.any((result.reshape(cells, -1) < -atol) & (floors >= 0)):
+            raise error
+        return result
+
     def reactions_integrate_scipy(self, i):
         """Integrate reaction ODEs sequentially across nodes with SciPy.
 
@@ -3118,7 +3172,10 @@ class Lab:
                     constants[name] = values[0 if values.size == 1 else point]
                 for idx, name in enumerate(species_names):
                     yinit[idx] = self.profiles[name][point]
-                result[:, point] = desolver.ode_integrate_scipy(solver, yinit, self.dt)
+                try:
+                    result[:, point] = desolver.ode_integrate_scipy(solver, yinit, self.dt)
+                except desolver.ODESolverError as error:
+                    result[:, point] = self._repeat_with_bdf(self.dynamic_functions['dydt'], yinit, error)
         finally:
             constants.update(depth_constants)
 
@@ -3153,9 +3210,7 @@ class Lab:
         initial_conc = np.empty((self.N, len(species_names)))
         for idx, name in enumerate(species_names):
             initial_conc[:, idx] = self.profiles[name]
-        result_flat = desolver.ode_integrate_vectorized(
-            dydt, initial_conc.ravel(), self.dt, method=self.scipy_method,
-            rtol=self.rtol, atol=self._scipy_atol(self.N), **self._reaction_jacobian_options())
+        result_flat = self._integrate_cells(dydt, initial_conc.ravel())
 
         # (N, S) result viewed as (S, N) for the per-species clip and storage.
         raw = result_flat.reshape(self.N, -1).T
@@ -3186,10 +3241,7 @@ class Lab:
             work.rhs_node_evals += self.N
             return dydt(t, y)
 
-        result = desolver.ode_integrate_vectorized(
-            counted_rhs, np.ascontiguousarray(initial.T).ravel(), self.dt,
-            method=self.scipy_method, rtol=self.rtol, atol=self._scipy_atol(self.N),
-            **self._reaction_jacobian_options())
+        result = self._integrate_cells(counted_rhs, np.ascontiguousarray(initial.T).ravel())
         return result.reshape(self.N, -1).T
 
     def _batched_fallback_rhs(self, program):
@@ -3381,22 +3433,31 @@ class Lab:
         return {}
 
     def _clip_reaction_concentrations(self, species_names, concentrations):
-        """Apply the endpoint bounds of the SciPy and batched solvers."""
-        policies = self._negative_policies()
-        lower_bounds = np.array([
-            desolver.CONCENTRATION_CLIP_MIN if policies[name] == 'clip'
-            else -desolver.CONCENTRATION_CLIP_MAX
-            for name in species_names
-        ])
-        return np.clip(concentrations, lower_bounds[:, None], desolver.CONCENTRATION_CLIP_MAX)
+        """Apply the endpoint bounds of the SciPy and batched solvers. A species that was never there stays at 0."""
+        lower_bounds = self._stored_floors(species_names, self._negative_policies())
+        absent = (concentrations == 0) & (lower_bounds == desolver._TRACE)
+        return np.where(absent, 0.0, np.clip(concentrations, lower_bounds, desolver.CONCENTRATION_CLIP_MAX))
+
+    def _stored_floors(self, names, policies):
+        """Lowest stored value of each species, found once for each compiled program."""
+        cached = self.dynamic_functions.get('stored_floors')
+        if cached is None or cached[0] != policies:
+            zero = self._zero_floor_species(policies)
+            cached = self.dynamic_functions['stored_floors'] = policies, {
+                name: -desolver.CONCENTRATION_CLIP_MAX if policy != 'clip' else
+                desolver._TRACE if name in zero else desolver.CONCENTRATION_CLIP_MIN
+                for name, policy in policies.items()}
+        return np.array([[cached[1][name]] for name in names])
 
     def _commit_negative_policy(self, i, names, raw, *,
-                                floor=desolver.CONCENTRATION_CLIP_MIN, policies=None):
+                                floor=None, policies=None):
         if policies is None:
             policies = self._negative_policies()
         rows = {name: row for name, row in zip(names, raw) if policies[name] == 'raise'}
         self._check_negative('reaction', i, rows, self.profiles)
         clip = np.array([policies[name] == 'clip' for name in names], dtype=bool)
+        if floor is None:
+            floor = self._stored_floors(names, policies)
         self._tally_clamps(names, raw, floor, clip)
 
     def _tally_clamps(self, names, raw, floor, clip):
@@ -3409,9 +3470,9 @@ class Lab:
         tally = self._clamp_tally
         if counts.any():
             self._tally_negative_clamps(names, raw, floor, negative, counts, tally)
-        if floor > 0:
+        if np.ndim(floor):
             limit = desolver.CONCENTRATION_CLIP_MAX
-            lifts = (raw >= 0) & (raw < floor) & clip[:, None]
+            lifts = (raw >= 0) & (raw < floor) & (floor == desolver.CONCENTRATION_CLIP_MIN)
             limits = (raw > limit) | ((raw < -limit) & ~clip[:, None])
             tally.floor_lifts += int(np.count_nonzero(lifts, axis=1).sum())
             tally.ceiling_clips += int(np.count_nonzero(limits, axis=1).sum())
@@ -3429,7 +3490,7 @@ class Lab:
         beyond = values < -np.asarray(tolerance)[..., None]
         tally.beyond_tolerance += int(np.count_nonzero(beyond, axis=1).sum())
         tally.max_correction = max(tally.max_correction,
-                                   float(floor - np.min(raw, where=negative, initial=0)))
+                                   float(np.max(floor - raw, where=negative, initial=0)))
 
     def reconstruct_rates(self):
         """Evaluate reaction rates and concentration changes after a run."""
@@ -3468,7 +3529,7 @@ class Lab:
             self.species, functions, constants, self.rates,
             self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=allow_negative, _runtime_scalars=True,
-            _zero_floor=zero_floor)
+            _zero_floor=zero_floor, _dcdt=self._reaction_dcdt())
         self.dynamic_functions['rates_vectorized_str'] = rates_vec_str
         self.dynamic_functions['rates_vectorized'] = self._exec_ode_function(
             rates_vec_str, 'rates_vectorized')

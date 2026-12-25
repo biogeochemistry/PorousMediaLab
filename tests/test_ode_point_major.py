@@ -220,10 +220,10 @@ def test_point_major_state_keeps_per_point_values():
 def test_dynamic_functions_hold_only_the_active_method():
     col = _chain(N=5, tend=0.02)
     col.solve(verbose=False)
-    assert set(col.dynamic_functions) == {'dydt_vectorized', 'dydt_vectorized_str'}
+    assert set(col.dynamic_functions) == {'dydt_vectorized', 'dydt_vectorized_str', 'stored_floors'}
     col.ode_method = 'scipy_sequential'
     col.solve(verbose=False)
-    assert set(col.dynamic_functions) == {'dydt', 'dydt_str', 'solver', 'depth_constants'}
+    assert set(col.dynamic_functions) == {'dydt', 'dydt_str', 'solver', 'depth_constants', 'stored_floors'}
     col.ode_method = 'rk4'
     col.solve(verbose=False)
     assert not col.dynamic_functions
@@ -236,7 +236,7 @@ def test_method_switch_from_an_explicit_solver_compiles_on_demand():
     assert not col.dynamic_functions
     col.ode_method = 'scipy'
     col.integrate_one_timestep(2)
-    assert set(col.dynamic_functions) == {'dydt_vectorized', 'dydt_vectorized_str'}
+    assert set(col.dynamic_functions) == {'dydt_vectorized', 'dydt_vectorized_str', 'stored_floors'}
     col.ode_method = 'scipy_sequential'
     col.integrate_one_timestep(3)
     assert {'dydt', 'solver', 'depth_constants'} <= set(col.dynamic_functions)

@@ -1,4 +1,5 @@
 import ast
+import collections
 import enum
 import warnings
 from dataclasses import dataclass, field
@@ -11,7 +12,7 @@ from scipy.linalg import solve_banded
 from scipy.sparse import csr_array, csr_matrix, eye, kron
 from scipy.sparse import linalg
 from scipy.sparse import spdiags
-from scipy.integrate import ode, solve_ivp
+from scipy.integrate import BDF, ode, solve_ivp
 
 try:
     from scipy.sparse._sparsetools import csr_matvec as _csr_matvec
@@ -21,6 +22,7 @@ except ImportError:
 # Concentration clipping bounds applied inside generated ODE/rate functions to
 # keep values within a numerically safe range and avoid overflow/underflow.
 CONCENTRATION_CLIP_MIN = 1e-16
+_TRACE = 1e-75  # a used-up species: stored minimum, read in comparisons and safe divisors, see _argument_floor
 CONCENTRATION_CLIP_MAX = 1e+16
 _SCIPY_RTOL = 1e-3
 _SCIPY_ATOL = 1e-6
@@ -1357,10 +1359,12 @@ def _append_clipped_species(body, species_list, index_expr, allow_negative, plan
     for i, s in enumerate(species_list):
         lower = (-CONCENTRATION_CLIP_MAX if s in allow_negative
                  else 0.0 if s in zero else CONCENTRATION_CLIP_MIN)
-        body += f'\n\t {s} = np.clip({index_expr(i)}, {lower}, {CONCENTRATION_CLIP_MAX})'
-        if s in aliases:
-            body += (f'\n\t {aliases[s]} = np.clip({index_expr(i)}, '
-                     f'{CONCENTRATION_CLIP_MIN}, {CONCENTRATION_CLIP_MAX})')
+        if s in aliases:  # np.maximum costs a quarter of np.clip
+            low = _TRACE if s in plan.low else CONCENTRATION_CLIP_MIN
+            body += (f'\n\t {s} = np.minimum(np.maximum({index_expr(i)}, 0.0), {CONCENTRATION_CLIP_MAX})'
+                     f'\n\t {aliases[s]} = np.maximum({s}, {low})')
+        else:
+            body += f'\n\t {s} = np.clip({index_expr(i)}, {lower}, {CONCENTRATION_CLIP_MAX})'
     return body
 
 
@@ -1565,7 +1569,7 @@ def create_vectorized_rate_function(species,
                                     allow_negative=None,
                                     *,
                                     _runtime_scalars=False,
-                                    _zero_floor=()):
+                                    _zero_floor=(), _dcdt={}):
     """Creates vectorized rate function for rate reconstruction across N points.
 
     Processes all N spatial points at once instead of point-by-point.
@@ -1597,7 +1601,7 @@ def create_vectorized_rate_function(species,
     body += f"\t # conc_2d shape: ({num_species}, {N})\n"
     body += f"\t # Each species becomes array of shape ({N},)\n"
 
-    plan = _floor_plan(species_list, constants, functions, rates, {}, _zero_floor, allow_negative)
+    plan = _floor_plan(species_list, constants, functions, rates, _dcdt, _zero_floor, allow_negative)
     # Extract species (each becomes array of shape (N,))
     body = _append_clipped_species(
         body, species_list, lambda i: f'conc_2d[{i}, :]', allow_negative, plan)
@@ -1653,6 +1657,44 @@ class ODESolverError(RuntimeError):
     pass
 
 
+def _limited(rhs, step, parts=10, limit=50_000):
+    """Return ``rhs`` with a limit for the calls in each part of a step. LSODA can stall next to a used-up species."""
+    calls = collections.Counter()
+
+    def limited(t, y):
+        part = int(parts * t / step)  # a rejected trial far ahead counts there
+        calls[part] += 1
+        if calls[part] > limit:
+            raise ODESolverError(f'ODE solver needs more than {limit} evaluations, reached t={t:.6g}.')
+        return rhs(t, y)
+
+    return limited
+
+
+def _downhill(rhs):
+    """Return ``rhs`` for BDF and Radau, which step their Jacobian along the sign of the rate.
+
+    A used-up species below zero has the rate 0. A tiny negative rate keeps that step off the kink at zero.
+    """
+    def downhill(t, y):
+        rate = rhs(t, y)
+        return np.where((y < 0) & (rate == 0), -1e-300, rate)
+
+    return downhill
+
+
+class _BDF(BDF):
+    """BDF with defined start values.
+
+    SciPy subtracts a row of random memory in the first step and does not use the result. A signalling nan in this
+    row would stop ``solve()``, which raises on invalid operations.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.D[2:] = 0.0
+
+
 def _pointwise_jac_sparsity(num_points, num_species):
     """Jacobian sparsity of pointwise reactions for a point-major state.
 
@@ -1691,7 +1733,7 @@ def ode_integrate_vectorized(dydt_func, initial_state, timestep, method='LSODA',
         dydt_func,
         t_span=(0.0, timestep),
         y0=initial_state,
-        method=method,
+        method=_BDF if method == 'BDF' else method,
         t_eval=[timestep],
         rtol=rtol,
         atol=atol,

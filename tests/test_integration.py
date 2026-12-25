@@ -411,7 +411,11 @@ def test_later_depth_failure_keeps_reaction_history_unwritten(monkeypatch):
             raise desolver.ODESolverError("second depth failed")
         return integrate(solver, yinit, timestep)
 
+    def fail_again(*args, **kwargs):
+        raise desolver.ODESolverError("the repeat with BDF failed")
+
     monkeypatch.setattr(desolver, 'ode_integrate_scipy', fail_at_second_depth)
+    monkeypatch.setattr(desolver, 'ode_integrate_vectorized', fail_again)
     with pytest.raises(desolver.ODESolverError, match="second depth failed"):
         column.solve(verbose=False)
 

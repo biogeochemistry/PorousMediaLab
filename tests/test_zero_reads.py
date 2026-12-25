@@ -1,0 +1,504 @@
+"""A species that is used up is read as 0 (stored as 1e-75), so a rate stops with it.
+
+A 'clip' species in a logarithm, a root or another singular position keeps the read of 1e-16.
+"""
+
+import itertools
+import warnings
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose, assert_array_equal
+
+from benchmarks.benchmark_batched_reactions import build_case
+from porousmedialab import (
+    Batch, Column, Fixed, Flux, Reservoir, _argument_floor, desolver, reaction_backend, reaction_ir)
+
+pytestmark = pytest.mark.filterwarnings('ignore::porousmedialab.UnusedNameWarning')
+AUTO = 'k * (Me * S / Ksp - 1)'
+WRITTEN = 'where(Me * S / Ksp > 1, k * (Me * S / Ksp - 1), 0)'
+SOLVERS = [('batched_stiff', 'numpy'), ('batched_stiff', 'compiled'), ('scipy', 'LSODA'),
+           ('scipy', 'BDF'), ('scipy', 'Radau'), ('scipy_sequential', None)]
+BACKENDS = SOLVERS[:2]
+METHODS = [SOLVERS[0], SOLVERS[2], SOLVERS[5]]
+
+
+@pytest.fixture(autouse=True)
+def _stop_a_stalled_solver(monkeypatch):
+    """Fail a case that stalls. LSODA has no limit of its own and would block the suite."""
+    solve = desolver.solve_ivp
+
+    def limited(rhs, *args, **kwargs):
+        calls = itertools.count()
+
+        def counted(t, y):
+            assert next(calls) < 100_000, 'the solver stalls'
+            return rhs(t, y)
+
+        return solve(counted, *args, **kwargs)
+
+    monkeypatch.setattr(desolver, 'solve_ivp', limited)
+
+
+def _options(solver):
+    method, detail = solver
+    if detail == 'compiled' and not reaction_backend.available():
+        pytest.skip('compiled backend unavailable')
+    key = {'batched_stiff': 'reaction_backend', 'scipy': 'scipy_method'}.get(method)
+    return {'ode_method': method, **({key: detail} if detail else {})}
+
+
+def _batch(solver, start, rate, dcdt, constants, tend=1.0, functions=(), policy='clip', **options):
+    model = Batch(tend, 0.1, negative_policy=policy, **_options(solver), **options)
+    for name, value in start.items():
+        model.add_species(name, value)
+    model.constants.update(constants)
+    model.functions.update(functions)
+    model.rates['R'] = rate
+    model.dcdt.update(dcdt)
+    return model
+
+
+def _end(model):
+    model.solve(verbose=False)
+    return {name: float(species.concentration[0, -1]) for name, species in model.species.items()}
+
+
+def _mineral(solver, rate=AUTO, me=0.01, dme='-R', mineral=0.0, ksp=1e-20, **options):
+    start, constants = {'Me': me, 'S': 1.0, 'MeS': mineral}, {'k': 0.1, 'Ksp': ksp, 'n': 0.5}
+    return _batch(solver, start, rate, {'Me': dme, 'S': '-R', 'MeS': 'R'}, constants, **options)
+
+
+def _rates(rate, a=0.0, functions=(), names='AB', **options):
+    """Return the rate of a one-node program at A = a and with every other species absent."""
+    zero = options.pop('zero', set(names))
+    program = reaction_ir.compile_reactions(
+        {name: {} for name in names}, dict(functions), {'K': 0.0, 'n': 0.5}, {'R': rate}, dict.fromkeys(names, '0'),
+        N=1, non_negative_rates=False, zero_floor=zero, **options)
+    state = np.zeros((len(names), 1))
+    state[0] = a
+    return float(np.ravel(program.rates(state, {'K': 0.0, 'n': 0.5}, np.arange(1)))[0])
+
+
+# 1. The defect. 0.01 of the metal gives 0.01 of the mineral. 4.34.1 gives 0.9999.
+@pytest.mark.parametrize('solver', SOLVERS)
+@pytest.mark.parametrize('rate', (AUTO, WRITTEN), ids=('automatic', 'written'))
+def test_mineral_stops_when_the_metal_is_gone(solver, rate):
+    end = _end(_mineral(solver, rate, tend=10.0))
+    assert_allclose([end['MeS'], end['S']], [0.01, 0.99], rtol=0, atol=1e-6)
+    assert end['Me'] <= 2e-12
+
+
+@pytest.mark.parametrize('solver', SOLVERS)
+def test_absent_metal_forms_no_mineral(solver):
+    assert _end(_mineral(solver, me=0.0)) == {'Me': 0.0, 'S': 1.0, 'MeS': 0.0}
+
+
+# The comparison and its branch agree. 4.34.1 dissolves 0.1 of the mineral for 'raise'.
+@pytest.mark.parametrize('solver', METHODS)
+@pytest.mark.parametrize('policy', ('clip', 'raise'))
+def test_written_clamp_never_runs_backwards(solver, policy):
+    assert _end(_mineral(solver, WRITTEN, me=0.0, dme='0', mineral=0.2, policy=policy))['MeS'] == 0.2
+
+
+@pytest.mark.parametrize('solver', BACKENDS)
+@pytest.mark.parametrize('coupling, me', (('operator_split', 0.01), ('operator_split', 0.0), ('monolithic', 0.0)))
+def test_column(solver, coupling, me):
+    column = Column(1.0, 0.5, 1.0, 0.05, coupling=coupling, streaming=True, **_options(solver))
+    for name, value in (('Me', me), ('S', 1.0)):
+        column.add_species(1.0, name, 5.0, value, 0.0, 'neumann', 0.0, 'neumann')
+    column.add_species(theta=1.0, name='MeS', init_conc=0.2, mobile=False)
+    column.constants.update(k=0.1, Ksp=1e-20)
+    column.rates['R'] = AUTO
+    column.dcdt.update(Me='-R', S='-R', MeS='R')
+    for _ in range(20):
+        column.step(0.05)
+    assert_allclose(column.profiles['MeS'] - 0.2, me, rtol=0, atol=1e-6)
+
+
+# A state saved by 4.34.1 holds 1e-16 of the metal. Without the BDF repeat LSODA fails or stalls on it.
+@pytest.mark.parametrize('solver, functions', (*((solver, {}) for solver in METHODS),
+                                               (METHODS[0], {'f': 'S % 2'})))
+def test_restart_from_a_stored_trace(solver, functions):
+    model = _mineral(solver, me=1e-16, functions=functions)
+    end = _end(model)
+    assert_allclose([end['MeS'], end['S']], [0.0, 1.0], rtol=0, atol=1e-6)
+    if solver[0] == 'batched_stiff':
+        assert (model.reaction_solver_stats.last_route == 'ros3') == (not functions)
+
+
+# A species that starts at 0 has no slope there, as on 4.34.1. With a slope the solver takes the uptake for linear and
+# misses that the supply is stronger. K is as small as atol.
+@pytest.mark.parametrize('solver', BACKENDS)
+@pytest.mark.parametrize('rate, expected', [('A / (K + A)', 0.0100693), ('1 - exp(-A / K)', 0.0100024)])
+@pytest.mark.parametrize('clamped', (True, False))
+def test_supply_passes_a_saturated_uptake(solver, rate, expected, clamped):
+    model = _batch(solver, {'A': 0.0}, rate, {'A': 'supply - R'}, {'K': 1e-6, 'supply': 1.1}, tend=0.1,
+                   non_negative_rates=clamped)
+    assert_allclose(_end(model)['A'], expected, rtol=1e-3)
+
+
+# Two pools share one demand, both run out, and one has a weak supply. Every solver finishes, as on 4.34.1.
+@pytest.mark.parametrize('solver', METHODS)
+@pytest.mark.parametrize('guard', ('', ' + 1e-20'))
+def test_pools_that_share_a_demand_run_out(solver, guard):
+    model = _batch(solver, {'A': 0.05, 'B': 0.1}, f'A / (A + B{guard})', {'A': 'supply - R', 'B': '-Q'},
+                   {'supply': 0.05}, tend=0.3)
+    model.rates['Q'] = f'B / (A + B{guard})'
+    end = _end(model)
+    assert end['A'] + end['B'] <= 4e-6
+
+
+# A supplied species under a clamped rate with fixed negative factors. The rate is 0, so all of A stays.
+# 4.34.1 turns A into P with 'raise'.
+SIGNED = {'m': -1.0, 'Om': 2.0, 'T': 4.0, 'Tmin': 5.0, 'Ks': 0.1}
+
+
+@pytest.mark.parametrize('solver', BACKENDS)
+@pytest.mark.parametrize('policy', ('clip', 'raise'))
+@pytest.mark.parametrize('rate, product', [
+    ('k * A * m', 0.0), ('k * (1 - Om) * A', 0.0), ('k * (T - Tmin) * A / (Ks + A)', 0.0), ('+(k * (1 - Om) * A)', 0.0),
+    ('k * (1 - Om) * A + k * (1 - Om) * A * B', 0.0), ('where(B > 0.5, k * (1 - Om) * A, 0)', 0.0),
+    ('k * (A / T - 1)', 0.0), ('k * A * (m + (1 - Om) * B)', 0.0), ('k * A * where(B > 0.5, 1 - Om, 0)', 0.0),
+    ('k * A * m**3', 0.0), ('k * A * (B + 2 * m)**3', 0.0), ('m * k * (1 - Om) * A', 1.0),
+    ('k * (1 - Om) * (T - Tmin) * A / (Ks + A)', 1.0)])
+def test_rate_with_fixed_negative_factors_stays_off(solver, policy, rate, product):
+    model = _batch(solver, {'A': 0.0, 'P': 0.0, 'B': 1.0}, rate, {'A': '1 - R', 'P': 'R'}, {**SIGNED, 'k': 1e9},
+                   policy=policy)
+    assert_allclose(_end(model)['P'], product, rtol=1e-2, atol=2e-6)
+
+
+@pytest.mark.parametrize('solver', BACKENDS)
+@pytest.mark.parametrize('coupling', ('operator_split', 'monolithic'))
+def test_fixed_factor_that_changes_its_sign_with_depth(solver, coupling):
+    column = Column(1.0, 0.25, 0.5, 0.1, coupling=coupling, streaming=True, **_options(solver))
+    for name in 'AP':
+        column.add_species(theta=1.0, name=name, init_conc=0.0, mobile=False)
+    column.add_species(1.0, 'Z', 1.0, 1.0, 0.0, 'neumann', 0.0, 'neumann')
+    column.constants.update(k=1e8, f=np.linspace(-1, 1, column.N))
+    column.rates['R'] = 'k * f * A'
+    column.dcdt.update(A='1 - R', P='R')
+    for _ in range(5):
+        column.step(0.1)
+    assert_allclose(column.profiles['P'], [0, 0, 0, 0.5, 0.5], rtol=0, atol=1e-6)
+
+
+# A species that is fed and consumed far below atol. Without a slope at the stored value each step would add product.
+@pytest.mark.parametrize('solver', BACKENDS)
+def test_fast_sink_of_a_fed_species_creates_no_product(solver):
+    model = _batch(solver, {'A': 0.0, 'P': 0.0}, 'k * A', {'A': 'supply - R', 'P': 'R'}, {'k': 1e3, 'supply': 1e-7},
+                   tend=10.0)
+    assert_allclose(sum(_end(model).values()), 1e-6, rtol=0, atol=1e-6)
+
+
+# 2. One decision for each species: the positions that keep the read of 1e-16.
+@pytest.mark.parametrize('rate, singular', [
+    ('k * A', ''), ('k * A**2 * exp(-B) + abs(A)', ''), ('k * where(A > B, A - B, 0)', ''),
+    ('A / (K + A) * B / (K + B)', ''), ('1 / (1 + A * B)', ''), ('A / (K + A + B)', ''),
+    ('log(A)', 'A'), ('B * log10(1 + A)', 'A'), ('sqrt(A)', 'A'), ('A**0.5', 'A'), ('A**-1', 'A'), ('A**n * B', 'A'),
+    ('(A - K)**n', 'A'), ('B / A', 'A'), ('1 / (A * B)', 'AB'), ('1 / (A * (K + B))', 'A'), ('1 / (A - B)', 'AB'),
+    ('A % K', 'A'), ('A // K', 'A'), ('A if B > 0 else 0', 'AB'), ('where(A > 0 and K > 0, 1, 0)', 'A'),
+    ('A / (A + B)', 'AB'), ('A / (A + 1e-20)', 'A'), ('where(A > 1e-20, 1, 0)', 'A'), ('A[0]', 'A'),
+    ('A / (A + 10**(-20))', 'A'),
+    ('A / (A + 2.220446049250313e-16)', 'A'), ('A / (A + 1e-14)', ''), ('where(A > 1e-14, 1, 0)', ''),
+    ('heaviside(A, 0)', 'A'), ('B * f', 'A'), ('B / g', 'AB'), ('where(f > 0, B, 0)', 'A'),
+])
+def test_singular_positions(rate, singular):
+    functions = (('f', 'log(A)'), ('g', 'A * B'))
+    found = _argument_floor.singular_species(frozenset('AB'), functions, (('R', rate),), (('A', '-R'),))
+    assert found == frozenset(singular)
+    assert _argument_floor.singular_species(frozenset('AB'), (*functions, ('h', rate)), (), (('A', 'h'),)) == found
+
+
+# One logarithm anywhere in the model: the rate, the store and the count of a 'clip' species stay as on 4.34.1.
+@pytest.mark.parametrize('solver', METHODS)
+@pytest.mark.parametrize('extra', ('rate', 'dcdt'))
+def test_clip_species_with_a_singular_position_is_as_before(solver, extra):
+    model = _batch(solver, {'A': 0.0, 'B': 1.0, 'P': 0.0}, 'k * A / 1e-16', {'A': '0', 'P': 'R'}, {'k': 1.0}, rtol=1e-6)
+    if extra == 'rate':
+        model.rates['unused'] = 'log(A)'
+    else:
+        model.dcdt['B'] = '0 * log(A)'
+    end = _end(model)
+    assert_allclose([end['A'], end['P']], [1e-16, 1.0], rtol=1e-3, atol=0)
+    assert model.clamp_count.floor_lifts > 0
+
+
+@pytest.mark.parametrize('expression', ('B * A - A * log(A)', '-kf * A * (1 - B / (2 * A))'))
+def test_clip_species_with_a_singular_position_has_one_read(expression):
+    program = {policy: _batch(METHODS[0], {'A': 0.0, 'B': 1.0}, expression, {'A': 'R'}, {'kf': 1.0}, policy=policy,
+                              non_negative_rates=False) for policy in ('clip', 'raise')}
+    lifted = eval(expression, {'A': 1e-16, 'B': 1.0, 'kf': 1.0, 'log': np.log})
+    for policy, expected in (('clip', lifted), ('raise', 0.0)):
+        program[policy].solve(verbose=False)
+        program[policy].reconstruct_rates()
+        assert_allclose(program[policy].estimated_rates['R'][0, 0], expected, rtol=1e-12, atol=0)
+
+
+# 3. Comparisons and divisors as K + C read 1e-75. Other places read 0.
+@pytest.mark.parametrize('rate, expected', [
+    ('where(A * 1e74 > 1, 1, 0)', 0.0), ('where(A * 1e76 > 1, 1, 0)', 1.0), ('where(A * B * C * D > 0, 1, 0)', 1.0),
+    ('where(A > 0, A, 1)', 0.0), ('A / (K + A)', 0.0), ('B * A / (K + A)', 0.0),
+    ('1e-75 / (K + A)', 1.0), ('A + 2', 2.0), ('exp(A) - 1', 0.0),
+])
+def test_reads_of_an_absent_species(rate, expected):
+    assert_allclose(_rates(rate, names='ABCD'), expected, rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize('rate, expected', [
+    ('where(A > 1e-17, 1, 0)', 1.0), ('A / (A + 1e-16)', 0.0), ('1e-16 / (A + 1e-16)', 0.5), ('1e-16 / A', 1.0),
+    ('A * 1e16', 0.0)])
+def test_raise_species_with_a_singular_position_reads_as_before(rate, expected):
+    assert_allclose(_rates(f'{rate} + 0 * log(A)'), expected, rtol=1e-12, atol=0)
+
+
+# A 'raise' and a 'clip' species in one fraction read the same value, so each of two absent pools has half of the sum.
+@pytest.mark.parametrize('solver', METHODS)
+def test_absent_pools_with_different_policies_have_the_same_weight(solver):
+    model = _batch(solver, {'A': 0.0, 'B': 0.0, 'X': 1.0}, 'where(B / (A + B) > 0.8, X, 0)', {'X': '-R'}, {})
+    model.species['A'].negative_policy = 'raise'
+    assert _end(model)['X'] == 1.0
+
+
+# reconstruct_rates() finds the singular position in dcdt too, and reports the rate that was integrated.
+@pytest.mark.parametrize('solver', METHODS)
+def test_reconstructed_rate_is_the_integrated_one(solver):
+    model = _batch(solver, {'A': 0.0, 'P': 0.0}, 'where(A * 1e18 > 1, 1, 0)', {'A': '0', 'P': 'R + sqrt(A)'}, {},
+                   tend=0.1, policy='raise')
+    assert_allclose(_end(model)['P'], 0.1, rtol=1e-6)
+    model.reconstruct_rates()
+    assert_array_equal(model.estimated_rates['R'], 1.0)
+
+
+# An on/off test stays on at zero, so a zero-order sink with a weaker supply does not chatter.
+@pytest.mark.parametrize('solver', METHODS)
+def test_switch_against_zero_stays_on(solver):
+    model = _batch(solver, {'C': 0.0}, 'where(C > 0, k, 0)', {'C': 'feed - R'}, {'k': 1.0, 'feed': 0.3})
+    assert _end(model)['C'] <= 1e-6
+
+
+# 4. Growth needs a start value.
+@pytest.mark.parametrize('solver', SOLVERS)
+@pytest.mark.parametrize('seed', (0.0, 1e-6))
+def test_growth_starts_from_the_given_value_only(solver, seed):
+    model = _batch(solver, {'B': seed}, 'mu * B * (1 - B)', {'B': 'R'}, {'mu': 2.0}, tend=10.0, rtol=1e-6, atol=1e-10)
+    exact = seed * np.exp(20.0) / (1 + seed * (np.exp(20.0) - 1))
+    assert_allclose(_end(model)['B'], exact, rtol=1e-3, atol=0)
+
+
+def _growth_warnings(model, streaming=False):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        if streaming:
+            model.step(0.01)
+        else:
+            model.solve(verbose=False)
+    return [str(item.message) for item in caught if 'only grow from themselves' in str(item.message)]
+
+
+@pytest.mark.parametrize('method, dcdt, seed, count', [
+    ('scipy', 'R - D', 0.0, 1), ('scipy_sequential', 'R - D', 0.0, 1), ('rk4', 'R - D', 0.0, 1),
+    ('batched_stiff', '-(D - R)', 0.0, 1), ('batched_stiff', 'R - D', 1e-6, 0), ('batched_stiff', '-D', 0.0, 0),
+    ('batched_stiff', 'where(S > 0, R, 0)', 0.0, 1), ('batched_stiff', 'where(S > 0, R, feed)', 0.0, 0),
+    ('batched_stiff', '0', 0.0, 0), ('batched_stiff', 'R + feed * S', 0.0, 0),
+    ('batched_stiff', 'mu * (B + 1e-9)', 0.0, 0)])
+def test_warning_for_growth_from_zero(method, dcdt, seed, count):
+    model = _batch((method, None), {'B': seed, 'S': 1.0}, 'mu * B * S / (K + S)', {'B': dcdt, 'S': '-R'},
+                   {'mu': 2.0, 'K': 0.1, 'feed': 1e-3}, tend=0.3)
+    model.rates['D'] = '0.1 * B'
+    messages = _growth_warnings(model)
+    assert len(messages) == count and all("['B']" in message for message in messages)
+
+
+@pytest.mark.parametrize('top, bottom, partition, count', (
+    (Fixed(0.0), Fixed(0.0), False, 1), (Fixed(0.1), Fixed(0.0), False, 0), (Fixed(0.0), Flux(0.1), False, 0),
+    (Fixed(0.0), Fixed(0.0), True, 0), (Reservoir(10.0, conc=0.0), Fixed(0.0), False, 0)))
+def test_no_warning_if_a_boundary_or_an_equilibrium_supplies(top, bottom, partition, count):
+    reservoir = isinstance(top, Reservoir)
+    options = {'ode_method': 'batched_stiff', 'coupling': 'monolithic', 'streaming': True} if reservoir else {}
+    model = Column(length=1.0, dx=0.1, tend=0.02, dt=0.01, **options)
+    for name, start, ends in (('B', 0.0, (top, bottom)), ('Bs', 0.2, (Fixed(0.2), Fixed(0.2)))):
+        model.add_species(name, theta=0.5, D=1.0, init_conc=start, top=ends[0], bottom=ends[1])
+    if partition:
+        model.add_partition_equilibrium('B', 'Bs', 1.0)
+    model.constants['mu'] = 2.0
+    model.rates['G'] = 'mu * B'
+    model.dcdt['B'] = 'G'
+    assert len(_growth_warnings(model, reservoir)) == count
+
+
+# 5. The stored value and the compiled program.
+@pytest.mark.parametrize('solver', SOLVERS)
+def test_absent_species_stays_at_zero(solver):
+    model = _batch(solver, {'A': 0.0, 'P': 0.0}, 'k * A', {'A': '-R', 'P': 'R'}, {'k': 1.0}, rtol=1e-6)
+    assert _end(model) == {'A': 0.0, 'P': 0.0}
+    assert model.clamp_count.total == model.clamp_count.floor_lifts == 0
+
+
+# A new logarithm after reset() brings the stored 1e-16 back.
+@pytest.mark.parametrize('solver', METHODS)
+def test_stored_minimum_follows_the_rates(solver):
+    model = _batch(solver, {'A': 0.0}, 'k * A', {'A': '-R'}, {'k': 1.0}, streaming=True)
+    model.step(0.1)
+    assert model.state['A'] == 0  # never there
+    model.reset()
+    model.rates['R'] = 'k * A * log(1 + A)'
+    model.step(0.1)
+    assert_allclose(model.state['A'], 1e-16, rtol=1e-6)
+
+
+# A 'raise' and a 'clip' model need different programs, also after a switch. The set of species is found once each time.
+@pytest.mark.parametrize('solver', METHODS)
+def test_program_follows_the_policy(solver, monkeypatch):
+    model = _batch(solver, {'A': 0.0, 'B': 1.0}, 'kf * A * (1 - B / (Keq * A))', {'A': '-R', 'B': 'R'},
+                   {'kf': 1.0, 'Keq': 2.0}, streaming=True, non_negative_rates=False)
+    searches, find = [], _argument_floor.singular_species
+    monkeypatch.setattr(_argument_floor, 'singular_species', lambda *args: searches.append(1) or find(*args))
+    for policy, expected in (('raise', 0.0), ('clip', (1 - np.exp(-0.15)) / 3), ('raise', 0.0)):
+        model.species['A'].negative_policy = policy
+        model.set_state({'A': [0.0], 'B': [1.0]})
+        model.step(0.1)
+        assert_allclose(model.state['A'], expected, rtol=1e-3)
+        before = len(searches)
+        model.step(0.1)
+        model.step(0.1)
+        assert len(searches) == before
+
+
+@pytest.mark.parametrize('solver', METHODS)
+def test_stored_minimum_follows_the_policy(solver):
+    model = _batch(solver, {'A': 0.0}, 'k', {'A': '-R'}, {'k': 1.0}, streaming=True)
+    model.step(0.1)
+    assert model.state['A'] == 1e-75  # used up
+    model.species['A'].negative_policy = 'allow'
+    model.step(0.1)
+    assert_allclose(model.state['A'], -0.1, rtol=1e-6)
+
+
+def test_nested_functions_are_read_once():
+    functions = {'f0': 'A', **{f'f{i}': f'f{i - 1} * f{i - 1} + f{i - 1} / (1 + f{i - 1})' for i in range(1, 40)}}
+    pairs = tuple(functions.items())
+    assert _argument_floor.singular_species(frozenset('A'), pairs, (('R', 'f39'),), (('A', '-R'),)) == frozenset()
+    assert _argument_floor.grown_from_itself(frozenset('A'), functions, {'R': 'f39'}, {'A': 'R'}) == ['A']
+
+
+# 6. SciPy. A step that LSODA cannot finish is solved again with BDF.
+@pytest.mark.parametrize('solver', (SOLVERS[2], SOLVERS[5]))
+@pytest.mark.parametrize('rate, me, options', [
+    (AUTO, 1e-13, {'rtol': 1e-6, 'atol': 1e-10}),  # reads 0
+    ('k * log(Me * S / Ksp)', 1e-3, {'non_negative_rates': False, 'ksp': 1e-12}),  # reads 1e-16
+])
+def test_step_that_lsoda_cannot_finish(solver, rate, me, options, monkeypatch):
+    repeats, repeat = [], Batch._repeat_with_bdf
+    monkeypatch.setattr(Batch, '_repeat_with_bdf', lambda *args: repeats.append(1) or repeat(*args))
+    end = _end(_mineral(solver, rate, me=me, **options))
+    assert repeats
+    assert_allclose(end['MeS'], me, rtol=1e-3, atol=1e-14)
+
+
+# M runs out, but the rate goes on. 4.34.1 stops here, and a finished run would be wrong.
+@pytest.mark.parametrize('solver', (SOLVERS[2], SOLVERS[5]))
+def test_repeat_that_overdraws_a_species_raises_the_first_error(solver):
+    model = _batch(solver, {'A': 0.0, 'B': 0.03, 'M': 0.0}, 'k * (1 - (Ksp / (A * B))**n)',
+                   {'A': '-R', 'B': '-R', 'M': 'R'}, {'k': 5e-5, 'Ksp': 1e-5, 'n': 1.0}, non_negative_rates=False)
+    with pytest.raises(desolver.ODESolverError, match='LSODA|evaluations'):
+        model.solve(verbose=False)
+
+
+# The repeat is strict: a loose rtol would turn the stop into a wrong value. Each solve has a limit of evaluations.
+@pytest.mark.parametrize('method, calls, limits', (
+    ('LSODA', ['LSODA', 'BDF', 'LSODA'], [10, 10, 100]), ('BDF', ['BDF'], [])))
+def test_error_stays_if_the_repeat_fails(method, calls, limits, monkeypatch):
+    def failing(rhs, initial, *args, method, rtol, atol, **kwargs):
+        used.append((method, rtol, atol))
+        raise desolver.ODESolverError(f'{method} fails')
+
+    used, limited = [], []
+    monkeypatch.setattr(desolver, 'ode_integrate_vectorized', failing)
+    monkeypatch.setattr(desolver, '_limited', lambda rhs, step, parts=10: limited.append(parts) or rhs)
+    model = _mineral(('scipy', method), 'k * Me * log(S)', N=2)
+    model.species['Me'].atol = 1e-15
+    with pytest.raises(desolver.ODESolverError, match=f'^{method} fails'):
+        model.solve(verbose=False)
+    assert [call[0] for call in used] == calls and limited == limits
+    if method == 'LSODA':
+        assert used[1][1] == 1e-6
+        assert_allclose(used[1][2], [1e-15, 1e-16, 1e-13, 1e-13] * 2, rtol=1e-12)  # Me, S with a logarithm, MeS, TIME
+
+
+def test_sequential_solver_keeps_its_first_error(monkeypatch):
+    def failing(name):
+        def fail(*args, **kwargs):
+            raise desolver.ODESolverError(f'{name} fails')
+        return fail
+
+    monkeypatch.setattr(desolver, 'ode_integrate_scipy', failing('LSODA'))
+    monkeypatch.setattr(desolver, 'ode_integrate_vectorized', failing('BDF'))
+    with pytest.raises(desolver.ODESolverError, match='^LSODA fails'):
+        _end(_mineral(SOLVERS[5]))
+
+
+def test_slow_step_that_bdf_cannot_solve_still_ends(monkeypatch):
+    """LSODA goes on after the first limit, so a slow model that 4.34.1 solves does not stop."""
+    limited, stopped = desolver._limited, []
+
+    def repeat(self, dydt, initial, error):
+        stopped.append(1)
+        raise error
+
+    monkeypatch.setattr(desolver, '_limited', lambda rhs, step, parts=10: limited(rhs, step, parts, limit=60))
+    monkeypatch.setattr(Batch, '_repeat_with_bdf', repeat)
+    model = _batch(SOLVERS[2], {'A': 1.0, 'P': 0.0}, 'k * A * (1 + sin(w * TIME))', {'A': '-R', 'P': 'R'},
+                   {'k': 1.0, 'w': 300.0}, rtol=1e-8, atol=1e-11)
+    end = _end(model)
+    assert stopped
+    assert_allclose(end['A'], np.exp(-1 - (1 - np.cos(300.0)) / 300), rtol=1e-6)
+
+
+def test_bdf_does_not_step_its_jacobian_across_zero(monkeypatch):
+    """Without the slope below zero BDF needs 2408 evaluations here."""
+    evaluations, solve = [], desolver.solve_ivp
+
+    def counted(*args, **kwargs):
+        result = solve(*args, **kwargs)
+        evaluations.append(result.nfev)
+        return result
+
+    monkeypatch.setattr(desolver, 'solve_ivp', counted)
+    model = build_case('vansjo', 1, 'BDF')
+    model.rtol, model.atol = 1e-6, 1e-9
+    model.solve(verbose=False)
+    assert sum(evaluations) < 1000
+
+
+@pytest.mark.parametrize('repeat', (False, True))
+def test_bdf_reads_no_undefined_memory(repeat, monkeypatch):
+    """SciPy leaves rows of its difference table undefined. Random memory must not stop the run."""
+    start = desolver.BDF.__init__
+
+    def undefined(self, *args, **kwargs):
+        start(self, *args, **kwargs)
+        self.D.view(np.uint64)[2:] = 0x7ff4000000000001  # a signalling nan
+
+    def failing(rhs, step, parts=10):
+        monkeypatch.setattr(desolver, '_limited', lambda rhs, step, parts=10: rhs)
+        raise desolver.ODESolverError('LSODA fails')
+
+    monkeypatch.setattr(desolver.BDF, '__init__', undefined)
+    if repeat:
+        monkeypatch.setattr(desolver, '_limited', failing)
+    model = _batch(SOLVERS[2] if repeat else SOLVERS[3], {'A': 1.0, 'P': 0.0}, 'k * A', {'A': '-R', 'P': 'R'},
+                   {'k': 1.0}, rtol=1e-6)
+    assert_allclose(_end(model)['P'], 1 - np.exp(-1), rtol=1e-3)
+
+
+def test_rhs_wrappers():
+    for parts in (10, 100):
+        limited = desolver._limited(lambda t, y: y, 1.0, parts, limit=2)
+        assert [limited(t / parts, 1.0) for t in (0.0, 5.5, 0.1, 1.1, 1.2, 5.6)] == [1.0] * 6  # 2 in each part
+        for t in (0.2, 1.3, 5.7):
+            with pytest.raises(desolver.ODESolverError, match='more than 2 evaluations'):
+                limited(t / parts, 1.0)
+    rate = np.array([0.0, 0.0, -2.0, 0.0])
+    assert_array_equal(desolver._downhill(lambda t, y: rate)(0.0, np.array([-1.0, 0.0, -1.0, 1.0])),
+                       [-1e-300, 0.0, -2.0, 0.0])

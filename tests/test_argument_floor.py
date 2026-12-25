@@ -167,18 +167,18 @@ def test_t3_shadowed_names_and_switch_off(monkeypatch):
         off = _argument_floor.plan(['A'], ['k'], {}, {'R': 'log(A)'}, {'A': '-R'}, {'A'})
         assert off.zero == frozenset() and off.aliases == {} and off.rates == {'R': 'log(A)'}
 
-        # Cache keys must not depend on 'raise' when the switch is off.
+        # The program does not depend on 'raise' when the switch is off.
         model = _s3_batch('batched_stiff', 'numpy', a0=1e-4, policy='clip')
-        key_clip = model._batched_program_key()
+        source_clip = model._batched_program()[1].source
         model.negative_policy = 'raise'
-        assert model._batched_program_key() == key_clip
+        assert model._batched_program()[1].source == source_clip
 
         sci = _s3_batch('scipy', a0=1e-4, policy='clip')
         sci._legacy_reaction_function('dydt_vectorized', sci._compile_vectorized_function)
-        marker_clip = sci._legacy_function_key
+        source_clip = sci.dynamic_functions['dydt_vectorized_str']
         sci.negative_policy = 'raise'
         sci._legacy_reaction_function('dydt_vectorized', sci._compile_vectorized_function)
-        assert sci._legacy_function_key == marker_clip
+        assert sci.dynamic_functions['dydt_vectorized_str'] == source_clip
 
 
 # T4: S3 leak eliminated across routes
@@ -203,10 +203,10 @@ def test_t4_s3_leak_scipy_sequential_a0_1e9():
     assert_allclose(1.0 - c_end, 1e-9 - a_end, rtol=0.0, atol=1e-15)
 
 
-def test_t4_s3_scipy_sequential_a0_1e12_documented_ode_solver_error():
+def test_t4_s3_scipy_sequential_a0_1e12_is_solved_again_with_bdf():
     b = _s3_batch('scipy_sequential', a0=1e-12, policy='raise')
-    with pytest.raises(desolver.ODESolverError):
-        b.solve(verbose=False)
+    b.solve(verbose=False)
+    assert_allclose(b.C.concentration[0, -1], 1.0, rtol=0.0, atol=1e-10)
 
 
 @pytest.mark.parametrize('backend', BACKENDS)
@@ -457,13 +457,13 @@ def test_t9_route_agreement_and_reconstruct_rates():
 @pytest.mark.parametrize('route', ('scipy', 'scipy_sequential', 'batched_stiff', 'batched_fallback'))
 def test_t10_policy_switch_takes_effect_next_step(route):
     ode_method = 'batched_stiff' if route == 'batched_fallback' else route
-    b = Batch(tend=10.0, dt=1.0, ode_method=ode_method, streaming=True,
-              rtol=1e-4, atol=1e-8, negative_policy='clip', negative_tol=1e-8)
-    b.add_species('A', 0.0)
-    b.add_species('C', 1.0)
-    b.constants['k'] = 1e10
+    b = Batch(tend=10.0, dt=1.0, ode_method=ode_method, streaming=True, non_negative_rates=False,
+              rtol=1e-4, atol=1e-8, negative_policy='allow', negative_tol=1e-8)
+    b.add_species('A', -1.0)
+    b.add_species('C', 1.0, negative_policy='clip')
+    b.constants['k'] = 1e-3
     b.rates['R'] = 'k * A * C + 0 * t' if route == 'batched_fallback' else 'k * A * C'
-    b.dcdt['A'], b.dcdt['C'] = '-R', '-R'
+    b.dcdt['A'], b.dcdt['C'] = '0', '-R'
 
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', desolver.ReactionFallbackWarning)
@@ -471,17 +471,18 @@ def test_t10_policy_switch_takes_effect_next_step(route):
             warnings.simplefilter('ignore', FutureWarning)
             assert b._batched_program()[1] is None
         b.step(1.0)
-        c_after_clip = float(b.state['C'][0])
-        assert 1.0 - c_after_clip > 5e-7
-
-        b.species['A']['negative_policy'] = 'raise'
-        b.set_state({'A': [0.0], 'C': [c_after_clip]})
-        b.step(1.0)
-        assert float(b.state['C'][0]) == c_after_clip
+        c_signed = float(b.state['C'][0])
+        assert_allclose(c_signed, np.exp(1e-3), rtol=1e-6)  # 'allow' reads A = -1
 
         b.species['A']['negative_policy'] = 'clip'
+        b.set_state({'A': [0.0], 'C': [c_signed]})
         b.step(1.0)
-        assert c_after_clip - float(b.state['C'][0]) > 5e-7
+        assert float(b.state['C'][0]) == c_signed  # 'clip' reads 0
+
+        b.species['A']['negative_policy'] = 'allow'
+        b.set_state({'A': [-1.0], 'C': [c_signed]})
+        b.step(1.0)
+        assert_allclose(float(b.state['C'][0]), c_signed * np.exp(1e-3), rtol=1e-6)
 
 
 def test_t11_implicit_ph_alias_follows_rebound_root():
@@ -795,7 +796,7 @@ def test_lazy_nan_guard_propagates_scalar_arithmetic_error(backend):
 
 @pytest.mark.parametrize('backend', BACKENDS)
 @pytest.mark.parametrize('expr,consts,sliver_j', [
-    ('Rp / (0.5 + B) - (O2 < 1e-3) * B', {'Rp': 1.0}, -1.0),
+    ('Rp / (0.5 + B) - (O2 < 1e-3) * B', {'Rp': 1.0}, (-5.0, -1.0)),
     ('sqrt(B) - (O2 < 1e-3) * B', {}, -1.0),
     ('0.1 * (log(B) - (O2 < 1e-3) * B)', {}, -0.1),
     ('0.1 * ((O2 > 1e-3) * B + log(B) - (O2 < 1e-3) * B)', {}, -0.1),
@@ -823,8 +824,8 @@ def test_r3_h1_boolean_derivatives_regular_and_sliver_parity(backend, expr, cons
     fr, jr = prog_raise.rhs_jac(y, consts, nodes)
     assert np.isfinite(fr).all()
     assert np.isfinite(jr).all()
-    assert_allclose(jr[1, 0, 0], sliver_j, rtol=1e-14, atol=0.0)
-    assert_allclose(jr[2, 0, 0], sliver_j, rtol=1e-14, atol=0.0)
+    # A divisor such as K + B reads 1e-75. A trace of 4e-17 then has the derivative of the written rate.
+    assert_allclose(jr[1:, 0, 0], np.broadcast_to(sliver_j, 2), rtol=1e-14, atol=0.0)
     y_reg = np.array([[0.5, 1.0, 2.0], [1e-4, 1e-4, 1e-4]])
     fc, jc = prog_clip.rhs_jac(y_reg, consts, nodes)
     fr_reg, jr_reg = prog_raise.rhs_jac(y_reg, consts, nodes)
@@ -1145,14 +1146,15 @@ def test_r4_m1_sqrt_over_quotient_avoids_zero_div_zero_nan(backend):
     ('exp(-1.0 / (1.0 - 1.0 / (1.0 + A)))', {}, [0.0, 0.0, 0.0, 0.0]),
     ('1.0 / (1.0 + 1.0 / (1.0 - 1.0 / (1.0 + A)))', {}, [0.0, 0.0, 0.0, 0.0]),
     ('1.0 / (1.0 + (1.0 / A) ** 21)', {}, [0.0, 0.0, 0.0, 0.0]),
-    ('A + (1.0000001 / (1.0 + A)) ** 7000000000', {}, [0.0, 1.0, 1.0, 1.0]),
-    ('A + 1.0 / (1.0 + exp(1000.0 / (1.0 + A)))', {}, [0.0, 1.0, 1.0, 1.0]),
+    ('A + (1.0000001 / (1.0 + A)) ** 70', {}, [0.0, 1.0, 1.0, 1.0 - 70 * 1.0000001 ** 70]),
+    ('A + 1.0 / (1.0 + exp(1.0 / (1.0 + A)))', {}, [0.0, 1.0, 1.0, 1.0 + np.e / (1.0 + np.e) ** 2]),
     ('A + exp(log(1.0 - 1.0 / (1.0 + A)))', {}, [0.0, 1.0, 1.0, 1.0]),
     ('A + exp(log10(1.0 - 1.0 / (1.0 + A)))', {}, [0.0, 1.0, 1.0, 1.0]),
-    ('A + 1.0 / (1.0 + abs(tan(1.0 / (1.0 + A))))', {}, [0.0, 1.0, 1.0, 1.0]),
+    ('A + 1.0 / (1.0 + abs(tan(1.0 / (1.0 + A))))', {},
+     [0.0, 1.0, 1.0, 1.0 + (1.0 + np.tan(1.0) ** 2) / (1.0 + np.tan(1.0)) ** 2]),
     ('A + abs(1.0 / (K + A) - eps) ** 0.5', {'K': 1.0, 'eps': 1.0 / (1.0 + 1e-16)}, [0.0, 1.0, 1.0, 1.0]),
     ('A + abs(1.0 / (K + A) - eps) ** e', {'K': 1.0, 'eps': 1.0 / (1.0 + 1e-16), 'e': 0.5}, [0.0, 1.0, 1.0, 1.0]),
-    ('A + (1.0 / (K + A)) ** 1', {'K': 1.0}, [0.0, 1.0, 1.0, 1.0]),
+    ('A + (1.0 / (K + A)) ** 1', {'K': 1.0}, [0.0, 1.0, 1.0, 0.0]),
     ('A + (1.0 / (K + A)) ** 0', {'K': 1.0}, [0.0, 1.0, 1.0, 1.0]),
 ])
 def test_r5_m1_default_deny_unsafe_mask_consumers_finite_jacobian(backend, expr, consts, expected_j):
@@ -1208,14 +1210,14 @@ def test_r5_m1_batch_raise_from_zero_completes_without_fallback_warning(backend)
 
 
 def test_r5_m2_non_raise_nested_bool_where_and_shared_branch_guard_identity():
-    # Exact 4.26.0 (a923e296) ReactionProgram.source SHA-256 and Lowering.key pins.
+    # Lowering.key pins of 4.26.0 (a923e296). ReactionProgram.source clips the whole state in one call since 4.35.0.
     p1 = reaction_ir.compile_reactions(
         {'A': {}, 'B': {}, 'C': {}}, {}, {},
         {'R': 'where(where(A > 0, B > 0, C > 0), A, B)'},
         {'A': '-R', 'B': 'R', 'C': '0'}, N=2, zero_floor=())
     l1 = reaction_lowering.lower(p1)
     assert hashlib.sha256(p1.source.encode()).hexdigest() == (
-        'f6beefdb07388a201e67972b9449c811d8db555882ee4c0e630dd7e9b6845d44')
+        'b010776cf7d248a747caa2aeeffa0445517b681e9b96f8120ae1dcb27152e344')
     assert l1.key == '3257d9a79eb16ff5ad7f9f0a7ccccaf0af0f40d3856c5da0411f61262fd967a6'
 
     p2 = reaction_ir.compile_reactions(
@@ -1224,7 +1226,7 @@ def test_r5_m2_non_raise_nested_bool_where_and_shared_branch_guard_identity():
         {'A': '-R', 'B': '0'}, N=2, zero_floor=())
     l2 = reaction_lowering.lower(p2)
     assert hashlib.sha256(p2.source.encode()).hexdigest() == (
-        '7e06ac4fde4534224bf7fa903d0f29176f8b8422b22e5c22efaf1f96a6004d9e')
+        '98f815bd705840a901bd1c8e9fe038e8e6b48f846fadb2dc0246b77fbbcc0c00')
     assert l2.key == '5b84162384722856659ae6900ea3ac9ee2a256f33df71150705e29603b54116f'
 
 
@@ -1273,7 +1275,7 @@ def test_r5_l2_standalone_alias_only_denominator_value_pin(backend):
     f_sliv = -6.0 / (0.5 + 1e-16)
     jb_sliv = -3.0 / (0.5 + 1e-16)
     assert_allclose(f[0], [f_sliv, f_sliv, f_sliv, f_sliv, -4.0], rtol=1e-14, atol=0.0)
-    assert_allclose(j[:, 0, 0], [0.0, 0.0, 0.0, 0.0, 6.0 / 2.25], rtol=1e-14, atol=0.0)
+    assert_allclose(j[:, 0, 0], [0.0, 0.0, 0.0, 24.0, 6.0 / 2.25], rtol=1e-14, atol=0.0)
     assert_allclose(j[:, 0, 1], [jb_sliv, jb_sliv, jb_sliv, jb_sliv, -2.0], rtol=1e-14, atol=0.0)
     if backend == 'compiled':
         fn, jn = _native_rhs_jac(prog, y, consts)

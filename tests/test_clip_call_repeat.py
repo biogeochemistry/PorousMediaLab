@@ -213,7 +213,7 @@ def test_successful_repeat_commits_before_runtime_warning_is_raised(setting, dB,
     assert stats is not None
     assert stats.calls == 1
     assert stats.last_backend == setting['reaction_backend']
-    assert model.A.concentration[0, -1] == 1e-16
+    assert model.A.concentration[0, -1] == 1e-75
     assert model.C.concentration[0, -1] == pytest.approx(0.2)
 
 
