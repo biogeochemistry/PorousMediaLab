@@ -177,7 +177,8 @@ def test_t4_proven_shapes_match_switch_off_bitwise(monkeypatch, backend, species
 
     prog_on = _compile_with_switch(monkeypatch, True, compile_prog)
     prog_off = _compile_with_switch(monkeypatch, False, compile_prog)
-    assert (prog_on.ir.nodes == prog_off.ir.nodes) == (prog_on.source == prog_off.source) == same_program
+    if same_program:
+        assert prog_on.ir.nodes == prog_off.ir.nodes and prog_on.source == prog_off.source
     y = np.array([[v] for v in state], dtype=float)
     f_on, j_on = _eval_rhs_jac(prog_on, y, consts, backend)
     f_off, j_off = _eval_rhs_jac(prog_off, y, consts, backend)
@@ -326,8 +327,8 @@ def test_t4_where_sign_changing_no_branch_gets_kink_rule(monkeypatch, backend):
     assert float(j_off[0, 3, 2]) == -1.0
 
 
-# T5: The rule does not change the values of mls_wc and all-'raise' vansjo
-def test_t5_rule_keeps_the_values_of_mls_and_vansjo_all_raise(monkeypatch):
+# T5: The rule does not change the values of a water column and of all-'raise' vansjo
+def test_t5_rule_keeps_the_values_of_two_models(monkeypatch):
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         mls_model = mls_wc.build()

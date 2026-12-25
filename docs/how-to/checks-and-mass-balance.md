@@ -34,7 +34,7 @@ Set `negative_policy` on `Batch` or `Column`, and override per species via `add_
 
 | Policy | Behavior |
 | --- | --- |
-| `'clip'` (default) | Negative values are lifted at the reaction commit only: to `0` with explicit solvers, to `1e-75` with SciPy and `batched_stiff`. For a species with a singular position (see below) SciPy and `batched_stiff` keep at least `1e-16`. They also limit values at `1e16`. Clamping requires kinetics. Operator-split `batched_stiff` also retries a reaction step in which such a species runs out. |
+| `'clip'` (default) | Negative values are lifted at the reaction commit only: to `0` with explicit solvers, to `1e-75` with SciPy and operator-split `batched_stiff`. `coupling='monolithic'` lifts them to `0`. For a species with a singular position (see below) SciPy and `batched_stiff` keep at least `1e-16`. They also limit values at `1e16`. Clamping requires kinetics. Operator-split `batched_stiff` also retries a reaction step in which such a species runs out. |
 | `'raise'` | Checks inputs and every transport, equilibrium, and reaction stage before committing outputs; raises `NegativeConcentrationError` if any value falls below `-tolerance`, retaining small negatives within tolerance. |
 | `'allow'` | Permits signed concentrations (such as background charge `Bg` or `Temperature`). |
 
@@ -53,6 +53,7 @@ Set `negative_policy` on `Batch` or `Column`, and override per species via `add_
 - Explicit `negative_tol >= 0`: fixed absolute threshold in concentration units (`0.0` rejects any finite negative value).
 - On adaptive solvers, rates read `'clip'` and `'raise'` species as $\max(C, 0)$, so a rate such as `k * C / (Km + C)` is practically 0 when the species is used up. Comparisons and divisors such as `Km + C` read $\max(C, 10^{-75})$, so an on/off test such as `C > 0` stays true when `C` is 0.
 - Singular positions read $\max(C, 10^{-16})$: the argument of `log`, `log10` or `sqrt`, a divisor that is 0 when its species are used up (`X / C`, `A / (A + B)`, also with a number up to `1e-15` as a guard, as in `C / (C + 1e-20)`), a comparison with a number above 0 and up to `1e-15`, the base of a power with a named, negative or fractional exponent, `%`, `//`, `and`, `or`, a conditional expression, and other functions. If a species has one anywhere in the model, a `'clip'` species reads and stores at least $10^{-16}$ in the whole model, and a `'raise'` species also reads $10^{-16}$ in its comparisons and divisors.
+- If two of the constants, functions, rates and species have the same name, such as a constant `R` and a rate `R`, every species keeps the read of $10^{-16}$. Rename one of them.
 - A species that starts at exactly 0 stays at 0 under a growth rate such as `mu * B`. The model warns about it once. Set a small positive `init_conc`, for example `1e-6`, as the inoculum. A `'clip'` species that keeps $10^{-16}$ can still grow from it.
 - On `batched_stiff` ROS3 (both backends), `'raise'` species with positive tolerance reject trial steps crossing from $y \ge 0$ below $-\text{tol}$ and retry at $0.45 h$, counted in `reaction_solver_stats.node_positivity_rejected`.
 - On operator-split `batched_stiff` ROS3 (both backends), `'clip'` species use the same retry when a trial crosses below the negative of the larger of the species `atol` and $1.4 \times 10^{-14}$ of its initial profile peak. With a sink that vanishes at depletion and completes with this floor, clipping adds about that much or less per node and call. At `atol=1e-6` the round-off term dominates for a profile peak above about `7e7`. `negative_tol` does not set the `'clip'` floor.
@@ -92,7 +93,7 @@ With `negative_policy='clip'`, a species that runs out inside a reaction step ca
 - Use operator-split `batched_stiff` when a species can run out.
 - With `rk4` and `butcher5`, a smaller `dt` may not help if `Km` is small. Set `negative_policy='raise'` to stop at the first such step.
 - With SciPy solvers, lower `rtol` and `atol`.
-- With `coupling='monolithic'` and `'clip'`, a species that runs out can still create product. `clamp_count.beyond_tolerance` is above zero then. Use operator split, or set `negative_policy='raise'`: the solver then takes smaller steps or stops with an error. A smaller `dt` or lower tolerances helped only in a few of the tests.
+- With `coupling='monolithic'` and `'clip'`, a species that runs out can still create product. `mass_balance()[name].clamp` of this species shows the amount. `clamp_count.beyond_tolerance` counts only clips above the tolerance. Use operator split, or set `negative_policy='raise'`: the solver then takes smaller steps or stops with an error. A smaller `dt` or lower tolerances helped only in a few of the tests.
 
 ## Transport stability and positivity
 

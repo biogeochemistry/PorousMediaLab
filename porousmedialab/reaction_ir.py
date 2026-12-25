@@ -401,19 +401,21 @@ class _Tangents:
         """Return the node whose sign tells if a clamped rate can run at zero, and whether ``arg`` is a plain product.
 
         ``k * (1 - Om) * A`` is 0 there for both signs of ``1 - Om``. So take the fixed factors of a product.
-        A sum or a where() in the numerator can have any sign.
+        A sum, a where() or a power with a named exponent can have any sign. A nested product can be very long.
         """
-        fixed, rest = None, [(arg, True)]
+        fixed, rest, visits = None, [(arg, True)], 0
         while rest:
             index, numerator = rest.pop()
+            visits += 1
             op, args, _ = self.graph.nodes[index]
             if op != 'lit' and not self._depends_on_state(index):
                 fixed = index if fixed is None else self.add('mul', fixed, index)
             elif op in ('mul', 'div', 'pos'):
                 rest += zip(args, (numerator, numerator and op == 'mul'))
-            elif op == 'pow':  # an odd power keeps the sign
-                rest.append((args[0], numerator))
-            elif numerator and op in ('add', 'where'):
+            elif op == 'pow' and self.graph.literal(args[1]) is not None:
+                if self.graph.literal(args[1]) % 2:  # an odd power keeps the sign, an even one is positive
+                    rest.append((args[0], numerator))
+            elif op == 'pow' or numerator and op in ('add', 'where') or visits > 100:
                 return arg, False
         return arg if fixed is None else fixed, True
 
@@ -425,11 +427,11 @@ class _Tangents:
         add = self.add
         gt = add('gt', arg, self.zero)
         ge = None
-        sign, product = self._sign_at_zero(arg) if self._nonneg(arg) else (arg, False)
         result = {}
         for col, (kind, d) in directions.items():
             if kind == 0 and col in self._zero_raw:
                 if ge is None:
+                    sign, product = self._sign_at_zero(arg) if self._nonneg(arg) else (arg, False)
                     ge = add('ge', sign, self.zero)
                 gate = self._relu_gate(gt, ge, col)
                 if _RELU_KINK_RULE and not self._is_bool(d) and not product:

@@ -475,9 +475,9 @@ def test_t10_policy_switch_takes_effect_next_step(route):
         assert_allclose(c_signed, np.exp(1e-3), rtol=1e-6)  # 'allow' reads A = -1
 
         b.species['A']['negative_policy'] = 'clip'
-        b.set_state({'A': [0.0], 'C': [c_signed]})
+        b.set_state({'A': [-1.0], 'C': [c_signed]})
         b.step(1.0)
-        assert float(b.state['C'][0]) == c_signed  # 'clip' reads 0
+        assert float(b.state['C'][0]) == c_signed  # 'clip' reads 0 for A = -1
 
         b.species['A']['negative_policy'] = 'allow'
         b.set_state({'A': [-1.0], 'C': [c_signed]})
