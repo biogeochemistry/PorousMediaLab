@@ -221,10 +221,13 @@ def test_fast_sink_of_a_fed_species_creates_no_product(solver, constant):
     # A function of a species or a constant is not a number, also inside a comparison or a power.
     ('B / (1 - (alias < 5) + B)', 'AB'), ('B / (1 - alias**0 + B)', 'AB'),
     ('where(A > 1e-20 * (named != 0), 1, 0)', ''), ('where(A > 1e-20 * named**0, 1, 0)', ''),
+    ('where(A > 1e-20 * (big != 10**18), 1, 0)', 'A'), ('A / (A + K * exp(-40))', 'A'),
+    ('where(A > 1e-20 * (undefined != 0), 1, 0)', 'A'),
 ])
 def test_singular_positions(rate, singular):
     functions = (('f', 'log(A)'), ('g', 'A * B'), ('tiny', '10**(-20)'), ('small', 'tiny'), ('root', 'sqrt(1e-40)'),
-                 ('alias', 'A'), ('named', 'K'))
+                 ('alias', 'A'), ('named', 'K'), ('big', 'abs(10**18 + 1)'),
+                 ('undefined', 'exp(1) % sqrt(0)'))
     found = _argument_floor.singular_species(frozenset('AB'), functions, (('R', rate),), (('A', '-R'),))
     assert found == frozenset(singular)
     assert _argument_floor.singular_species(frozenset('AB'), (*functions, ('h', rate)), (), (('A', 'h'),)) == found
