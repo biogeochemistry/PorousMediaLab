@@ -546,21 +546,26 @@ class _Tangents:
             # Compare a literal threshold by value, even if its spelling differs.
             return self._same(x, y) or (literal(x) is not None and literal(x) == literal(y))
 
-        rest, factors = value, []
+        rest, path = value, []
         while True:
             op, args, _ = nodes[rest]
             for sign, a, b in ((1, high, low), (-1, low, high)):
                 if literal(b) == 0 and self._same(rest, a) or (
                         op == 'sub' and same_term(args[0], a) and same_term(args[1], b)):
-                    argument = value if sign > 0 else self._negate(value)
-                    return argument, sign, factors
+                    # A factor of 1.0 in each cell keeps the gradient in binary64 for constants of other types.
+                    z = self.add('mul', rest, self.add('where', condition, self.one, self.one))
+                    z = z if sign > 0 else self._negate(z)
+                    for op, args, side in reversed(path):
+                        z = self.add(op, *(z if k == side else arg for k, arg in enumerate(args)))
+                    return z, sign, [args[1 - side] for _, args, side in path]
             if op == 'mul' and signs[args[0]] > 0:
-                factor, rest = args
+                side = 1
             elif op in ('mul', 'div') and signs[args[1]] > 0:
-                rest, factor = args
+                side = 0
             else:
                 return None
-            factors.append(factor)
+            path.append((op, args, side))
+            rest = args[side]
 
     def crossing_rates(self, outputs, rates):
         """Return (node, z, sign, inside) for each watched clamp with the value sign * max(z, 0).
@@ -581,6 +586,7 @@ class _Tangents:
         for i in reachable:
             op, args, _ = nodes[i]
             nonneg = self._nonneg(i)  # Arguments come first. This keeps the recursion shallow.
+            self._is_bool(i)
             signs[i] = (-signs[args[0]] if op == 'neg' else signs[args[0]] * signs[args[1]]
                         if op in ('mul', 'div') else int(nonneg))
             if op == 'where' and (clamp := self._hand_clamp(*args, signs)):

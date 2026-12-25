@@ -229,7 +229,7 @@ def test_crossing_lowering_preserves_eligibility(monkeypatch, crossing_model, cr
     assert on_error == off_error
     if crossings is not None:
         assert bool(crossings) == (crossing_feed != 'predicate')
-    if on is not None and not crossings and rates['R'].startswith('n * where('):
+    if on is not None and not crossings and rates['R'].startswith(('n * where(', 'where(A * n >')):
         assert _renumbered(on.source) == _renumbered(off.source)
     elif on is not None and not crossings:
         assert (on.source, on.key) == (off.source, off.key)
@@ -1224,6 +1224,41 @@ def test_w10_growth_from_exactly_zero_stays_zero(backend, rate, signed):
     assert len(model_program(model).crossings) == 1
     y, _ = _solve(model, ('A', 'M'))
     _accurate(y, [1.0, 0.0])
+
+
+@pytest.mark.parametrize('rate', [
+    'n * where(A > K, A - K, 0) * where(A > 1, 1, 2)', 'where(A > K, n * (A - K), 0) * (A > 0.1)',
+    '-n * where(A > K, K - A, 0) * where(A > 1, 1, 2)', 'n * where(A < K, K - A, 0) * where(A > 1, 1, 2)',
+])
+def test_w11_integer_constant_keeps_the_compiled_backend(rate):
+    pytest.importorskip('numba')
+    model = _batch('compiled', {'A': 0.9}, {'R': rate}, {'A': '-R'}, {'n': 2, 'K': 0.5}, tend=0.01, dt=0.01,
+                   non_negative_rates=False)
+    assert len(model_program(model).crossings) == 1
+    _, stats = _solve(model, ('A',))
+    assert stats.last_backend == 'compiled'
+
+
+def test_w11_gradient_is_binary64_for_a_float16_constant():
+    # n * n is infinite in float16, but the rate multiplies n with A first.
+    model = _batch('numpy', {'A': 1.0}, {'R': 'n * where(A > 0.5, A - 0.5, 0) * n * s'}, {'A': '-R'},
+                   {'n': np.array([256], dtype=np.float16), 's': 1 / 65536}, tend=0.01, dt=0.01,
+                   non_negative_rates=False)
+    assert len(model_program(model).crossings) == 1
+    y, stats = _solve(model, ('A',))
+    _accurate(y, [0.5 + 0.5 * np.exp(-0.01)])
+    assert stats.node_attempts == 1
+
+
+def test_w11_long_product_in_a_mirrored_clamp_compiles():
+    model = _batch('numpy', {'A': 0.4, 'M': 0.2}, {'R': 'where(A < K, f11 * (A - K), 0)'}, {'A': '-1', 'M': 'R'},
+                   {'k': 1.0, 'K': 0.5}, tend=0.1, dt=0.1, non_negative_rates=False, negative_policy='raise')
+    model.functions['f0'] = 'k'
+    for i in range(11):
+        model.functions[f'f{i + 1}'] = f'f{i}' + ' * k' * 100
+    assert len(model_program(model).crossings) == 1
+    y, _ = _solve(model, ('A', 'M'))
+    _accurate(y, [0.3, 0.185])
 
 
 def test_w9_numpy_kernel_is_built_once_on_first_use(monkeypatch):
