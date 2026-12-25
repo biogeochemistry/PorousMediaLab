@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.35.3] - 2026-12-25
+
+### Fixed
+- The operator-split `batched_stiff` solver now retries a step if a clamped rate switches on late inside it, the second stage of the step sees little or none of the rate, and both the estimated transfer and the argument of the clamp at the end of the step exceed their tolerances. The solver evaluates the rates in the first part of a step only, so a rate that started later was left out until the next step, without a warning. The retry aims at the start of the rate. This covers the same clamps as the check for rates that switch off. Results change for models in which this happened. Some models need more attempts; raise `ode_max_substeps` if a run stops at the attempt limit. A rate that switches on and off again inside one step can still be missed. If the argument of a clamp is a product such as `Fe * S`, a step can still end below the threshold while the rate should be on. The next step usually corrects this, but it can happen again; a smaller `dt` helps. While a clamped rate is off, the check needs extra evaluations of the clamp arguments: about 1 % of the run time in `vansjo`, and about 20 % in a small model with `ph_coupling='implicit'` whose clamp reads the pH.
+
 ## [4.35.2] - 2026-12-25
 
 ### Fixed

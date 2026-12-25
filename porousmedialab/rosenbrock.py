@@ -1,5 +1,6 @@
 """Per-node adaptive ROS3 for autonomous, pointwise reaction systems."""
 
+from contextlib import suppress
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -27,6 +28,9 @@ _CROSSING_LIMIT = 24
 _CROSSING_MIN_FACTOR = 1e-4
 _CROSSING_MAX_FACTOR = 0.2
 _CROSSING_TAKEOVER = 2.0
+_LATE_START_MIN_FACTOR = 0.2
+_LATE_START_MAX_FACTOR = 0.85
+_LATE_START_SEEN = 0.1
 _CROSSING_END = 1.0 / _GAMMA - 1.0
 
 
@@ -255,7 +259,7 @@ class _Integration:
         self.tries[nodes] = 0
         self.fresh[nodes] = True  # Recompute the RHS, Jacobian and crossing data.
         if self.crossings is not None:
-            self.crossing_rejects[nodes] = 0
+            self.crossing_rejects[:, nodes] = 0
 
     def _fail(self, reason, node, step):
         hint = '. Increase ode_max_substeps to allow more attempts.' if reason == 'attempt_limit' else ''
@@ -328,7 +332,15 @@ class _Integration:
         if positivity is not None:
             self.work.node_positivity_rejected += int(np.count_nonzero(positivity))
 
-    def _control_crossings(self, nodes, step, y, trial, k1, factors, rtol, atol, factor, accept):
+    def _retry_crossing(self, kind, k, node, h, shrink, factor, accept, unresolved):
+        t = self.t[node]
+        if self.crossing_rejects[kind, node] < _CROSSING_LIMIT and t + h * shrink > t:
+            self.crossing_rejects[kind, node] += 1
+            accept[k], factor[k] = False, shrink
+        else:
+            unresolved[k] = True
+
+    def _control_crossings(self, nodes, step, y, trial, k1, factors, rtol, atol, factor, accept, unresolved):
         g, G, D = (values[..., nodes] for values in self.crossings)
         # Extrapolate from gamma*h to screen out rates that cannot cross in this step.
         active = accept & (g > 0.0) & (D != 0.0).any(axis=0)
@@ -349,12 +361,42 @@ class _Integration:
             if norm <= 1.0:
                 continue
             shrink = min(max(0.9 / norm, _CROSSING_MIN_FACTOR), _CROSSING_MAX_FACTOR)
-            t = self.t[node]
-            if self.crossing_rejects[node] < _CROSSING_LIMIT and t + h * shrink > t:
-                self.crossing_rejects[node] += 1
-                accept[k], factor[k] = False, shrink
-            else:
-                self.work.node_crossing_unresolved += 1
+            self._retry_crossing(0, k, node, h, shrink, factor, accept, unresolved)
+
+    def _control_late_starts(self, program, constants, rtol, atol, nodes, step, y, trial, k1, factor, accept,
+                             unresolved):
+        # ROS3 evaluates no stage after y + k1, so the trial state can miss a rate that starts later.
+        g = self.crossings[0][:, nodes]
+        late = accept & ~unresolved & (g <= 0.0)
+        picks = np.flatnonzero(late.any(axis=0))
+        if not picks.size:
+            return
+        end = program.rhs_clamps(trial[:, picks], constants, nodes[picks])
+        late[:, picks] &= end > 0.0
+        starting = late[:, picks].any(axis=0)
+        picks = picks[starting]
+        if not picks.size:
+            return
+        # The error estimate judges a rate that is substantial in the second stage.
+        stage = program.rhs_clamps(y[:, picks] + k1[:, picks], constants, nodes[picks])
+        late[:, picks] &= stage <= _LATE_START_SEEN * end[:, starting]
+        picks = np.flatnonzero(late.any(axis=0))
+        if not picks.size:
+            return
+        _, _, end, slopes, feeds = program.rhs_jac_crossings(trial[:, picks], constants, nodes[picks])
+        self.work.rhs_calls += 1
+        self.work.jac_calls += 1
+        self.work.rhs_node_evals += len(picks)
+        self.work.jac_node_evals += len(picks)
+        g, late = g[:, picks], late[:, picks]
+        scale = (atol + rtol * np.maximum(np.abs(y), np.abs(trial)))[:, picks]
+        late &= (step[picks] * np.abs(feeds) * end > scale[:, None]).any(axis=0)
+        # Within the tolerance of its inputs, a rate can be the partner of one that stopped at this threshold.
+        late &= end > _CROSSING_TAKEOVER * np.einsum('rjn,jn->rn', np.abs(slopes), scale)
+        starts = np.where(late, 1.0 / (1.0 - end / g), np.inf).min(axis=0)
+        for k, start in zip(picks[starts < np.inf], starts[starts < np.inf]):
+            shrink = min(max(start, _LATE_START_MIN_FACTOR), _LATE_START_MAX_FACTOR)
+            self._retry_crossing(1, k, nodes[k], step[k], shrink, factor, accept, unresolved)
 
     def run(self, program, constants, rtol, atol, max_attempts, lower=None):
         self._check_initial()
@@ -363,7 +405,7 @@ class _Integration:
             species, size = self.Y.shape
             self.crossings = (np.empty((rates, size)), np.empty((rates, species, size)),
                               np.empty((species, rates, size)))
-            self.crossing_rejects = np.zeros(size, dtype=int)
+            self.crossing_rejects = np.zeros((2, size), dtype=int)  # stops and late starts
         while (nodes := np.flatnonzero(self.t < self.dt)).size:
             step = self._steps(nodes, max_attempts)
             self._refresh(program, constants, nodes)
@@ -380,7 +422,18 @@ class _Integration:
             if self.repeat_lower is not None:
                 self.positivity_rejected[nodes] |= positivity
             if rates:
-                self._control_crossings(nodes, step, y, trial, k1, factors, rtol, atol, factor, accept)
+                unresolved = np.zeros(len(nodes), dtype=bool)
+                self._control_crossings(nodes, step, y, trial, k1, factors, rtol, atol, factor, accept, unresolved)
+                late = nodes, step, y, trial, k1, factor, accept, unresolved
+                try:
+                    self._control_late_starts(program, constants, rtol, atol, *late)
+                except ValueError:
+                    # NumPy cannot evaluate the rates at the trial of some cell. Check the cells one by one and
+                    # leave that cell out: a probe must not stop a run. A later evaluation raises if it gets there.
+                    for k in range(len(nodes)):
+                        with suppress(ValueError):
+                            self._control_late_starts(program, constants, rtol, atol, *(a[..., k:k + 1] for a in late))
+                self.work.node_crossing_unresolved += int(np.count_nonzero(unresolved))
             self._advance(nodes, step, trial, factor, accept, positivity)
 
 
