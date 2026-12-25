@@ -661,7 +661,11 @@ def _kernel_source(graph, emitter, entries, *, rate_entries=None):
             emitter.kernel(graph.dcdt, entries, ph_root),
         ]
         if graph.crossings:
-            parts.extend((emitter.kernel(graph.dcdt, entries, ph_root, graph.crossings),
+            roots = [argument for argument, _, _ in graph.crossings]
+            clamp_ph = ph_root if ph_root in ir._reachable(graph.nodes, roots) else None
+            arguments = emitter.kernel(roots, None, clamp_ph)
+            parts.extend((arguments.replace('_rhs(', '_rhs_clamps(', 1),
+                          emitter.kernel(graph.dcdt, entries, ph_root, graph.crossings),
                           f'_CROSSINGS = {len(graph.crossings)}'))
     source = '\n\n'.join(parts) + '\n'
     if ph_root is not None:

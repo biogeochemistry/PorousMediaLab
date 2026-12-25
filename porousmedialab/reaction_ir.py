@@ -2,7 +2,7 @@
 
 import ast
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache
 from types import MappingProxyType
 
@@ -1164,8 +1164,19 @@ def _compile_crossings(ir, keys, split, scope, rhs_jac_roots, rhs_jac_tail):
         tail.extend(f'    D[{row}, {rate}] = v{value}' for row, value in feeds)
     source = _emit_kernel(ir, 'rhs_jac_crossings', keys, tuple(roots),
                           [*tail, '    return F, J, g, G, D'], split_guards=split)
+    arguments = tuple(argument for argument, _, _ in ir.crossings)
+    tail = [f'    g = np.empty(({rates}, Y.shape[1]))']
+    tail.extend(f'    g[{i}] = v{index}' for i, index in enumerate(arguments))
+    clamp_ir = ir
+    if ir.ph_root is not None:
+        if ir.ph_root in _reachable(ir.nodes, arguments):
+            tail.append('    g[:, invalid_ph] = np.nan')
+        else:
+            clamp_ir = replace(ir, ph_root=None)
+    source += '\n\n' + _emit_kernel(clamp_ir, 'rhs_clamps', keys, arguments, [*tail, '    return g'],
+                                      split_guards=split)
     exec(compile(source, '<pml-reactions-crossings>', 'exec'), scope)
-    return scope['rhs_jac_crossings']
+    return scope
 
 
 def _compile_kernels(ir, keys):
@@ -1193,18 +1204,21 @@ def _compile_kernels(ir, keys):
         scope.update(_ph=_implicit_ph, PH=ir.nodes[ir.ph_root][2])
     exec(compile(source, '<pml-reactions>', 'exec'), scope)
     rates_jvp = _compile_rates_jvp(ir, keys, split, scope)
-    crossings = None
+    arguments = crossings = None
     if ir.crossings:
         # Compiled ROS3 lowers the crossing IR directly. Build the NumPy
-        # kernel only when NumPy runs the crossing check, including fallback.
+        # kernels only when NumPy runs the crossing check, including fallback.
         @cache
-        def crossing_kernel():
+        def crossing_kernels():
             return _compile_crossings(ir, keys, split, scope, (*rhs, *jac_roots), [*rhs_tail, *jac_tail])
 
-        def crossings(Y, K):
-            return crossing_kernel()(Y, K)
+        def arguments(Y, K):
+            return crossing_kernels()['rhs_clamps'](Y, K)
 
-    return source, scope['rhs'], scope['rhs_jac'], scope['rates'], rates_jvp, crossings
+        def crossings(Y, K):
+            return crossing_kernels()['rhs_jac_crossings'](Y, K)
+
+    return source, scope['rhs'], scope['rhs_jac'], scope['rates'], rates_jvp, arguments, crossings
 
 
 @dataclass(frozen=True)
@@ -1219,11 +1233,15 @@ class ReactionProgram:
     _rhs_jac: object
     _rates: object
     _rates_jvp: object
+    _rhs_clamps: object = None
     _rhs_jac_crossings: object = None
 
     @property
     def crossings(self):
         return self.ir.crossings
+
+    def rhs_clamps(self, Y, C, nodes):
+        return self._evaluate(self._rhs_clamps, Y, C, nodes)
 
     def rhs_jac_crossings(self, Y, C, nodes):
         return self._evaluate(self._rhs_jac_crossings, Y, C, nodes)

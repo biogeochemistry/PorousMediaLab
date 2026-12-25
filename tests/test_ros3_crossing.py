@@ -3,7 +3,7 @@
 import ast
 from dataclasses import replace
 from hashlib import sha256
-from math import cos, exp, log1p
+from math import cos, exp, expm1, log1p
 import pickle
 import re
 import sys
@@ -14,7 +14,7 @@ import pytest
 
 from benchmarks.benchmark_batched_reactions import build_case
 from porousmedialab import Batch, Column, NumericalInstabilityError, Recorder
-from porousmedialab import _ros3_numba, reaction_backend, reaction_ir, reaction_lowering, rosenbrock
+from porousmedialab import _implicit_ph, _ros3_numba, reaction_backend, reaction_ir, reaction_lowering, rosenbrock
 from tests.test_reaction_lowering import _kernel_scope, model_program, workload
 from tests.test_relu_kink import _s1_batch
 
@@ -802,8 +802,9 @@ def test_k17_compiled_template_and_constants():
     constants.body = [node for node in constants.body if isinstance(node, ast.Assign)]
     scope = {'_GAMMA': rosenbrock._GAMMA}
     exec(compile(constants, '<crossing-constants>', 'exec'), scope)
-    for name in ('LIMIT', 'MIN_FACTOR', 'MAX_FACTOR', 'TAKEOVER', 'END'):
-        constant = f'_CROSSING_{name}'
+    for constant in ('_CROSSING_LIMIT', '_CROSSING_MIN_FACTOR', '_CROSSING_MAX_FACTOR', '_CROSSING_TAKEOVER',
+                     '_CROSSING_END', '_LATE_START_MIN_FACTOR', '_LATE_START_MAX_FACTOR',
+                     '_LATE_START_SEEN'):
         assert scope[constant] == getattr(rosenbrock, constant)
 
 
@@ -823,6 +824,9 @@ def test_n1_n2_n3_inactive_rates_preserve_sat(backend, rate):
         model.add_species('X', 13.0)
         model.rates['Q'] = '1e308 * sin(X)'
         model.dcdt['X'] = 'where(X > 20, Q, -100)'
+        # The check for late starts evaluates the end of one step.
+        reference_stats = replace(reference_stats, **{name: getattr(reference_stats, name) + 1 for name in (
+            'rhs_calls', 'rhs_node_evals', 'jac_calls', 'jac_node_evals')})
     else:
         model.add_species('Z', 0.0, negative_policy='allow')
         model.rates['Rz'] = 'sqrt(Z) * (0.1 - Ca)'
@@ -1284,3 +1288,299 @@ def test_n2_idle_unfed_overflow_needs_one_attempt(backend, max_substeps):
     y, stats = _solve(model, ('X',))
     assert y[0, 0] == pytest.approx(1.0, rel=0, abs=ATOL)
     assert stats.node_attempts == 1
+
+
+
+
+# A rate that starts late: off at the start of a step and in its stages, on at the end.
+
+def _late(backend, *, hand=False, k=1e9, b=0.45, **options):
+    # B rises by v = 1 and reaches K at t = K - b.
+    rate = 'k * where(B > K, B - K, 0)' if hand else 'k * (B - K)'
+    return _batch(backend, {'B': b}, {'S': rate}, {'B': 'v - S'}, {'k': k, 'K': 0.5, 'v': 1.0}, tend=0.1,
+                  non_negative_rates=not hand, **options)
+
+
+def _two_thresholds(backend, *, excess=1e-5, b=0.45, k=1e9, u=0.1, **options):
+    # A stops its rate early in the step, B starts its rate late.
+    return _batch(backend, {'A': 0.5 + excess, 'B': b}, {'R': 'k * (A - K)', 'S': 'k * (B - K)'},
+                  {'A': '-u - R', 'B': 'v - S'}, {'k': k, 'K': 0.5, 'u': u, 'v': 1.0}, tend=0.1, **options)
+
+
+@pytest.mark.parametrize('hand', [False, True], ids=['automatic', 'hand-written'])
+@pytest.mark.parametrize('k', [10.0, 1e4, 1e9])
+@pytest.mark.parametrize('b', [0.41, 0.45, 0.455])
+def test_l1_rate_that_starts_late_is_not_missed(backend, hand, k, b):
+    y, _ = _solve(_late(backend, hand=hand, k=k, b=b), ('B',))
+    _accurate(y, [0.5 - expm1(-k * (0.1 - (0.5 - b))) / k])
+
+
+@pytest.mark.parametrize('start', [0.0, 0.2])
+@pytest.mark.parametrize('argument, order', [('A * B', 1), ('A * B / K', 0)], ids=['product', 'ratio'])
+def test_l2_late_start_with_a_curved_argument(backend, start, argument, order):
+    # With A = B = 0 the argument has no slope at the start of the step. Saturation is reached at 60 % of the step.
+    threshold = 'K' if order else '1'
+    model = _batch(backend, {'A': start, 'B': start, 'M': 0.0}, {'R': f'k * ({argument} - {threshold})'},
+                   {'A': 'u - R', 'B': 'u - R', 'M': 'R'}, {'k': 1e10, 'K': (start + 0.06) ** 2, 'u': 1.0}, tend=0.1)
+    y, _ = _solve(model, ('A', 'B', 'M'))
+    _accurate(y, [start + 0.06, start + 0.06, 0.04])
+
+
+@pytest.mark.parametrize('distance', [-1e-6, 1e-6])
+def test_l3_rate_that_is_barely_on_in_the_second_stage(backend, distance):
+    # The second stage of a constant supply is at gamma * h. A rate that starts just before it is almost zero there.
+    start = 0.5 - rosenbrock._GAMMA * 0.1 * (1 - distance)
+    model = _batch(backend, {'B': start}, {'S': 'k * (B - K)'}, {'B': 'v - S'}, {'k': 100.0, 'K': 0.5, 'v': 1.0},
+                   tend=0.1)
+    y, _ = _solve(model, ('B',))
+    _accurate(y, [0.5 - expm1(-100.0 * (0.1 - (0.5 - start))) / 100.0])
+
+
+def test_l4_late_starts_in_some_cells(backend):
+    # Off for the whole step, two late starts, and on from the beginning.
+    b = np.array([0.3, 0.45, 0.41, 0.6])
+    y, _ = _solve(_late(backend, b=b, N=len(b)), ('B',))
+    _accurate(y.T, [0.4, 0.5, 0.5, 0.5])
+    _bitwise(y, np.hstack([_solve(_late(backend, b=value), ('B',))[0] for value in b]))
+
+
+def test_l4_rejected_cell_does_not_evaluate_its_trial_clamp(monkeypatch):
+    # The first full trial of the cell with k = 2 makes the exponent negative.
+    k, probed = np.array([0.0, 2.0]), []
+    original = reaction_ir.ReactionProgram.rhs_clamps
+    monkeypatch.setattr(reaction_ir.ReactionProgram, 'rhs_clamps',
+                        lambda self, y, *args: (probed.append(y[0].min()), original(self, y, *args))[1])
+    model = _batch('numpy', {'X': 1.0}, {'R': '(X - 2) * 10**where(X < 0.12, -1, 0)'},
+                   {'X': '-k * X - R'}, {'k': k}, N=2, tend=1.0, dt=1.0)
+    y, stats = _solve(model, ('X',))
+    _accurate(y.T, np.exp(-k))
+    assert stats.node_rejected > 0
+    assert min(probed) > 0.12
+
+
+@pytest.mark.parametrize('case', ['batch', 'column'])
+def test_l4_invalid_trial_clamp_does_not_stop_the_solve(case):
+    # The first reaction endpoint crosses the power's domain boundary. The column transports X before the next call.
+    first_step = 0.7406853706495286  # ROS3 with the 4.35.2 crossing check
+    if case == 'batch':
+        model = Batch(1.0, 1.0, ode_method='batched_stiff', reaction_backend='numpy')
+        model.add_species('X', 1.0)
+        expected = [[1.0, first_step]]
+    else:
+        model = Column(2.0, 1.0, 2.0, 1.0, ode_method='batched_stiff', reaction_backend='numpy')
+        model.add_species(1.0, 'X', 10.0, 1.0, 1.0, 'constant', 1.0, 'constant')
+        expected = [[1.0, 1.0, 1.0], [1.0, first_step, 0.8978340043947732], [1.0, 1.0, 1.0]]
+    model.rates['R'] = '(X - 2) * 10**where(X < 0.74075, -1, 0)'
+    model.dcdt['X'] = '-0.3 * X - R'
+    _solve(model, ('X',))
+    np.testing.assert_allclose(model.species['X']['concentration'], expected, rtol=0.0, atol=1e-14)
+
+
+@pytest.mark.parametrize('order', [[0, 1], [1, 0]])
+@pytest.mark.parametrize('case', ['clamp', 'other rate'])
+def test_l4_invalid_trial_does_not_hide_a_late_start_in_another_cell(case, order):
+    # In one cell the trial leaves the domain of a power. S starts late in the other one.
+    if case == 'clamp':
+        constants = {'drive': np.array([0.0, 1.0])[order], 'k': np.array([0.3, 0.0])[order]}
+        model = _batch('numpy', {'X': 1.0, 'Q': 1.0},
+                       {'R': '(X - 2) * 10**where(X < 0.74075, -1, 0)', 'S': '100 * (X - 1.75)'},
+                       {'X': 'drive - k * X - R', 'Q': 'S'}, constants, N=2, tend=1.0, dt=1.0, rtol=1e-3, atol=1e-6)
+    else:
+        model = _batch('numpy', {'X': 1.0, 'Q': 1.0}, {'S': '100 * (X - 1.75)'},
+                       {'X': '1', 'Q': 'S * 10**where(X > L, -1, 0)'}, {'L': np.array([1.9, 3.0])[order]},
+                       N=2, tend=1.0, dt=1.0)
+    y, _ = _solve(model, ('Q',))
+    assert y[0, order.index(1)] == pytest.approx(4.125, rel=1e-3)
+
+
+def test_l5_start_that_moves_less_than_one_unit_adds_no_attempts(monkeypatch, backend):
+    def build():
+        return _late(backend, k=1e-5)
+    y, stats = _solve(build(), ('B',))
+    off, off_stats = _off(monkeypatch, build, ('B',))
+    _bitwise(y, off)
+    assert _attempts(stats) == _attempts(off_stats)
+    # The check evaluates the end of the step once, and the counters show it.
+    assert (stats.rhs_node_evals, stats.jac_node_evals) == (3, 2)
+
+
+def _limit_retries(monkeypatch, limit):
+    monkeypatch.setattr(rosenbrock, '_CROSSING_LIMIT', limit)
+    monkeypatch.setattr(_ros3_numba, 'CROSSING_SOURCE',
+                        _ros3_numba.CROSSING_SOURCE.replace('_CROSSING_LIMIT = 24', f'_CROSSING_LIMIT = {limit}'))
+
+
+@pytest.mark.parametrize('limit', [0, 1])
+def test_l6_late_starts_have_their_own_budget(monkeypatch, backend, limit):
+    _limit_retries(monkeypatch, limit)
+    y, _ = _solve(_late(backend), ('B',), unresolved=1 - limit)
+    assert y[0, 0] == pytest.approx(0.5 if limit else 0.55, abs=1e-6)
+    if limit == 0:
+        # One rate stops and one starts in the same step. The step counts once.
+        model = _batch(backend, {'A': 0.57, 'B': 0.45}, {'R': 'j * (A - K)', 'S': 'k * (B - K)'},
+                       {'A': '-v - R', 'B': 'v - S'}, {'j': 0.1, 'k': 10.0, 'K': 0.5, 'v': 1.0}, tend=0.1)
+        _, stats = _solve(model, ('A', 'B'), unresolved=1)
+        assert stats.node_attempts == 1
+        return
+    # The stop of A uses the only retry for stops. The start of B still has its own.
+    y, _ = _solve(_two_thresholds(backend, excess=1e-6, b=0.42, k=1e8, u=3.0), ('A', 'B'), unresolved=1)
+    assert y[1, 0] == pytest.approx(0.5, abs=1e-6)
+    # Two late starts in one step. The retry ends at the first one, and the solver then sees the second one.
+    model = _batch(backend, {'A': 0.455, 'B': 0.42}, {'R': 'k * (A - K)', 'S': 'k * (B - K)'},
+                   {'A': 'v - R', 'B': 'v - S'}, {'k': 100.0, 'K': 0.5, 'v': 1.0}, tend=0.1)
+    y, _ = _solve(model, ('A', 'B'))
+    _accurate(y, [0.5 - expm1(-100.0 * (b - 0.4)) / 100.0 for b in (0.455, 0.42)])
+
+
+@pytest.mark.parametrize('case', ['vansjo', 'sediment', 'implicit-ph', 'hand-written'])
+def test_l7_clamp_arguments_match_the_full_evaluation(case):
+    model = {'implicit-ph': lambda: _implicit('numpy'), 'hand-written': lambda: _late('numpy', hand=True)}.get(
+        case, lambda: workload(case))()
+    program, constants = model_program(model), model._reaction_constants()
+    y = np.random.default_rng(9).lognormal(-2, 3, (len(program.ir.dcdt), 40))
+    if case == 'implicit-ph':
+        y[list(model.species).index('DIC'), 0] = np.nan
+    constants = {name: np.resize(value, 40) if np.ndim(value) else value for name, value in constants.items()}
+    nodes = np.arange(40)
+    with np.errstate(all='ignore'):
+        expected = program.rhs_jac_crossings(y, constants, nodes)[2]
+        assert_array_equal(program.rhs_clamps(y, constants, nodes), expected)
+        if case == 'implicit-ph':
+            assert np.isnan(expected[:, 0]).all()
+            return
+        lowering = reaction_lowering.lower(program)
+        p, pg = lowering.params(constants, 40)
+        actual = np.empty_like(expected)
+        _kernel_scope(lowering)['_rhs_clamps'](y, p, pg, actual)
+    np.testing.assert_allclose(actual, expected, rtol=1e-13, equal_nan=True)
+
+
+def test_l7_ph_independent_clamp_skips_the_ph_solve(monkeypatch, backend):
+    model = _implicit(backend)
+    model.rates['Rp'] = 'k * (Ca - K)'
+    program, constants = model_program(model), model._reaction_constants()
+    y = np.array([[1.0, 1.0], [1.0, 2.0], [0.8, 1.4], [0.0, 0.0], [1.2, 1.2], [8.0, 8.0]])
+    nodes = np.arange(y.shape[1])
+    expected = program.rhs_jac_crossings(y, constants, nodes)[2]
+    assert expected.shape == (1, 2)
+    assert np.isfinite(expected).all()
+
+    if backend == 'numpy':
+        def unexpected(*args):
+            pytest.fail('A pH-independent clamp tried to solve pH')
+
+        monkeypatch.setattr(_implicit_ph, 'roots', unexpected)
+        actual = program.rhs_clamps(y, constants, nodes)
+    else:
+        lowered = reaction_lowering.lower(program)
+        p, pg = lowered.params(constants, len(nodes))
+        source = _ros3_numba.SOURCE + '\n' + lowered.source.replace('def _rhs', '@jit\ndef _rhs')
+        name = '_test_ros3_ph_independent_clamp'
+        native = reaction_backend._module(reaction_backend._import_numba(), name, source, None, {})
+        try:
+            actual = np.empty_like(expected)
+            for node in nodes:
+                native._rhs_clamps(y[:, node], p[:, node], pg[:, node], actual[:, node])
+            assert not native._ph_root.signatures
+        finally:
+            sys.modules.pop(name)
+    assert_array_equal(actual, expected)
+
+
+def test_l8_partner_of_a_rate_that_stopped_costs_no_steps(backend):
+    # Dissolution takes over at the threshold where precipitation stops. Without the late-start check the run
+    # needs 232 attempts. A check without the tolerance of its inputs needs about 460.
+    y, stats = _solve(_pair(backend, 1e9), ('Mn', 'C', 'M'))
+    _accurate(y, PAIR_REFERENCE[1e9])
+    assert stats.node_attempts <= 255
+
+
+def test_l9_partner_that_the_second_stage_has_seen_costs_no_steps(backend):
+    # The curved argument puts dissolution beyond the tolerance of its inputs at the end of the step, but the
+    # second stage has already seen it. Retries at the threshold end at the attempt limit here.
+    saturation = 'Fe ** 3 * P ** 2 / K'
+    model = _batch(backend, {'Fe': 0.5, 'P': 0.02, 'M': 0.05, 'X': 0.5},
+                   {'Rp': f'k * ({saturation} - 1)', 'Rd': f'k * M * (1 - {saturation})',
+                    'Rs': 'Fe / (Fe + 1e-6)', 'Rx': '5 * X'},
+                   {'Fe': '-3 * Rp + 3 * Rd - Rs + Rx', 'P': '-2 * Rp + 2 * Rd', 'M': 'Rp - Rd', 'X': '-Rx'},
+                   {'k': 1e6, 'K': 6e-4}, tend=0.1, rtol=1e-5, atol=1e-8)
+    y, stats = _solve(model, ('Fe', 'P', 'M'))
+    # Reference from Radau with rtol=1e-11 and atol=1e-13.
+    np.testing.assert_allclose(y[:, 0], [0.63871406186254, 0.04798615076107, 0.03600692461946],
+                               rtol=1e-5, atol=1e-8)
+    assert stats.node_attempts <= 165
+
+
+def test_l10_rate_with_a_factor_that_falls_during_the_step(backend):
+    # With the slopes from the start of the step, the tolerance of A would hide the start.
+    model = _batch(backend, {'A': 0.44, 'V': 1.0, 'M': 0.0}, {'R': 'k * V ** 6 * (A - K)'},
+                   {'A': 'v - R', 'V': '-w', 'M': 'R'}, {'k': 1e11, 'K': 0.5, 'v': 1.0, 'w': 9.0}, tend=0.1)
+    y, _ = _solve(model, ('A', 'M'))
+    speed = 1e11 * 0.1 ** 6  # at the end, where V = 0.1
+    excess = (1.0 - 6 * 9.0 / (0.1 * speed)) / speed
+    _accurate(y, [0.5 + excess, 0.04 - excess])
+
+
+@pytest.mark.parametrize('rate, change', [('k * where(X > K, X - K, 0)', 'X * R'),
+                                          ('where(O < 0.4, k * where(X > K, X - K, 0), 0)', 'R')],
+                         ids=['factor', 'redox-switch'])
+def test_l16_rate_without_a_feed_at_the_start_of_the_step(backend, rate, change):
+    model = _batch(backend, {'X': 0.0, 'O': 1.0, 'Q': 1.0}, {'R': rate}, {'X': 'u', 'O': '-u', 'Q': change},
+                   {'k': 10.0, 'K': 0.7, 'u': 1.0}, tend=1.0, dt=1.0)
+    y, _ = _solve(model, ('Q',))
+    _accurate(y, [1.0 + 10.0 * ((1 - 0.7 ** 3) / 3 - 0.7 * (1 - 0.7 ** 2) / 2) if change == 'X * R' else 1.45])
+
+
+@pytest.mark.parametrize('k', [1.0, 100.0])
+def test_l11_start_at_the_beginning_of_the_step_costs_nothing(backend, k):
+    # One rate stops and its opposite starts at t = 0. The second stage has seen both, and the net rate is linear.
+    model = _batch(backend, {'X': 0.5, 'Q': 1.0},
+                   {'R': 'k * where(X >= K, X - K, 0)', 'P': 'k * where(X < K, K - X, 0)'},
+                   {'X': 'v', 'Q': 'R - P'}, {'k': k, 'K': 0.5, 'v': 1.0}, tend=1.0, dt=1.0, non_negative_rates=False)
+    y, stats = _solve(model, ('Q',))
+    _accurate(y, [1.0 + k / 2])
+    assert stats.node_attempts == 1
+
+
+def test_l11_late_start_from_exactly_zero_clamp_argument(backend):
+    # The argument starts at zero, becomes negative, and switches on when X reaches K.
+    threshold = 0.7
+    model = _batch(backend, {'X': 0.0, 'Q': 1.0}, {'R': 'k * X * (X - K)'}, {'X': 'u', 'Q': 'R'},
+                   {'k': 10.0, 'K': threshold, 'u': 1.0}, tend=1.0, dt=1.0)
+    y, _ = _solve(model, ('Q',))
+    _accurate(y, [1.0 + 10.0 * ((1 - threshold ** 3) / 3 - threshold * (1 - threshold ** 2) / 2)])
+
+
+def test_l12_opposite_rate_that_has_stopped_does_not_hide_a_start(backend):
+    # P moves almost nothing. Its curved argument is far below zero at the end of the step, where R has started.
+    model = _batch(backend, {'X': 0.0, 'Q': 1.0},
+                   {'R': '10 * (X - 0.8)', 'P': 'e - 25 * where(X > 0.6, 1, 0) * (X - 0.6) ** 2'},
+                   {'X': 'v', 'Q': 'R - P'}, {'e': 1e-9, 'v': 1.0}, tend=1.0, dt=1.0)
+    y, _ = _solve(model, ('Q',))
+    _accurate(y, [1.2])
+
+
+def test_l13_first_precipitation_beside_a_dissolution_rate(backend):
+    model = _batch(backend, {'A': 0.4, 'M': 0.0}, {'Rp': 'k * (A / K - 1)', 'Rd': 'k * M * (1 - A / K)'},
+                   {'A': 'u - Rp + Rd', 'M': 'Rp - Rd'}, {'k': 1e8, 'K': 0.46, 'u': 1.0}, tend=0.1)
+    y, _ = _solve(model, ('A', 'M'))
+    _accurate(y, [0.46, 0.04])
+
+
+def test_l14_first_mineral_with_a_reciprocal_saturation(backend):
+    # Without iron and sulfide the argument is about -1e32, so the part of the step before the start rounds to 1.
+    model = _batch(backend, {'Fe': 0.0, 'S': 0.0, 'M': 0.0}, {'R': 'k * (1 - K / (Fe * S))'},
+                   {'Fe': 'u - R', 'S': 'u - R', 'M': 'R'}, {'k': 1e8, 'K': 0.49, 'u': 1.0}, tend=1.0, dt=1.0)
+    y, _ = _solve(model, ('Fe', 'S', 'M'))
+    _accurate(y, [0.7, 0.7, 0.3])
+
+
+def test_l15_second_pass_of_a_call_has_a_new_budget(monkeypatch, backend):
+    # Z of the second cell becomes negative. The call starts again for this cell, and the late start needs its retry.
+    _limit_retries(monkeypatch, 1)
+    model = _batch(backend, {'X': 0.1, 'Q': 1.0, 'Z': np.array([2.0, 0.95])}, {'R': 'X - K'},
+                   {'X': 'u', 'Q': 'R', 'Z': '-u'}, {'K': 0.4, 'u': 1.0}, N=2, tend=1.0, dt=1.0,
+                   ode_max_substeps=16, negative_policy='clip')
+    with pytest.warns(RuntimeWarning, match='solved again'):
+        y, _ = _solve(model, ('Q',))
+    _accurate(y.T, [1.245, 1.245])

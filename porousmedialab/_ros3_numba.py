@@ -338,6 +338,9 @@ _CROSSING_LIMIT = 24
 _CROSSING_MIN_FACTOR = 1e-4
 _CROSSING_MAX_FACTOR = 0.2
 _CROSSING_TAKEOVER = 2.0
+_LATE_START_MIN_FACTOR = 0.2
+_LATE_START_MAX_FACTOR = 0.85
+_LATE_START_SEEN = 0.1
 _CROSSING_END = 1.0 / _GAMMA - 1.0
 
 
@@ -459,6 +462,61 @@ def _crossing_norm(y, h, stages, J, original, lu, b, matrix, pivots, late, rates
                 return worst
             return adjusted if adjusted > _CROSSING_TAKEOVER else 0.0
     return worst
+
+
+@jit
+def _late_start_candidates(y, p, pg, trial, k1, rates, g):
+    # ROS3 evaluates no stage after y + k1, so the trial state can miss a rate that starts later.
+    if (g > 0.0).all():
+        return None
+    _rhs_clamps(trial, p, pg, rates)
+    for r in range(len(g)):
+        if not (g[r] <= 0.0 and rates[r] > 0.0):
+            rates[r] = 0.0
+    if not rates.any():
+        return None
+    end = rates.copy()
+    # The error estimate judges a rate that is substantial in the second stage.
+    _rhs_clamps(y + k1, p, pg, rates)
+    for r in range(len(g)):
+        if not rates[r] <= _LATE_START_SEEN * end[r]:
+            end[r] = 0.0
+    return end if end.any() else None
+
+
+@jit
+def _late_start(y, p, pg, trial, k1, h, matrix, scale, rates, watch, rtol, atol, counters):
+    # Return the part of the step before the first late start, or 1.
+    g, _, feeds = watch
+    end = _late_start_candidates(y, p, pg, trial, k1, rates, g)
+    start = 1.0
+    if end is None:
+        return start
+    G, D = np.empty_like(watch[1]), np.empty_like(feeds)
+    # y is a strided view. trial[::1] has the same type, so Numba compiles this large kernel only once.
+    _rhs_jac_crossings(trial[::1], p, pg, scale, matrix, rates, G, D)
+    counters[0] += 1
+    counters[1] += 1
+    for r in range(len(g)):
+        if end[r] > 0.0:
+            tolerance, moves = 0.0, False
+            for i in range(len(y)):
+                scale[i] = atol[i] + rtol * max(abs(y[i]), abs(trial[i]))
+                tolerance += abs(G[r, i]) * scale[i]
+                moves |= h * abs(D[i, r]) * end[r] > scale[i]
+            # Within the tolerance of its inputs, a rate can be the partner of one that stopped at this threshold.
+            if moves and end[r] > _CROSSING_TAKEOVER * tolerance:
+                part = 1.0 / (1.0 - end[r] / g[r])  # can round to 1
+                start = min(start, _clip(part, _LATE_START_MIN_FACTOR, _LATE_START_MAX_FACTOR))
+    return start
+
+
+@jit
+def _crossing_retry(y, p, pg, h, stages, J, original, lu, b, matrix, pivots, late, rates, watch, rtol, atol, counters):
+    reverse = _crossing_norm(y, h, stages, J, original, lu, b, matrix, pivots, late, rates, watch, rtol, atol, counters)
+    if reverse > 1.0:
+        return 0, _clip(0.9 / reverse, _CROSSING_MIN_FACTOR, _CROSSING_MAX_FACTOR)
+    return 1, _late_start(y, p, pg, stages[4], stages[0], h, matrix, late, rates, watch, rtol, atol, counters)
 """
 
 
@@ -503,18 +561,17 @@ _CROSSING_EDITS = (
     ('    t, h, tries, fresh = 0.0, dt, 0, True\n',
      '    late, rates = np.empty(size), np.empty(_CROSSINGS)\n'
      '    watch = np.empty(_CROSSINGS), np.empty((_CROSSINGS, size)), np.empty((size, _CROSSINGS))\n'
-     '    crossed = 0\n'
+     '    crossed = np.zeros(2, np.int64)  # stops and late starts\n'
      '    t, h, tries, fresh = 0.0, dt, 0, True\n'),
     ('        valid = _attempt(', '        pivots[0] = -1\n        valid = _attempt('),
     ('        tries += 1\n',
      '        if norm <= 1.0:\n'
-     '            reverse = _crossing_norm(y, step, stages, jacobian, original, sparse_lu, b, matrix, pivots,\n'
-     '                                     late, rates, watch, rtol, atol, counters)\n'
-     '            if reverse > 1.0:\n'
-     '                shrink = _clip(0.9 / reverse, _CROSSING_MIN_FACTOR, _CROSSING_MAX_FACTOR)\n'
-     '                if crossed < _CROSSING_LIMIT and t + step * shrink > t:\n'
-     '                    norm, factor = reverse, shrink\n'
-     '                    crossed += 1\n'
+     '            kind, shrink = _crossing_retry(y, p, pg, step, stages, jacobian, original, sparse_lu, b, matrix,\n'
+     '                                           pivots, late, rates, watch, rtol, atol, counters)\n'
+     '            if shrink < 1.0:\n'
+     '                if crossed[kind] < _CROSSING_LIMIT and t + step * shrink > t:\n'
+     '                    norm, factor = 2.0, shrink\n'
+     '                    crossed[kind] += 1\n'
      '                else:\n'
      '                    counters[7] += 1\n'
      '        tries += 1\n'),
