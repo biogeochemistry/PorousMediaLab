@@ -7,6 +7,7 @@ zero without the species, as ``K + C``, read ``max(y, 1e-75)``.
 Singular positions (log/log10/sqrt arguments, other divisors, other power bases,
 other calls) read ``max(y, 1e-16)``. If a species has one, its comparisons and
 divisors read 1e-16 too, and a 'clip' species reads 1e-16 in the whole model.
+Species that a comparison weighs against each other or adds, as ``A > B`` or ``A + B > K``, get the same decision.
 """
 
 import ast
@@ -20,7 +21,7 @@ import numpy as np
 _ZERO_FLOOR = True
 _GUARD = 1e-15  # the largest number that counts as a guard against a division by zero
 _REGULAR_CALLS = frozenset(('exp', 'sin', 'cos', 'tan', 'abs'))
-# The only functions that the search for guards evaluates.
+# The functions that need no np prefix.
 _MATH = {name: getattr(np, name) for name in (*_REGULAR_CALLS, 'absolute', 'log', 'log10', 'sqrt', 'where')}
 _UNSAFE_NODES = (
     ast.Lambda, ast.NamedExpr, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Starred,
@@ -79,8 +80,8 @@ class _Reads:
         self.species, self.functions = species, _parse(functions)
         self.definitions = {**_parse(rates), **self.functions}
         # One visit for each part of an expression, or the work doubles with every nested function.
-        self.names, self.number, self.vanishing, self.signs, self.singular = map(
-            functools.cache, (self.names, self.number, self.vanishing, self.signs, self.singular))
+        for name in ('names', 'number', 'vanishing', 'signs', 'weighs', 'singular'):
+            setattr(self, name, functools.cache(getattr(self, name)))
 
     def names(self, node):
         return frozenset().union(*(
@@ -88,12 +89,12 @@ class _Reads:
             for item in ast.walk(node) if isinstance(item, ast.Name)))
 
     def number(self, node):
-        """Return the value of a number such as 1e-20, sqrt(1e-40) or a function of numbers, or None for the rest."""
+        """Return the value of a number such as 1e-20, np.finfo(float).tiny or a function of numbers, or None."""
         names = {item.id for item in ast.walk(node) if isinstance(item, ast.Name)} - {'np', *_MATH}
         attributes = {item.attr for item in ast.walk(node) if isinstance(item, ast.Attribute)}
         try:
-            values = {name: self.number(self.functions[name]) for name in names}
-            if attributes - _MATH.keys() or any(value is None for value in values.values()):
+            values = {name: self.number(self.definitions[name]) for name in names}
+            if 'random' in attributes or any(value is None for value in values.values()):
                 return None
             with np.errstate(all='ignore'):
                 value = eval(ast.unparse(node), {'__builtins__': {}, 'np': np, **_MATH}, values)
@@ -143,9 +144,18 @@ class _Reads:
             return self.signs(node.args[1]) | self.signs(node.args[2])
         return frozenset(() if getattr(node, 'value', None) == 0 else (1,))
 
+    def weighs(self, node):
+        """Return whether ``node`` weighs species against each other, as ``A > B`` or ``A + w * B``, not ``A * B``."""
+        if isinstance(node, ast.Name):
+            return node.id in self.definitions and self.weighs(self.definitions[node.id])
+        mixed = sum(bool(self.names(part)) for part in ast.iter_child_nodes(node)) > 1
+        if isinstance(getattr(node, 'op', None), ast.Mult):
+            mixed = mixed and bool(self.singular(node))  # A * (1 / B) is A / B
+        return mixed or any(map(self.weighs, ast.iter_child_nodes(node)))
+
     def singular(self, node):
         if isinstance(node, ast.Name):
-            return self.singular(self.functions[node.id]) if node.id in self.functions else frozenset()
+            return self.singular(self.definitions[node.id]) if node.id in self.definitions else frozenset()
         found, op = frozenset().union(*map(self.singular, ast.iter_child_nodes(node))), getattr(node, 'op', None)
         if isinstance(op, ast.Div):
             return found | self.vanishing(node.right) & self.species
@@ -167,7 +177,14 @@ def singular_species(species, functions, rates, dcdt):
     """Return the ``species`` with a singular position in ``rates`` or ``dcdt``, or all if a term is unclear."""
     try:
         reads = _Reads(species, dict(functions), dict(rates))
-        return frozenset().union(*map(reads.singular, [*_parse(dict(rates)).values(), *_parse(dict(dcdt)).values()]))
+        terms = [*_parse(dict(rates)).values(), *_parse(dict(dcdt)).values()]
+        singular = frozenset().union(*map(reads.singular, terms))
+        # Two absent species are equal only if both read the same value.
+        weighed = [reads.names(node) for tree in (*terms, *reads.functions.values()) for node in ast.walk(tree)
+                   if isinstance(node, ast.Compare) and reads.weighs(node)]
+        for _ in weighed:  # A > B and B > C link three species
+            singular = singular.union(*(group for group in weighed if group & singular))
+        return singular
     except (SyntaxError, ValueError, RecursionError):
         return species
 
