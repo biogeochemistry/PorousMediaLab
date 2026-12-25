@@ -140,7 +140,7 @@ def test_supply_passes_a_saturated_uptake(solver, rate, expected, clamped):
 
 # Two pools share one demand, both run out, and one has a weak supply. Every solver finishes, as on 4.34.1.
 @pytest.mark.parametrize('solver', METHODS)
-@pytest.mark.parametrize('guard', ('', ' + 1e-20'))
+@pytest.mark.parametrize('guard', ('', ' + 1e-20', ' + np.power(10.0, -20)', ' + np.finfo(np.float64).tiny'))
 def test_pools_that_share_a_demand_run_out(solver, guard):
     model = _batch(solver, {'A': 0.05, 'B': 0.1}, f'A / (A + B{guard})', {'A': 'supply - R', 'B': '-Q'},
                    {'supply': 0.05}, tend=0.3)
@@ -217,7 +217,16 @@ def test_fast_sink_of_a_fed_species_creates_no_product(solver, constant):
     ('heaviside(A, 0)', 'A'), ('B * f', 'A'), ('B / g', 'AB'), ('where(f > 0, B, 0)', 'A'),
     ('where(A > sqrt(1e-40), 1, 0)', 'A'), ('A / (A + 2 * root)', 'A'), ('where(A > 2 * root, 1, 0)', 'A'),
     ('A / (A + np.exp(-50))', 'A'), ('A / (A + sqrt(1e-4))', ''), ('where(A > exp(-1), 1, 0)', ''),
-    ('A / (A + np.nextafter(0, 1))', ''),  # only the functions that rates share are evaluated
+    ('A / (A + np.power(10.0, -20))', 'A'), ('A / (A + np.finfo(np.float64).tiny)', 'A'), ('A / (A + np.pi)', ''),
+    ('A / (A + np.power(10.0, -6))', ''), ('A / (A + np.random.random())', 'AB'),  # not evaluated
+    # Species that a comparison weighs against each other share the decision.
+    ('log(A) * where(A > B, 1, 0)', 'AB'), ('log(A) * where(K + B >= f, 1, 0)', 'AB'),
+    ('log(A) * where(A - B > K, 1, 0)', 'AB'), ('log(A) * where(d > 0, 1, 0)', 'AB'),
+    ('log(B) * where(A / B > K, 1, 0)', 'AB'), ('log(A) * where(A * B / K > 1, 1, 0)', 'A'),
+    ('log(A) * where(A + K * B > 0, 1, 0)', 'AB'), ('log(A) * where(-B + A > 0, 1, 0)', 'AB'),
+    ('where(A * (1 / B) > K, 1, 0)', 'AB'), ('where(A * B**-1 > K, 1, 0)', 'AB'),
+    ('log(A) * where(A * B / K - 1 > 0, 1, 0)', 'A'),
+    ('log(A) * where(B - K > 0, A, 0)', 'A'), ('log(A) * (A - B)', 'A'),
     # A function of a species or a constant is not a number, also inside a comparison or a power.
     ('B / (1 - (alias < 5) + B)', 'AB'), ('B / (1 - alias**0 + B)', 'AB'),
     ('where(A > 1e-20 * (named != 0), 1, 0)', ''), ('where(A > 1e-20 * named**0, 1, 0)', ''),
@@ -227,10 +236,20 @@ def test_fast_sink_of_a_fed_species_creates_no_product(solver, constant):
 def test_singular_positions(rate, singular):
     functions = (('f', 'log(A)'), ('g', 'A * B'), ('tiny', '10**(-20)'), ('small', 'tiny'), ('root', 'sqrt(1e-40)'),
                  ('alias', 'A'), ('named', 'K'), ('big', 'abs(10**18 + 1)'),
-                 ('undefined', 'exp(1) % sqrt(0)'))
+                 ('undefined', 'exp(1) % sqrt(0)'), ('d', 'A - B'))
     found = _argument_floor.singular_species(frozenset('AB'), functions, (('R', rate),), (('A', '-R'),))
     assert found == frozenset(singular)
     assert _argument_floor.singular_species(frozenset('AB'), (*functions, ('h', rate)), (), (('A', 'h'),)) == found
+
+
+# A rate that another rate uses counts like a function.
+@pytest.mark.parametrize('rate, named, singular', [
+    ('where(A * f > K, 1, 0)', '1 / B', 'AB'), ('where(A > f, 1, 0)', '1e-20', 'A')])
+def test_singular_positions_in_a_named_rate(rate, named, singular):
+    f, r = ('f', named), ('R', rate)
+    for functions, rates in (((f,), (r,)), ((), (f, r))):
+        found = _argument_floor.singular_species(frozenset('AB'), functions, rates, (('A', '-R'),))
+        assert found == frozenset(singular)
 
 
 # One logarithm anywhere in the model: the rate, the store and the count of a 'clip' species stay as on 4.34.1.
@@ -282,6 +301,18 @@ def test_absent_pools_with_different_policies_have_the_same_weight(solver, rate)
     model = _batch(solver, {'A': 0.0, 'B': 0.0, 'X': 1.0}, rate, {'X': '-R'}, {})
     model.species['A'].negative_policy = 'raise'
     assert_allclose(_end(model)['X'], 0.5, rtol=1e-12)
+
+
+# A, B and C are absent, so none is larger, although only A has a guard. The last rate links all three.
+@pytest.mark.parametrize('solver', METHODS)
+@pytest.mark.parametrize('policy', ('clip', 'raise'))
+@pytest.mark.parametrize('rate', ('where(A > B, X, 0)', 'where(A <= B, 0, X)', 'where(A - B > 0, X, 0)',
+                                  'where(A + w * B > 0, X, 0)', 'where(A < B, 0, where(B > C, X, 0))'))
+def test_absent_species_compare_as_equal(solver, policy, rate):
+    model = _batch(solver, {'A': 0.0, 'B': 0.0, 'C': 0.0, 'X': 1.0}, rate, {'A': '-Q', 'X': '-R'}, {'w': -1.0},
+                   policy=policy)
+    model.rates['Q'] = 'A / (A + 1e-20)'
+    assert _end(model)['X'] == 1.0
 
 
 # reconstruct_rates() finds the singular position in dcdt too, and reports the rate that was integrated.
