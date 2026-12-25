@@ -215,9 +215,16 @@ def test_fast_sink_of_a_fed_species_creates_no_product(solver, constant):
     ('1 / ((2 + 2 * B) / 2)', ''), ('1 / (A * B / 2)', 'AB'), ('where(A > tiny, 1, 0)', 'A'),
     ('A / (A + 2.220446049250313e-16)', 'A'), ('A / (A + 1e-14)', ''), ('where(A > 1e-14, 1, 0)', ''),
     ('heaviside(A, 0)', 'A'), ('B * f', 'A'), ('B / g', 'AB'), ('where(f > 0, B, 0)', 'A'),
+    ('where(A > sqrt(1e-40), 1, 0)', 'A'), ('A / (A + 2 * root)', 'A'), ('where(A > 2 * root, 1, 0)', 'A'),
+    ('A / (A + np.exp(-50))', 'A'), ('A / (A + sqrt(1e-4))', ''), ('where(A > exp(-1), 1, 0)', ''),
+    ('A / (A + np.nextafter(0, 1))', ''),  # only the functions that rates share are evaluated
+    # A function of a species or a constant is not a number, also inside a comparison or a power.
+    ('B / (1 - (alias < 5) + B)', 'AB'), ('B / (1 - alias**0 + B)', 'AB'),
+    ('where(A > 1e-20 * (named != 0), 1, 0)', ''), ('where(A > 1e-20 * named**0, 1, 0)', ''),
 ])
 def test_singular_positions(rate, singular):
-    functions = (('f', 'log(A)'), ('g', 'A * B'), ('tiny', '10**(-20)'), ('small', 'tiny'))
+    functions = (('f', 'log(A)'), ('g', 'A * B'), ('tiny', '10**(-20)'), ('small', 'tiny'), ('root', 'sqrt(1e-40)'),
+                 ('alias', 'A'), ('named', 'K'))
     found = _argument_floor.singular_species(frozenset('AB'), functions, (('R', rate),), (('A', '-R'),))
     assert found == frozenset(singular)
     assert _argument_floor.singular_species(frozenset('AB'), (*functions, ('h', rate)), (), (('A', 'h'),)) == found
@@ -449,6 +456,18 @@ def test_repeat_that_overdraws_a_species_raises_the_first_error(solver):
                    {'A': '-R', 'B': '-R', 'M': 'R'}, {'k': 5e-5, 'Ksp': 1e-5, 'n': 1.0}, non_negative_rates=False)
     with pytest.raises(desolver.ODESolverError, match='LSODA|evaluations'):
         model.solve(verbose=False)
+
+
+# A species can start below 0 after transport. The repeat may not take it further down.
+@pytest.mark.parametrize('start', (0.0, -0.5))
+def test_repeat_does_not_take_a_species_further_below_zero(start):
+    def repeat(slope):
+        return model._repeat_with_bdf(lambda t, y: np.full_like(y, slope), np.array([start]), error)
+
+    model, error = _batch(METHODS[2], {'A': 0.0}, '0', {'A': 'R'}, {}), desolver.ODESolverError('LSODA fails')
+    assert_allclose(repeat(0.1), start + 0.01, rtol=1e-9)
+    with pytest.raises(desolver.ODESolverError, match='LSODA fails'):
+        repeat(-0.1)
 
 
 # A valid pH can be below 0. It is not a species that runs out.

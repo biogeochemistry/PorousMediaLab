@@ -20,6 +20,8 @@ import numpy as np
 _ZERO_FLOOR = True
 _GUARD = 1e-15  # the largest number that counts as a guard against a division by zero
 _REGULAR_CALLS = frozenset(('exp', 'sin', 'cos', 'tan', 'abs'))
+# The only functions that the search for guards evaluates.
+_MATH = {name: getattr(np, name) for name in (*_REGULAR_CALLS, 'absolute', 'log', 'log10', 'sqrt', 'where')}
 _UNSAFE_NODES = (
     ast.Lambda, ast.NamedExpr, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Starred,
 )
@@ -86,13 +88,15 @@ class _Reads:
             for item in ast.walk(node) if isinstance(item, ast.Name)))
 
     def number(self, node):
-        """Return the value of a number such as 1e-20, 10**(-20) or a function of numbers, or nan for the rest."""
-        if any(isinstance(item, (ast.Call, ast.Attribute)) for item in ast.walk(node)):
-            return math.nan
-        names = {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}
+        """Return the value of a number such as 1e-20, sqrt(1e-40) or a function of numbers, or nan for the rest."""
+        names = {item.id for item in ast.walk(node) if isinstance(item, ast.Name)} - {'np', *_MATH}
+        attributes = {item.attr for item in ast.walk(node) if isinstance(item, ast.Attribute)}
         try:
             values = {name: self.number(self.functions[name]) for name in names}
-            return float(eval(ast.unparse(node), {'__builtins__': {}}, values))
+            if attributes - _MATH.keys() or any(map(math.isnan, values.values())):  # nan < 5 would be a number
+                return math.nan
+            with np.errstate(all='ignore'):
+                return float(eval(ast.unparse(node), {'__builtins__': {}, 'np': np, **_MATH}, values))
         except Exception:  # not a number
             return math.nan
 

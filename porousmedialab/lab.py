@@ -3136,7 +3136,7 @@ class Lab:
     def _repeat_with_bdf(self, dydt, initial, error):
         """Solve a step that LSODA could not finish, as next to a used-up species. This needs a small atol.
 
-        Raise the error of LSODA if BDF fails too, for any numerical reason, or if a 'clip' species ends below -atol because its rate goes on.
+        Raise the error of LSODA if BDF fails too, for any numerical reason, or if the rate drives a 'clip' species below 0.
         """
         cells, atol = initial.size // len(self.species), self._scipy_atol(1)
         floors = self._stored_floors(self.species, self._negative_policies())[:, 0]
