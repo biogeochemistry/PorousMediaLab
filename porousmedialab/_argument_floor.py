@@ -88,24 +88,26 @@ class _Reads:
             for item in ast.walk(node) if isinstance(item, ast.Name)))
 
     def number(self, node):
-        """Return the value of a number such as 1e-20, sqrt(1e-40) or a function of numbers, or nan for the rest."""
+        """Return the value of a number such as 1e-20, sqrt(1e-40) or a function of numbers, or None for the rest."""
         names = {item.id for item in ast.walk(node) if isinstance(item, ast.Name)} - {'np', *_MATH}
         attributes = {item.attr for item in ast.walk(node) if isinstance(item, ast.Attribute)}
         try:
             values = {name: self.number(self.functions[name]) for name in names}
-            if attributes - _MATH.keys() or any(map(math.isnan, values.values())):  # nan < 5 would be a number
-                return math.nan
+            if attributes - _MATH.keys() or any(value is None for value in values.values()):
+                return None
             with np.errstate(all='ignore'):
-                return float(eval(ast.unparse(node), {'__builtins__': {}, 'np': np, **_MATH}, values))
+                value = eval(ast.unparse(node), {'__builtins__': {}, 'np': np, **_MATH}, values)
+            float(value + 0)  # only a check, because it changes 10**18 + 1. '5' is not a number
+            return value
         except Exception:  # not a number
-            return math.nan
+            return None
 
     def vanishing(self, node, sure=False):
         """Return the species without which ``node`` can be zero, or without which it is zero if ``sure``."""
         if isinstance(node, ast.Name) and node.id in self.definitions:
             tree = self.definitions[node.id]
             return self.vanishing(tree, sure) - (self.singular(tree) if sure else frozenset())
-        if not sure and not math.isnan(value := self.number(node)):
+        if not sure and (value := self.number(node)) is not None:
             return frozenset(('',) if abs(value) <= _GUARD else ())  # C + 1e-20 is zero too. No species has this name
         op = getattr(node, 'op', None)
         if isinstance(op, (ast.Add, ast.Sub) if sure else ast.Add):
@@ -154,7 +156,7 @@ class _Reads:
     def irregular(self, node, op):
         """Return whether every species in ``node`` is in a singular position, as in ``C % 2`` or ``C > 1e-20``."""
         if isinstance(node, ast.Compare):
-            return any(0 < self.number(side) <= _GUARD for side in (node.left, *node.comparators))
+            return any(0 < (self.number(side) or 0) <= _GUARD for side in (node.left, *node.comparators))
         if isinstance(node, ast.Call):
             return _call_name(node.func, ()) not in _REGULAR_CALLS | {'where'}
         return isinstance(node, (ast.BoolOp, ast.IfExp, ast.Subscript)) or isinstance(op, (ast.Mod, ast.FloorDiv))
