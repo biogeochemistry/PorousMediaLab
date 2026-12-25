@@ -6,22 +6,24 @@ import json
 from pathlib import Path
 
 
-# Keep expensive files apart using timings from Actions run 51413122109.
-# The fourth shard runs every other file discovered by pytest.
+# Balance expensive files using recent Actions timings, including runs 51701727164 and 51716433110.
+# Leave headroom in shard 4, which runs every other file discovered by pytest.
 HEAVY_FILES = (
     {
         "tests/test_reaction_backend.py",
         "tests/test_batched_stiff.py",
+        "tests/test_monolithic_api.py",
     },
     {
-        "tests/test_argument_floor.py",
         "tests/test_nonuniform_column.py",
         "tests/test_implicit_ph.py",
+        "tests/test_relu_kink.py",
+        "tests/test_ros3_sparse.py",
     },
     {
-        "tests/test_ros3_sparse.py",
-        "tests/test_monolithic_solver.py",
-        "tests/test_monolithic_reservoir.py",
+        "tests/test_ros3_crossing.py",
+        "tests/test_clip_depletion.py",
+        "tests/test_argument_floor.py",
         "tests/test_monolithic_ledger.py",
     },
 )
