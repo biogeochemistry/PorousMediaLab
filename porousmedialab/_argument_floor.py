@@ -18,6 +18,7 @@ import numpy as np
 
 # Private switch for A/B checks. False restores the single positive floor.
 _ZERO_FLOOR = True
+_GUARD = 1e-15  # the largest number that counts as a guard against a division by zero
 _REGULAR_CALLS = frozenset(('exp', 'sin', 'cos', 'tan', 'abs'))
 _UNSAFE_NODES = (
     ast.Lambda, ast.NamedExpr, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Starred,
@@ -52,14 +53,14 @@ def _regular_exponent(node):
     return math.isfinite(value) and (value == 0 or value >= 1)
 
 
-def _tiny(node):
-    """Return whether ``node`` is a number above 0 and up to 1e-15, such as 1e-20 or 10**(-20)."""
+def _number(node):
+    """Return the value of a number such as 1e-20 or 10**(-20), or nan for another expression."""
     if any(isinstance(item, (ast.Name, ast.Call, ast.Attribute)) for item in ast.walk(node)):
-        return False
+        return math.nan
     try:
-        return 0 < eval(ast.unparse(node), {'__builtins__': {}}) <= 1e-15
+        return float(eval(ast.unparse(node), {'__builtins__': {}}))
     except Exception:  # not a number
-        return False
+        return math.nan
 
 
 def _call_name(func, assigned):
@@ -82,7 +83,8 @@ class _Reads:
         self.species, self.functions = species, _parse(functions)
         self.definitions = {**_parse(rates), **self.functions}
         # One visit for each part of an expression, or the work doubles with every nested function.
-        self.names, self.vanishing, self.singular = map(functools.cache, (self.names, self.vanishing, self.singular))
+        self.names, self.vanishing, self.singular, self.gains = map(
+            functools.cache, (self.names, self.vanishing, self.singular, self.gains))
 
     def names(self, node):
         return frozenset().union(*(
@@ -94,8 +96,8 @@ class _Reads:
         if isinstance(node, ast.Name) and node.id in self.definitions:
             tree = self.definitions[node.id]
             return self.vanishing(tree, sure) - (self.singular(tree) if sure else frozenset())
-        if not sure and _tiny(node):  # C + 1e-20 is zero too, so return a name that no species has
-            return frozenset(('',))
+        if not sure and not math.isnan(value := _number(node)):
+            return frozenset(('',) if abs(value) <= _GUARD else ())  # C + 1e-20 is zero too. No species has this name
         op = getattr(node, 'op', None)
         if isinstance(op, (ast.Add, ast.Sub) if sure else ast.Add):
             left, right = self.vanishing(node.left, sure), self.vanishing(node.right, sure)
@@ -104,15 +106,28 @@ class _Reads:
             return left | right if left and right else frozenset()  # A + B can be zero, K + C cannot
         if isinstance(op, ast.Mult):
             return self.vanishing(node.left, sure) | self.vanishing(node.right, sure)
-        if isinstance(op, (ast.Pow, ast.Div) if sure else ast.Pow):
+        if isinstance(op, (ast.Pow, ast.Div)):
             return self.vanishing(node.left, sure)
-        if isinstance(op, ast.USub):
+        if isinstance(op, (ast.USub, ast.UAdd)):
             return self.vanishing(node.operand, sure)
         if sure and isinstance(node, ast.Call) and len(node.args) == 3:  # where(test, mu * C, 0)
             return self.vanishing(node.args[1], True) & self.vanishing(node.args[2], True)
         if sure and isinstance(node, ast.Constant) and node.value == 0:
             return self.species
         return self.names(node) if not sure or isinstance(node, ast.Name) else frozenset()
+
+    def gains(self, node, sign=1):
+        """Return whether the sum ``node`` has a term with a plus sign. A rate or function in ``-R`` counts as a loss."""
+        op = getattr(node, 'op', None)
+        if isinstance(op, (ast.Add, ast.Sub)):
+            return self.gains(node.left, sign) or self.gains(node.right, -sign if isinstance(op, ast.Sub) else sign)
+        if isinstance(op, (ast.Mult, ast.Div)):
+            return self.gains(node.left, sign) and self.gains(node.right)  # 4 * R is a loss for R = -k * A
+        if isinstance(op, ast.USub):
+            return self.gains(node.operand, -sign)
+        if sign > 0 and isinstance(node, ast.Name) and node.id in self.definitions:
+            return self.gains(self.definitions[node.id])
+        return sign > 0 and getattr(node, 'value', None) != 0
 
     def singular(self, node):
         if isinstance(node, ast.Name):
@@ -123,7 +138,9 @@ class _Reads:
         if isinstance(op, ast.Pow) and not _regular_exponent(node.right):
             return found | self.names(node.left)
         other = isinstance(node, (ast.BoolOp, ast.IfExp, ast.Subscript)) or isinstance(op, (ast.Mod, ast.FloorDiv))
-        guard = isinstance(node, ast.Compare) and any(map(_tiny, (node.left, *node.comparators)))  # C > 1e-20
+        guard = isinstance(node, ast.Compare) and any(  # C > 1e-20
+            0 < _number(self.functions.get(getattr(side, 'id', ''), side)) <= _GUARD
+            for side in (node.left, *node.comparators))
         call = isinstance(node, ast.Call) and _call_name(node.func, ()) not in _REGULAR_CALLS | {'where'}
         if other or guard or call:
             return self.names(node)
@@ -138,6 +155,18 @@ def singular_species(species, functions, rates, dcdt):
         return frozenset().union(*map(reads.singular, [*_parse(dict(rates)).values(), *_parse(dict(dcdt)).values()]))
     except (SyntaxError, ValueError, RecursionError):
         return species
+
+
+@functools.lru_cache(maxsize=64)
+def zero_floor_species(policies, constants, functions, rates, dcdt):
+    """Return the species that a program reads at max(y, 0). The storage of ``'clip'`` species must follow this.
+
+    A ``'clip'`` species with a singular position is not one of them. The set is empty if ``plan`` keeps the old
+    reads, for example because a constant and a rate have the same name.
+    """
+    singular = singular_species(frozenset(name for name, _ in policies), functions, rates, dcdt)
+    zero = [name for name, policy in policies if policy == 'raise' or policy == 'clip' and name not in singular]
+    return plan([name for name, _ in policies], dict(constants), *map(dict, (functions, rates, dcdt)), zero).zero
 
 
 class _Rewrite(ast.NodeTransformer):
@@ -282,23 +311,11 @@ def _attach_variants(new_functions, new_rates, variants, targets):
     return new_functions, ordered_rates, origins
 
 
-def _gains(node, sign=1):
-    """Return whether the sum ``node`` has a term with a plus sign."""
-    op = getattr(node, 'op', None)
-    if isinstance(op, (ast.Add, ast.Sub)):
-        return _gains(node.left, sign) or _gains(node.right, -sign if isinstance(op, ast.Sub) else sign)
-    if isinstance(op, (ast.Mult, ast.Div)):
-        return _gains(node.left, sign)
-    if isinstance(op, ast.USub):
-        return _gains(node.operand, -sign)
-    return sign > 0 and getattr(node, 'value', None) != 0
-
-
 def grown_from_itself(species, functions, rates, dcdt):
     """Return the ``species`` that have a source, but whose ``dcdt`` is zero without them, as in ``mu * B``."""
     try:
         reads = _Reads(species, functions, rates)
-        return [name for name, term in _parse(dcdt).items() if name in species and _gains(term)
+        return [name for name, term in _parse(dcdt).items() if name in species and reads.gains(term)
                 and name in reads.vanishing(term, True) - reads.singular(term)]
     except (SyntaxError, ValueError, RecursionError):
         return []

@@ -151,7 +151,7 @@ def test_pools_that_share_a_demand_run_out(solver, guard):
 
 # A supplied species under a clamped rate with fixed negative factors. The rate is 0, so all of A stays.
 # 4.34.1 turns A into P with 'raise'.
-SIGNED = {'m': -1.0, 'Om': 2.0, 'T': 4.0, 'Tmin': 5.0, 'Ks': 0.1}
+SIGNED = {'m': -1.0, 'Om': 2.0, 'T': 4.0, 'Tmin': 5.0, 'Ks': 0.1, 'n': 2.0}
 
 
 @pytest.mark.parametrize('solver', BACKENDS)
@@ -161,7 +161,8 @@ SIGNED = {'m': -1.0, 'Om': 2.0, 'T': 4.0, 'Tmin': 5.0, 'Ks': 0.1}
     ('k * (1 - Om) * A + k * (1 - Om) * A * B', 0.0), ('where(B > 0.5, k * (1 - Om) * A, 0)', 0.0),
     ('k * (A / T - 1)', 0.0), ('k * A * (m + (1 - Om) * B)', 0.0), ('k * A * where(B > 0.5, 1 - Om, 0)', 0.0),
     ('k * A * m**3', 0.0), ('k * A * (B + 2 * m)**3', 0.0), ('m * k * (1 - Om) * A', 1.0),
-    ('k * (1 - Om) * (T - Tmin) * A / (Ks + A)', 1.0)])
+    ('k * (1 - Om) * (T - Tmin) * A / (Ks + A)', 1.0), ('k * A * (m * B)**2', 1.0), ('k * A * (m * B)**n', 1.0),
+    ('k * (1 - Om) * (m * B)**2 * A', 0.0), ('k * (1 - Om) * (m * B)**n * A', 0.0)])
 def test_rate_with_fixed_negative_factors_stays_off(solver, policy, rate, product):
     model = _batch(solver, {'A': 0.0, 'P': 0.0, 'B': 1.0}, rate, {'A': '1 - R', 'P': 'R'}, {**SIGNED, 'k': 1e9},
                    policy=policy)
@@ -170,8 +171,9 @@ def test_rate_with_fixed_negative_factors_stays_off(solver, policy, rate, produc
 
 @pytest.mark.parametrize('solver', BACKENDS)
 @pytest.mark.parametrize('coupling', ('operator_split', 'monolithic'))
-def test_fixed_factor_that_changes_its_sign_with_depth(solver, coupling):
-    column = Column(1.0, 0.25, 0.5, 0.1, coupling=coupling, streaming=True, **_options(solver))
+@pytest.mark.parametrize('policy', ('clip', 'raise'))
+def test_fixed_factor_that_changes_its_sign_with_depth(solver, coupling, policy):
+    column = Column(1.0, 0.25, 0.5, 0.1, coupling=coupling, streaming=True, negative_policy=policy, **_options(solver))
     for name in 'AP':
         column.add_species(theta=1.0, name=name, init_conc=0.0, mobile=False)
     column.add_species(1.0, 'Z', 1.0, 1.0, 0.0, 'neumann', 0.0, 'neumann')
@@ -183,11 +185,19 @@ def test_fixed_factor_that_changes_its_sign_with_depth(solver, coupling):
     assert_allclose(column.profiles['P'], [0, 0, 0, 0.5, 0.5], rtol=0, atol=1e-6)
 
 
+def test_nested_product_compiles_to_a_short_program():
+    functions = {'f0': 'k * A', **{f'f{i}': f'f{i - 1} * f{i - 1}' for i in range(1, 15)}}
+    model = _batch(METHODS[0], {'A': 0.0}, 'f14', {'A': '-R'}, {'k': 1.0}, functions=functions, policy='raise')
+    assert len(model._batched_program()[1].ir.nodes) < 1000
+
+
 # A species that is fed and consumed far below atol. Without a slope at the stored value each step would add product.
+# A constant with the name of the rate keeps the old reads, so the store must keep 1e-16 too.
 @pytest.mark.parametrize('solver', BACKENDS)
-def test_fast_sink_of_a_fed_species_creates_no_product(solver):
-    model = _batch(solver, {'A': 0.0, 'P': 0.0}, 'k * A', {'A': 'supply - R', 'P': 'R'}, {'k': 1e3, 'supply': 1e-7},
-                   tend=10.0)
+@pytest.mark.parametrize('constant', ('unused', 'R'))
+def test_fast_sink_of_a_fed_species_creates_no_product(solver, constant):
+    model = _batch(solver, {'A': 0.0, 'P': 0.0}, 'k * A', {'A': 'supply - R', 'P': 'R'},
+                   {'k': 1e3, 'supply': 1e-7, constant: 8.314}, tend=10.0)
     assert_allclose(sum(_end(model).values()), 1e-6, rtol=0, atol=1e-6)
 
 
@@ -199,12 +209,13 @@ def test_fast_sink_of_a_fed_species_creates_no_product(solver):
     ('(A - K)**n', 'A'), ('B / A', 'A'), ('1 / (A * B)', 'AB'), ('1 / (A * (K + B))', 'A'), ('1 / (A - B)', 'AB'),
     ('A % K', 'A'), ('A // K', 'A'), ('A if B > 0 else 0', 'AB'), ('where(A > 0 and K > 0, 1, 0)', 'A'),
     ('A / (A + B)', 'AB'), ('A / (A + 1e-20)', 'A'), ('where(A > 1e-20, 1, 0)', 'A'), ('A[0]', 'A'),
-    ('A / (A + 10**(-20))', 'A'),
+    ('A / (A + 10**(-20))', 'A'), ('1 / (A + B + 0)', 'AB'), ('A / (A + 1e-20 * 1e14)', ''),
+    ('1 / ((2 + 2 * B) / 2)', ''), ('1 / (A * B / 2)', 'AB'), ('where(A > tiny, 1, 0)', 'A'),
     ('A / (A + 2.220446049250313e-16)', 'A'), ('A / (A + 1e-14)', ''), ('where(A > 1e-14, 1, 0)', ''),
     ('heaviside(A, 0)', 'A'), ('B * f', 'A'), ('B / g', 'AB'), ('where(f > 0, B, 0)', 'A'),
 ])
 def test_singular_positions(rate, singular):
-    functions = (('f', 'log(A)'), ('g', 'A * B'))
+    functions = (('f', 'log(A)'), ('g', 'A * B'), ('tiny', '10**(-20)'))
     found = _argument_floor.singular_species(frozenset('AB'), functions, (('R', rate),), (('A', '-R'),))
     assert found == frozenset(singular)
     assert _argument_floor.singular_species(frozenset('AB'), (*functions, ('h', rate)), (), (('A', 'h'),)) == found
@@ -254,10 +265,11 @@ def test_raise_species_with_a_singular_position_reads_as_before(rate, expected):
 
 # A 'raise' and a 'clip' species in one fraction read the same value, so each of two absent pools has half of the sum.
 @pytest.mark.parametrize('solver', METHODS)
-def test_absent_pools_with_different_policies_have_the_same_weight(solver):
-    model = _batch(solver, {'A': 0.0, 'B': 0.0, 'X': 1.0}, 'where(B / (A + B) > 0.8, X, 0)', {'X': '-R'}, {})
+@pytest.mark.parametrize('rate', ('B / (A + B)', 'B / (A + B + 0)'))
+def test_absent_pools_with_different_policies_have_the_same_weight(solver, rate):
+    model = _batch(solver, {'A': 0.0, 'B': 0.0, 'X': 1.0}, rate, {'X': '-R'}, {})
     model.species['A'].negative_policy = 'raise'
-    assert _end(model)['X'] == 1.0
+    assert_allclose(_end(model)['X'], 0.5, rtol=1e-12)
 
 
 # reconstruct_rates() finds the singular position in dcdt too, and reports the rate that was integrated.
@@ -300,18 +312,21 @@ def _growth_warnings(model, streaming=False):
     ('scipy', 'R - D', 0.0, 1), ('scipy_sequential', 'R - D', 0.0, 1), ('rk4', 'R - D', 0.0, 1),
     ('batched_stiff', '-(D - R)', 0.0, 1), ('batched_stiff', 'R - D', 1e-6, 0), ('batched_stiff', '-D', 0.0, 0),
     ('batched_stiff', 'where(S > 0, R, 0)', 0.0, 1), ('batched_stiff', 'where(S > 0, R, feed)', 0.0, 0),
-    ('batched_stiff', '0', 0.0, 0), ('batched_stiff', 'R + feed * S', 0.0, 0),
+    ('batched_stiff', '0', 0.0, 0), ('batched_stiff', 'R + feed * S', 0.0, 0), ('batched_stiff', 'L', 0.0, 0),
+    ('batched_stiff', '4 * L', 0.0, 0), ('batched_stiff', 'F', 0.0, 0), ('batched_stiff', '4 * R + L', 0.0, 1),
     ('batched_stiff', 'mu * (B + 1e-9)', 0.0, 0)])
 def test_warning_for_growth_from_zero(method, dcdt, seed, count):
     model = _batch((method, None), {'B': seed, 'S': 1.0}, 'mu * B * S / (K + S)', {'B': dcdt, 'S': '-R'},
-                   {'mu': 2.0, 'K': 0.1, 'feed': 1e-3}, tend=0.3)
-    model.rates['D'] = '0.1 * B'
+                   {'mu': 2.0, 'K': 0.1, 'feed': 1e-3}, tend=0.3, non_negative_rates=False)
+    model.functions['F'] = '-0.1 * B'
+    model.rates.update(D='0.1 * B', L='-0.1 * B')
     messages = _growth_warnings(model)
     assert len(messages) == count and all("['B']" in message for message in messages)
 
 
 @pytest.mark.parametrize('top, bottom, partition, count', (
     (Fixed(0.0), Fixed(0.0), False, 1), (Fixed(0.1), Fixed(0.0), False, 0), (Fixed(0.0), Flux(0.1), False, 0),
+    (Fixed(lambda t: 0.1 * t), Fixed(0.0), False, 0), (Fixed(0.0), Flux(lambda t: 0.1 * t), False, 0),
     (Fixed(0.0), Fixed(0.0), True, 0), (Reservoir(10.0, conc=0.0), Fixed(0.0), False, 0)))
 def test_no_warning_if_a_boundary_or_an_equilibrium_supplies(top, bottom, partition, count):
     reservoir = isinstance(top, Reservoir)
@@ -325,6 +340,16 @@ def test_no_warning_if_a_boundary_or_an_equilibrium_supplies(top, bottom, partit
     model.rates['G'] = 'mu * B'
     model.dcdt['B'] = 'G'
     assert len(_growth_warnings(model, reservoir)) == count
+
+
+def test_no_warning_for_a_restored_species():
+    models = [_batch(METHODS[0], {'B': seed}, 'mu * B', {'B': 'R'}, {'mu': 1.0}, streaming=True) for seed in (1.0, 0.0)]
+    models[0].step(0.1)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        models[1].set_state(models[0].get_state())
+        models[1].step(0.1)
+    assert_allclose(models[1].state['B'], np.exp(0.2), rtol=1e-3)
 
 
 # 5. The stored value and the compiled program.
@@ -455,6 +480,25 @@ def test_slow_step_that_bdf_cannot_solve_still_ends(monkeypatch):
     assert_allclose(end['A'], np.exp(-1 - (1 - np.cos(300.0)) / 300), rtol=1e-6)
 
 
+@pytest.mark.parametrize('solver, stops', ((SOLVERS[2], False), (SOLVERS[5], True)))
+def test_invalid_operation_in_the_repeat_is_a_failed_repeat(solver, stops, monkeypatch):
+    limited, repeat, repeats = desolver._limited, Batch._repeat_with_bdf, []
+    monkeypatch.setattr(desolver, '_limited', lambda rhs, step, parts=10: limited(rhs, step, parts, limit=200))
+    monkeypatch.setattr(Batch, '_repeat_with_bdf', lambda *args: repeats.append(1) or repeat(*args))
+    model = Batch(36.5, 36.5, rtol=1e-8, atol=1e-10, **_options(solver))
+    model.add_species('A', 1.0)
+    model.add_species('S', 1.0)
+    model.constants.update(k=1e-3, w=2 * np.pi / 0.5176, Smax=1.0)
+    model.rates.update(R='k * A', Fill='sqrt(Smax - S)')  # BDF steps S above Smax for its Jacobian
+    model.dcdt.update(A='-R + sin(w * TIME)', S='Fill')
+    if stops:
+        with pytest.raises(desolver.ODESolverError, match='LSODA'):
+            model.solve(verbose=False)
+    else:
+        assert_allclose(_end(model)['S'], 1.0, rtol=1e-12)
+    assert repeats
+
+
 def test_bdf_does_not_step_its_jacobian_across_zero(monkeypatch):
     """Without the slope below zero BDF needs 2408 evaluations here."""
     evaluations, solve = [], desolver.solve_ivp
@@ -500,5 +544,17 @@ def test_rhs_wrappers():
             with pytest.raises(desolver.ODESolverError, match='more than 2 evaluations'):
                 limited(t / parts, 1.0)
     rate = np.array([0.0, 0.0, -2.0, 0.0])
-    assert_array_equal(desolver._downhill(lambda t, y: rate)(0.0, np.array([-1.0, 0.0, -1.0, 1.0])),
-                       [-1e-300, 0.0, -2.0, 0.0])
+    downhill = desolver._downhill(lambda t, y: rate, np.array([True, True, True, True]))
+    assert_array_equal(downhill(0.0, np.array([-1.0, 0.0, -1.0, 1.0])), [-1e-300, 0.0, -2.0, 0.0])
+
+
+@pytest.mark.parametrize('method', ('BDF', 'Radau', 'RK45'))
+def test_allow_species_keep_their_rate(method):
+    model = Batch(1.0, 1.0, ode_method='scipy', scipy_method=method)
+    model.add_species('A', -1e-301, atol=1e-310, negative_policy='allow')
+    model.add_species('P', 0.0)
+    model.rates['R'] = 'k'
+    model.constants['k'] = 1.0
+    model.dcdt.update(A='0', P='R')
+    model.solve(verbose=False)
+    assert model.species['A'].concentration[0, -1] == -1e-301

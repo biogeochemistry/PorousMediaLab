@@ -876,7 +876,8 @@ class Lab:
                 self._stream_fingerprint = self._stream_structure(tuple(self.species))
 
     def _initialize_stream_structure(self):
-        # Warm checkpoints already contain the result of initial speciation.
+        # Warm checkpoints already contain the result of initial speciation, and species that have left their start value.
+        self._growth_checked = True
         self._validate_acid_base_names()
         with self._stream_initialization():
             self._initialize_reaction_species()
@@ -2668,8 +2669,8 @@ class Lab:
         """Return whether a species starts at 0 and neither a boundary nor an equilibrium supplies it."""
         species = self.species[name]
         supply = species['concentration'][:, 0], species.get('bc_top_value', 0), species.get('bc_bot_value', 0)
-        return not (any(map(np.any, supply)) or species.get('bc_top_type') == 'reservoir'
-                    or self._is_equilibrium_species(name))
+        return not (any(map(np.any, supply)) or any(species.get('_bc_inputs', ()))  # values that change with time
+                    or species.get('bc_top_type') == 'reservoir' or self._is_equilibrium_species(name))
 
     def _acid_base_histories(self):
         return {
@@ -2744,16 +2745,17 @@ class Lab:
         return lower
 
     def _zero_floor_species(self, policies=None):
-        """Species that reactions read at max(y, 0). A 'clip' species with a singular position is not one of them."""
+        """Species that reactions read at max(y, 0)."""
         if not _argument_floor._ZERO_FLOOR:
             return frozenset()
         if policies is None:
             policies = self._negative_policies()
+        constants = self._reaction_constants()
+        expressions = _argument_floor._expression_constants(constants)
         groups = self._expression_functions(), self.rates, self._reaction_dcdt()
-        singular = _argument_floor.singular_species(
-            frozenset(policies), *(tuple((name, str(expr)) for name, expr in group.items()) for group in groups))
-        return frozenset(name for name, policy in policies.items()
-                         if policy == 'raise' or policy == 'clip' and name not in singular)
+        return _argument_floor.zero_floor_species(
+            tuple(policies.items()), tuple((name, expressions.get(name)) for name in constants),
+            *(tuple((name, str(expr)) for name, expr in group.items()) for group in groups))
 
     def _allow_negative_species(self):
         """Species exempt from the non-negative floor in generated RHS code."""
@@ -3116,8 +3118,11 @@ class Lab:
                 rhs, initial, self.dt, method=self.scipy_method, rtol=self.rtol,
                 atol=self._scipy_atol(self.N), **self._reaction_jacobian_options())
 
+        if self.scipy_method in ('BDF', 'Radau'):
+            kinked = [policy != 'allow' for policy in self._negative_policies().values()]
+            return solve(desolver._downhill(dydt, np.tile(kinked, initial.size // len(kinked))))
         if self.scipy_method != 'LSODA':
-            return solve(desolver._downhill(dydt))
+            return solve(dydt)
         try:
             return solve(desolver._limited(dydt, self.dt))
         except desolver.ODESolverError as error:
@@ -3129,7 +3134,7 @@ class Lab:
     def _repeat_with_bdf(self, dydt, initial, error):
         """Solve a step that LSODA could not finish, as next to a used-up species. This needs a small atol.
 
-        Raise the error of LSODA if BDF fails too, or if a 'clip' species ends below -atol because its rate goes on.
+        Raise the error of LSODA if BDF fails too, for any numerical reason, or if a 'clip' species ends below -atol because its rate goes on.
         """
         cells, atol = initial.size // len(self.species), self._scipy_atol(1)
         floors = self._stored_floors(self.species, self._negative_policies())[:, 0]
@@ -3139,7 +3144,7 @@ class Lab:
                 desolver._limited(dydt, self.dt), initial, self.dt, method='BDF', rtol=min(self.rtol, 1e-6),
                 atol=np.tile(np.minimum(atol, small), cells),
                 jac_sparsity=desolver._pointwise_jac_sparsity(cells, len(self.species)) if cells > 1 else None)
-        except desolver.ODESolverError:
+        except (ArithmeticError, RuntimeError, ValueError):  # also an invalid operation or a singular matrix
             raise error
         if np.any((result.reshape(cells, -1) < -atol) & (floors >= 0)):
             raise error

@@ -1671,14 +1671,15 @@ def _limited(rhs, step, parts=10, limit=50_000):
     return limited
 
 
-def _downhill(rhs):
+def _downhill(rhs, kinked):
     """Return ``rhs`` for BDF and Radau, which step their Jacobian along the sign of the rate.
 
     A used-up species below zero has the rate 0. A tiny negative rate keeps that step off the kink at zero.
+    ``kinked`` is False for ``'allow'`` species, which have no kink there.
     """
     def downhill(t, y):
         rate = rhs(t, y)
-        return np.where((y < 0) & (rate == 0), -1e-300, rate)
+        return np.where(kinked & (y < 0) & (rate == 0), -1e-300, rate)
 
     return downhill
 
