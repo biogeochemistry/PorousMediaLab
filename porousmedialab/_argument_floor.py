@@ -53,14 +53,8 @@ def _regular_exponent(node):
     return math.isfinite(value) and (value == 0 or value >= 1)
 
 
-def _number(node):
-    """Return the value of a number such as 1e-20 or 10**(-20), or nan for another expression."""
-    if any(isinstance(item, (ast.Name, ast.Call, ast.Attribute)) for item in ast.walk(node)):
-        return math.nan
-    try:
-        return float(eval(ast.unparse(node), {'__builtins__': {}}))
-    except Exception:  # not a number
-        return math.nan
+def _products(left, right):
+    return frozenset(a * b for a in left for b in right)
 
 
 def _call_name(func, assigned):
@@ -83,20 +77,31 @@ class _Reads:
         self.species, self.functions = species, _parse(functions)
         self.definitions = {**_parse(rates), **self.functions}
         # One visit for each part of an expression, or the work doubles with every nested function.
-        self.names, self.vanishing, self.singular, self.gains = map(
-            functools.cache, (self.names, self.vanishing, self.singular, self.gains))
+        self.names, self.number, self.vanishing, self.signs, self.singular = map(
+            functools.cache, (self.names, self.number, self.vanishing, self.signs, self.singular))
 
     def names(self, node):
         return frozenset().union(*(
             self.names(self.definitions[item.id]) if item.id in self.definitions else self.species & {item.id}
             for item in ast.walk(node) if isinstance(item, ast.Name)))
 
+    def number(self, node):
+        """Return the value of a number such as 1e-20, 10**(-20) or a function of numbers, or nan for the rest."""
+        if any(isinstance(item, (ast.Call, ast.Attribute)) for item in ast.walk(node)):
+            return math.nan
+        names = {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}
+        try:
+            values = {name: self.number(self.functions[name]) for name in names}
+            return float(eval(ast.unparse(node), {'__builtins__': {}}, values))
+        except Exception:  # not a number
+            return math.nan
+
     def vanishing(self, node, sure=False):
         """Return the species without which ``node`` can be zero, or without which it is zero if ``sure``."""
         if isinstance(node, ast.Name) and node.id in self.definitions:
             tree = self.definitions[node.id]
             return self.vanishing(tree, sure) - (self.singular(tree) if sure else frozenset())
-        if not sure and not math.isnan(value := _number(node)):
+        if not sure and not math.isnan(value := self.number(node)):
             return frozenset(('',) if abs(value) <= _GUARD else ())  # C + 1e-20 is zero too. No species has this name
         op = getattr(node, 'op', None)
         if isinstance(op, (ast.Add, ast.Sub) if sure else ast.Add):
@@ -116,18 +121,21 @@ class _Reads:
             return self.species
         return self.names(node) if not sure or isinstance(node, ast.Name) else frozenset()
 
-    def gains(self, node, sign=1):
-        """Return whether the sum ``node`` has a term with a plus sign. A rate or function in ``-R`` counts as a loss."""
+    def signs(self, node):
+        """Return the signs that the terms of ``node`` have. A rate or function with a plus sign counts as positive."""
         op = getattr(node, 'op', None)
-        if isinstance(op, (ast.Add, ast.Sub)):
-            return self.gains(node.left, sign) or self.gains(node.right, -sign if isinstance(op, ast.Sub) else sign)
-        if isinstance(op, (ast.Mult, ast.Div)):
-            return self.gains(node.left, sign) and self.gains(node.right)  # 4 * R is a loss for R = -k * A
         if isinstance(op, ast.USub):
-            return self.gains(node.operand, -sign)
-        if sign > 0 and isinstance(node, ast.Name) and node.id in self.definitions:
-            return self.gains(self.definitions[node.id])
-        return sign > 0 and getattr(node, 'value', None) != 0
+            return _products(self.signs(node.operand), (-1,))
+        if isinstance(op, (ast.Mult, ast.Div)):
+            return _products(self.signs(node.left), self.signs(node.right))
+        if isinstance(op, (ast.Add, ast.Sub)):
+            return self.signs(node.left) | _products(self.signs(node.right), (-1 if isinstance(op, ast.Sub) else 1,))
+        if definition := self.definitions.get(getattr(node, 'id', None)):
+            signs = self.signs(definition)
+            return signs & {1} or signs
+        if isinstance(node, ast.Call) and len(node.args) == 3:  # where(test, R, -D)
+            return self.signs(node.args[1]) | self.signs(node.args[2])
+        return frozenset(() if getattr(node, 'value', None) == 0 else (1,))
 
     def singular(self, node):
         if isinstance(node, ast.Name):
@@ -137,14 +145,15 @@ class _Reads:
             return found | self.vanishing(node.right) & self.species
         if isinstance(op, ast.Pow) and not _regular_exponent(node.right):
             return found | self.names(node.left)
-        other = isinstance(node, (ast.BoolOp, ast.IfExp, ast.Subscript)) or isinstance(op, (ast.Mod, ast.FloorDiv))
-        guard = isinstance(node, ast.Compare) and any(  # C > 1e-20
-            0 < _number(self.functions.get(getattr(side, 'id', ''), side)) <= _GUARD
-            for side in (node.left, *node.comparators))
-        call = isinstance(node, ast.Call) and _call_name(node.func, ()) not in _REGULAR_CALLS | {'where'}
-        if other or guard or call:
-            return self.names(node)
-        return found
+        return self.names(node) if self.irregular(node, op) else found
+
+    def irregular(self, node, op):
+        """Return whether every species in ``node`` is in a singular position, as in ``C % 2`` or ``C > 1e-20``."""
+        if isinstance(node, ast.Compare):
+            return any(0 < self.number(side) <= _GUARD for side in (node.left, *node.comparators))
+        if isinstance(node, ast.Call):
+            return _call_name(node.func, ()) not in _REGULAR_CALLS | {'where'}
+        return isinstance(node, (ast.BoolOp, ast.IfExp, ast.Subscript)) or isinstance(op, (ast.Mod, ast.FloorDiv))
 
 
 @functools.lru_cache(maxsize=64)
@@ -315,7 +324,7 @@ def grown_from_itself(species, functions, rates, dcdt):
     """Return the ``species`` that have a source, but whose ``dcdt`` is zero without them, as in ``mu * B``."""
     try:
         reads = _Reads(species, functions, rates)
-        return [name for name, term in _parse(dcdt).items() if name in species and reads.gains(term)
+        return [name for name, term in _parse(dcdt).items() if name in species and 1 in reads.signs(term)
                 and name in reads.vanishing(term, True) - reads.singular(term)]
     except (SyntaxError, ValueError, RecursionError):
         return []

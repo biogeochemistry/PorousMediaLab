@@ -185,8 +185,9 @@ def test_fixed_factor_that_changes_its_sign_with_depth(solver, coupling, policy)
     assert_allclose(column.profiles['P'], [0, 0, 0, 0.5, 0.5], rtol=0, atol=1e-6)
 
 
-def test_nested_product_compiles_to_a_short_program():
-    functions = {'f0': 'k * A', **{f'f{i}': f'f{i - 1} * f{i - 1}' for i in range(1, 15)}}
+@pytest.mark.parametrize('base', ('k * A', 'k * A**2', 'k * (A + 1)**2'))
+def test_nested_product_compiles_to_a_short_program(base):
+    functions = {'f0': base, **{f'f{i}': f'f{i - 1} * f{i - 1}' for i in range(1, 15)}}
     model = _batch(METHODS[0], {'A': 0.0}, 'f14', {'A': '-R'}, {'k': 1.0}, functions=functions, policy='raise')
     assert len(model._batched_program()[1].ir.nodes) < 1000
 
@@ -210,12 +211,13 @@ def test_fast_sink_of_a_fed_species_creates_no_product(solver, constant):
     ('A % K', 'A'), ('A // K', 'A'), ('A if B > 0 else 0', 'AB'), ('where(A > 0 and K > 0, 1, 0)', 'A'),
     ('A / (A + B)', 'AB'), ('A / (A + 1e-20)', 'A'), ('where(A > 1e-20, 1, 0)', 'A'), ('A[0]', 'A'),
     ('A / (A + 10**(-20))', 'A'), ('1 / (A + B + 0)', 'AB'), ('A / (A + 1e-20 * 1e14)', ''),
+    ('where(A > small, 1, 0)', 'A'), ('where(A > 2 * small, 1, 0)', 'A'), ('A / (A + small * 1e14)', ''),
     ('1 / ((2 + 2 * B) / 2)', ''), ('1 / (A * B / 2)', 'AB'), ('where(A > tiny, 1, 0)', 'A'),
     ('A / (A + 2.220446049250313e-16)', 'A'), ('A / (A + 1e-14)', ''), ('where(A > 1e-14, 1, 0)', ''),
     ('heaviside(A, 0)', 'A'), ('B * f', 'A'), ('B / g', 'AB'), ('where(f > 0, B, 0)', 'A'),
 ])
 def test_singular_positions(rate, singular):
-    functions = (('f', 'log(A)'), ('g', 'A * B'), ('tiny', '10**(-20)'))
+    functions = (('f', 'log(A)'), ('g', 'A * B'), ('tiny', '10**(-20)'), ('small', 'tiny'))
     found = _argument_floor.singular_species(frozenset('AB'), functions, (('R', rate),), (('A', '-R'),))
     assert found == frozenset(singular)
     assert _argument_floor.singular_species(frozenset('AB'), (*functions, ('h', rate)), (), (('A', 'h'),)) == found
@@ -314,7 +316,9 @@ def _growth_warnings(model, streaming=False):
     ('batched_stiff', 'where(S > 0, R, 0)', 0.0, 1), ('batched_stiff', 'where(S > 0, R, feed)', 0.0, 0),
     ('batched_stiff', '0', 0.0, 0), ('batched_stiff', 'R + feed * S', 0.0, 0), ('batched_stiff', 'L', 0.0, 0),
     ('batched_stiff', '4 * L', 0.0, 0), ('batched_stiff', 'F', 0.0, 0), ('batched_stiff', '4 * R + L', 0.0, 1),
-    ('batched_stiff', 'mu * (B + 1e-9)', 0.0, 0)])
+    ('batched_stiff', 'mu * (B + 1e-9)', 0.0, 0), ('batched_stiff', 'mu * B * (B - 1) * (-1)', 0.0, 1),
+    ('batched_stiff', '-L', 0.0, 1), ('batched_stiff', '-4 * R', 0.0, 0),
+    ('batched_stiff', 'where(S > 0, -D, 0)', 0.0, 0)])
 def test_warning_for_growth_from_zero(method, dcdt, seed, count):
     model = _batch((method, None), {'B': seed, 'S': 1.0}, 'mu * B * S / (K + S)', {'B': dcdt, 'S': '-R'},
                    {'mu': 2.0, 'K': 0.1, 'feed': 1e-3}, tend=0.3, non_negative_rates=False)
@@ -322,6 +326,13 @@ def test_warning_for_growth_from_zero(method, dcdt, seed, count):
     model.rates.update(D='0.1 * B', L='-0.1 * B')
     messages = _growth_warnings(model)
     assert len(messages) == count and all("['B']" in message for message in messages)
+
+
+# An explicit solver reads the plain value, also in a model that keeps the old reads for the other solvers.
+@pytest.mark.parametrize('method', ('rk4', 'butcher5'))
+def test_explicit_solver_warns_with_a_repeated_name(method):
+    model = _batch((method, None), {'B': 0.0}, 'mu * B', {'B': 'R'}, {'mu': 1.0, 'R': 8.314})
+    assert len(_growth_warnings(model)) == 1
 
 
 @pytest.mark.parametrize('top, bottom, partition, count', (
@@ -370,6 +381,16 @@ def test_stored_minimum_follows_the_rates(solver):
     model.rates['R'] = 'k * A * log(1 + A)'
     model.step(0.1)
     assert_allclose(model.state['A'], 1e-16, rtol=1e-6)
+
+
+# A square root in a constant keeps 1e-16. The next run with a number must not: the rate would go on without A.
+@pytest.mark.parametrize('solver', METHODS)
+def test_reads_and_store_follow_the_text_of_a_constant(solver):
+    model = _batch(solver, {'A': 0.0, 'P': 0.0}, 'k * A * 1e16', {'A': '0 * R', 'P': 'R'}, {'k': 1.0})
+    for k, stored, product in (('sqrt(A)', 1e-16, 1e-8), (1.0, 0.0, 0.0), ('sqrt(A)', 1e-16, 1e-8)):
+        model.constants['k'] = k
+        end = _end(model)
+        assert_allclose([end['A'], end['P']], [stored, product], rtol=1e-6)
 
 
 # A 'raise' and a 'clip' model need different programs, also after a switch. The set of species is found once each time.
@@ -428,6 +449,27 @@ def test_repeat_that_overdraws_a_species_raises_the_first_error(solver):
                    {'A': '-R', 'B': '-R', 'M': 'R'}, {'k': 5e-5, 'Ksp': 1e-5, 'n': 1.0}, non_negative_rates=False)
     with pytest.raises(desolver.ODESolverError, match='LSODA|evaluations'):
         model.solve(verbose=False)
+
+
+# A valid pH can be below 0. It is not a species that runs out.
+@pytest.mark.parametrize('solver', (SOLVERS[2], SOLVERS[5]))
+def test_repeat_accepts_a_negative_ph(solver, monkeypatch):
+    def without_lsoda(*args, method='LSODA', **kwargs):
+        if method == 'LSODA':
+            raise desolver.ODESolverError('LSODA fails')
+        return integrate(*args, method=method, **kwargs)
+
+    integrate = desolver.ode_integrate_vectorized
+    monkeypatch.setattr(desolver, 'ode_integrate_vectorized', without_lsoda)
+    monkeypatch.setattr(desolver, 'ode_integrate_scipy', without_lsoda)
+    model = _batch(solver, {'A': 1.0, 'P': 0.0, 'Cl': 4000.0, 'DIC': 2.0}, 'k * A', {'A': '-R', 'P': 'R'},
+                   {'k': 1.0}, tend=0.1, rtol=1e-6)
+    model.add_acid(['CO2', 'HCO3', 'CO3'], [6.35, 10.33], total='DIC')
+    model.add_ion('Cl', -1)
+    model.set_acid_base_constants(conc_to_molar=1e-3)
+    end = _end(model)
+    assert end['pH'] < -0.6
+    assert_allclose(end['P'], 1 - np.exp(-0.1), rtol=1e-5)
 
 
 # The repeat is strict: a loose rtol would turn the stop into a wrong value. Each solve has a limit of evaluations.
