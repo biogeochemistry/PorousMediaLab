@@ -2434,10 +2434,11 @@ class Column(ColumnPlottingMixin, Lab):
 
     def _monolithic_run_compiled(self, tr, res, prog, consts, rate_theta, Y0, width, t0,
                                  atol, floor, res_floor):
+        clipped = len(floor) > tr.S_tot
         try:
             numba = reaction_backend._import_numba()
             low = reaction_backend._monolithic_lowering(self, prog)
-            run, key, compiled_now = reaction_backend._monolithic_dispatcher(numba, low)
+            run, key, compiled_now = reaction_backend._monolithic_dispatcher(numba, low, clipped)
         except reaction_backend._Unavailable as exc:
             raise RuntimeError(str(exc)) from None
         prev_key = self.__dict__.get('_monolithic_last_dispatcher_key')
@@ -2477,16 +2478,43 @@ class Column(ColumnPlottingMixin, Lab):
         atol = self._reaction_atol()
         floor, commit_floor, ntols = _monolithic.positivity_floor(self, tr, Y0, policies)
         res_floor, commit_res_floor = _monolithic.reservoir_floor(self, tr, Y0, res, policies, ntols)
-        if self.reaction_backend == 'compiled':
-            out = self._monolithic_run_compiled(
-                tr, res, prog, consts, rate_theta, Y0, width, t0, atol, floor, res_floor)
-        else:
-            solver = self._monolithic_banded_solver(tr)
-            out = _monolithic.integrate_numpy(
+        clip = _monolithic.clip_rows(self, prog)
+        clip_floor = _monolithic.clip_floor(atol, clip)
+
+        def advance(checks):
+            lower = np.concatenate((floor, clip_floor if checks else np.full(tr.S_tot, -inf))) if clip else floor
+            if self.reaction_backend == 'compiled':
+                return self._monolithic_run_compiled(
+                    tr, res, prog, consts, rate_theta, Y0, width, t0, atol, lower, res_floor)
+            return _monolithic.integrate_numpy(
                 tr, res, prog, consts, rate_theta, Y0, width, t0, self.max_step,
-                float(self.rtol), atol, floor, res_floor, int(self.ode_max_substeps),
-                MonolithicSolverError, backend='numpy', solver=solver)
+                float(self.rtol), atol, lower, res_floor, int(self.ode_max_substeps),
+                MonolithicSolverError, backend='numpy', solver=self._monolithic_banded_solver(tr))
+
+        checked, failed = bool(clip), None
+        try:
+            out = advance(True)
+        except MonolithicSolverError as error:
+            if not checked:
+                raise
+            failed = error
+        if failed is not None:
+            # This pass takes the steps of a solver without the checks. If it fails too, its error stands.
+            out = advance(False)
         self._commit_monolithic_result(tr, res, out, policies, commit_floor, commit_res_floor, ntols, rate_names)
+        if failed is not None:
+            self._warn_monolithic_repeat(failed)
+
+    def _warn_monolithic_repeat(self, error):
+        if self.__dict__.get('_monolithic_repeat_warned', False):
+            return
+        self._monolithic_repeat_warned = True
+        where = '' if error.species is None else f' ({error.species} at node {error.node})'
+        warnings.warn(
+            f"monolithic solver: {error.reason}{where}. The step was solved again without the "
+            "'clip' depletion check. Clipping can create mass there. Set atol at or below the "
+            'smallest half-saturation constant, use a smaller dt, or refine the grid.',
+            RuntimeWarning, stacklevel=_reaction_warning_stacklevel())
 
     @staticmethod
     def _check_raise_node0(name, z_val, cfl, ntol, worst, entries, neg_events):
