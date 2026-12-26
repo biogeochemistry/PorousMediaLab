@@ -274,7 +274,7 @@ def _selected_source(lowering):
     plan = lowering.stage_plan
     enabled = plan is not None and (mode == 'sparse' or (mode == 'auto' and _ros3_sparse.select(plan)))
     if lowering.crossings:
-        driver = _ros3_numba.crossing_driver()
+        driver = _ros3_numba.crossing_driver(lowering.curved)
         if enabled:
             return _compose_source(driver, _ros3_numba.CROSSING_SPARSE_SOURCE,
                                    _ros3_numba.SPARSE_SOURCE, _sparse_source(plan))

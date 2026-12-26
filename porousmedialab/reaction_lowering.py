@@ -55,6 +55,7 @@ class Lowering:
     bool_required: frozenset
     stage_plan: _ros3_sparse.Symbolic | None = None
     crossings: bool = False
+    curved: bool = False
 
     def params(self, constants, size):
         """Pack all nodes' live values and guard flags in species-major order."""
@@ -637,7 +638,7 @@ def lower(program, species=None, *, include_rates=False):
     float_required = _float_requirements(nodes, variant, reachable, frontier, integer_nodes, ph_params)
     stage_plan = _sparse_topology(len(rhs), entries)
     return Lowering(key, source, frontier, hoist, names, nodes, float_required, bool_required, stage_plan,
-                    bool(crossings))
+                    bool(crossings), bool(crossings and graph.curved))
 
 
 def _ph_params(graph):
@@ -667,6 +668,8 @@ def _kernel_source(graph, emitter, entries, *, rate_entries=None):
             parts.extend((arguments.replace('_rhs(', '_rhs_clamps(', 1),
                           emitter.kernel(graph.dcdt, entries, ph_root, graph.crossings),
                           f'_CROSSINGS = {len(graph.crossings)}'))
+            if graph.curved:
+                parts.append(f'_CURVED = {graph.curved}')
     source = '\n\n'.join(parts) + '\n'
     if ph_root is not None:
         source += '\n' + _implicit_ph.scalar_source(graph.nodes[ph_root][2]) + '\n'

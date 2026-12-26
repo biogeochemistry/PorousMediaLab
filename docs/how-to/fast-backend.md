@@ -43,7 +43,7 @@ In `model.reaction_solver_stats`:
 - `backend_calls` counts completed compiled reaction calls.
 - `last_backend` records `'compiled'`, `'numpy'`, or `None`.
 - `last_backend_fallback` records the reason when the compiled backend was bypassed.
-- `lu_node_factors` counts factorizations across both passes; when all stage matrices have finite row sums, `lu_node_factors - node_attempts` gives the number of dense fallback recomputations.
+- `lu_node_factors` counts factorizations across both passes; in models without clamped rates, when all stage matrices have finite row sums, `lu_node_factors - node_attempts` gives the number of dense fallback recomputations.
 
 When an operator-split reaction call cannot use the compiled backend (for example if Numba is not installed or an unsupported expression appears), the solver tries NumPy ROS3 and emits `ReactionBackendWarning` (a subclass of `ReactionFallbackWarning`, importable from `porousmedialab.desolver`) once per program classification. Under `coupling='monolithic'`, there is no silent fallback.
 
