@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.35.4] - 2026-12-27
+
+### Fixed
+- The operator-split `batched_stiff` solver could end a step at wrong amounts, without a warning, if the argument of a clamp is not linear in the species, as in `k * (Fe * S - K)`. If such a clamp is on at the start of a step and the second stage finds its argument below zero, the solver now takes the step again as two halves. If both ends agree within the tolerance, it keeps the end of the halves. Otherwise it retries with a smaller step while the cell has used less than half of its attempts (`ode_max_substeps`). After that it accepts the step and counts it in `node_crossing_unresolved`. This covers the same clamps as the check for rates that switch off. Results change for models with such clamps. Many of them need more evaluations, and a run that finished before can stop at the attempt limit; raise `ode_max_substeps` then. The cost is high with a very large rate constant, for example for a mineral at saturation; a smaller constant is then much cheaper. A species that follows only one of two opposite rates, such as precipitation and dissolution, can still be wrong; lower `rtol` and `atol` together to check this. Compiled models with such a clamp are compiled once more after the update. Models without such a clamp keep their results.
+
 ## [4.35.3] - 2026-12-25
 
 ### Fixed

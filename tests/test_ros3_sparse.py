@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
-from porousmedialab import Batch, Column, NegativeConcentrationError, _ros3_numba, _ros3_sparse, rosenbrock
+from porousmedialab import Batch, Column, NegativeConcentrationError, _ros3_numba, _ros3_sparse, reaction_ir, rosenbrock
 from porousmedialab import reaction_backend as backend
 from porousmedialab.desolver import ODESolverError
 from tests.test_reaction_backend import _assert_bytes, _assert_engine, _vansjo, isolated_cache, native
@@ -126,6 +126,8 @@ def test_t2_update_cap(extra_blocks, updates, selected):
 
 def test_t2_forced_dense_matches_legacy_stage_entry(native, monkeypatch):
     monkeypatch.setattr(backend, '_STAGE_LU', 'dense')
+    # The legacy driver has no crossing control.
+    monkeypatch.setattr(reaction_ir, '_CROSSING_CONTROL', False)
     state, ph, report = next(_vansjo(1))
     _assert_engine(report.reaction_solver_stats)
 

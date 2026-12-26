@@ -67,6 +67,7 @@ class ReactionIR:
     ph_root: int | None = None
     rate_jac: MappingProxyType = field(default_factory=_empty_mapping)
     crossings: tuple = ()
+    curved: tuple = ()  # rows of crossings whose argument is not linear in the state
 
 
 class _Graph:
@@ -1363,6 +1364,14 @@ def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, closed):
     return jacobian, rate_jac, crossings
 
 
+def _curved_rows(nodes, crossings):
+    # The gradient of a curved argument reads the state. The choice of a where() branch alone does not count.
+    values = [(op, args[1:] if op == 'where' else args) for op, args, _ in nodes]
+    return tuple(row for row, (_, gradient, _) in enumerate(crossings)
+                 if any(values[index][0] in ('species', 'ph')
+                        for index in _reachable(values, [slope for _, slope in gradient])))
+
+
 def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative,
               implicit_ph=None, zero_floor=(), closed=()):
     effective_zero = frozenset(zero_floor) - frozenset(allow_negative) if zero_floor else ()
@@ -1392,7 +1401,8 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
         graph, seeds, outputs, rate_ids, ph_root, raw,
         {i for i, name in enumerate(species) if name in closed})
     return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs,
-                      MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac), crossings)
+                      MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac), crossings,
+                      _curved_rows(graph.nodes, crossings))
 
 
 def compile_reactions(species, functions, constants, rates, dcdt, *, N,
