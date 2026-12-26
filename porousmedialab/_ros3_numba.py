@@ -4,8 +4,14 @@
 SOURCE = r"""
 from porousmedialab._ros3_power import _npow
 
-# Same value as rosenbrock._POSITIVITY_NORM.
+# Same values as in rosenbrock.
 _POSITIVITY_NORM = 8.0
+_CROSSING_LIMIT = 24
+_CROSSING_MIN_FACTOR = 1e-4
+_LOST_SUPPLY_TRACE = 100.0
+_LOST_SUPPLY_JOINT = 2.0
+_LOST_SUPPLY_SINGLE = 0.1
+_LOST_SUPPLY_FACTOR = 0.5
 
 
 @jit
@@ -185,6 +191,66 @@ def _crosses_floor(y, f, trial, lower):
 
 
 @jit
+def _flag_lost_supply(y, stages, rtol, atol):
+    # Write the raise of each flagged species over stage 2, and 0 for the others. Stages 2 and 3 are no longer needed.
+    k1, rises, _, hq2, trial = stages
+    flagged = False
+    for i in range(len(y)):
+        rise = _LOST_SUPPLY_JOINT * (atol[i] + rtol * max(abs(y[i]), abs(trial[i])))
+        starved = y[i] <= _LOST_SUPPLY_TRACE * atol[i] and hq2[i] - k1[i] / _GAMMA > rise
+        rises[i] = rise if starved else 0.0
+        flagged = flagged or starved
+    return flagged
+
+
+@jit
+def _probe_state(y, stages, state, stage, raised):
+    # The flagged species at the trial, raised or not. The others at the trial or at the second stage.
+    k1, rises, trial = stages[0], stages[1], stages[4]
+    for i in range(len(y)):
+        if rises[i] > 0.0:
+            state[i] = trial[i] + rises[i] if raised else trial[i]
+        else:
+            state[i] = y[i] + k1[i] if stage else trial[i]
+
+
+@jit
+def _lost_supply(y, p, pg, step, stages, rtol, atol, counters):
+    # The same check as _control_lost_supply in rosenbrock. Return the part of the step for the retry, or 1.
+    if not _flag_lost_supply(y, stages, rtol, atol):
+        return 1.0
+    _, rises, gain, alone, trial = stages
+    part, state = 1.0, np.empty(len(y))
+    for stage in (False, True):
+        _probe_state(y, stages, state, stage, True)
+        _rhs(state, p, pg, gain)
+        counters[0] += 1
+        _probe_state(y, stages, state, stage, False)
+        for i in range(len(y)):
+            start = min(y[i], trial[i])
+            room = trial[i] + rises[i] - start
+            if rises[i] > 0.0 and room < step * gain[i] < np.inf:
+                state[i] = trial[i] + _LOST_SUPPLY_SINGLE * (atol[i] + rtol * max(abs(y[i]), abs(trial[i])))
+                _rhs(state, p, pg, alone)
+                counters[0] += 1
+                if state[i] - start < step * alone[i] < np.inf:
+                    part = min(part, room / (step * gain[i]))
+                state[i] = trial[i]
+    return max(_LOST_SUPPLY_FACTOR * part, _CROSSING_MIN_FACTOR) if part < 1.0 else 1.0
+
+
+@jit
+def _retry(kind, shrink, norm, factor, t, step, retries, counters):
+    # The same decision as _retry_crossing in rosenbrock.
+    if shrink < 1.0:
+        if retries[kind] < _CROSSING_LIMIT and t + step * shrink > t:
+            retries[kind] += 1
+            return 2.0, shrink
+        counters[7] += 1
+    return norm, factor
+
+
+@jit
 def _refresh(y, p, pg, f, jacobian, counters, failure):
     _rhs_jac(y, p, pg, f, jacobian)
     counters[0] += 1
@@ -219,6 +285,26 @@ def _accepted_time(t, step, dt):
 
 
 @jit
+def _step_norm(valid, y, f, stages, lower, rtol, atol, counters):
+    norm = _error_norm(y, stages, rtol, atol) if valid else np.inf
+    if norm <= 1.0 and _crosses_floor(y, f, stages[4], lower):
+        counters[6] += 1
+        return _POSITIVITY_NORM
+    return norm
+
+
+@jit
+def _start_over(y, first, retries, spent):
+    # The same decision as _start_over in rosenbrock.
+    if spent or not retries[2]:
+        return False
+    y[:] = first
+    retries[:] = 0
+    retries[2] = _CROSSING_LIMIT
+    return True
+
+
+@jit
 def _node(y, p, pg, dt, rtol, atol, lower, limit, counters, failure, clock):
     if _first_nonfinite(y) != -1:
         _record_failure(failure, clock, 1, 0, 0, 0.0, dt)
@@ -232,25 +318,27 @@ def _node(y, p, pg, dt, rtol, atol, lower, limit, counters, failure, clock):
     original = np.empty(_SPARSE_ORIGINAL)
     sparse_lu = np.empty(_SPARSE_FACTORS)
     b = np.empty(size)
+    retries = np.zeros(3, dtype=np.int64)  # stops, late starts and lost supplies
+    first, spent = y.copy(), 0
     t, h, tries, fresh = 0.0, dt, 0, True
     while t < dt:
         step = min(h, dt - t)
-        reason = _step_failure(tries, limit, t, step)
+        reason, phase = _step_failure(tries, limit, t, step), 0
+        if not reason and fresh:
+            reason, phase = _refresh(y, p, pg, f, jacobian, counters, failure), 1
+        if reason and _start_over(y, first, retries, spent):
+            t, h, spent, tries, fresh = 0.0, dt, tries, 0, True
+            continue
         if reason:
-            _record_failure(failure, clock, reason, tries, 0, t, step)
+            _record_failure(failure, clock, reason, spent + tries, phase, t, step)
             break
-        if fresh:
-            reason = _refresh(y, p, pg, f, jacobian, counters, failure)
-            if reason:
-                _record_failure(failure, clock, reason, tries, 1, t, step)
-                break
         valid = _attempt(y, p, pg, step, f, jacobian, original, sparse_lu, b,
                          matrix, pivots, stages, counters)
-        norm = _error_norm(y, stages, rtol, atol) if valid else np.inf
-        if norm <= 1.0 and _crosses_floor(y, f, stages[4], lower):
-            norm = _POSITIVITY_NORM
-            counters[6] += 1
+        norm = _step_norm(valid, y, f, stages, lower, rtol, atol, counters)
         factor = _clip(0.9 * max(norm, 1e-16) ** (-1.0 / 3), 0.2, 5.0)
+        if norm <= 1.0:
+            kind, shrink = 2, _lost_supply(y, p, pg, step, stages, rtol, atol, counters)
+            norm, factor = _retry(kind, shrink, norm, factor, t, step, retries, counters)
         tries += 1
         fresh = norm <= 1.0
         if fresh:
@@ -261,7 +349,7 @@ def _node(y, p, pg, dt, rtol, atol, lower, limit, counters, failure, clock):
             counters[5] += 1
             factor = min(factor, 0.85)
         h = step * factor
-    counters[3] = tries
+    counters[3] = spent + tries
 
 
 @jit
@@ -334,8 +422,6 @@ def _attempt(y, p, pg, step, f, jacobian, original, lu, b, matrix, pivots, stage
 # These helpers and the checked driver edits are used only for crossing models.
 CROSSING_SOURCE = r"""
 
-_CROSSING_LIMIT = 24
-_CROSSING_MIN_FACTOR = 1e-4
 _CROSSING_MAX_FACTOR = 0.2
 _CROSSING_TAKEOVER = 2.0
 _LATE_START_MIN_FACTOR = 0.2
@@ -516,7 +602,10 @@ def _crossing_retry(y, p, pg, h, stages, J, original, lu, b, matrix, pivots, lat
     reverse = _crossing_norm(y, h, stages, J, original, lu, b, matrix, pivots, late, rates, watch, rtol, atol, counters)
     if reverse > 1.0:
         return 0, _clip(0.9 / reverse, _CROSSING_MIN_FACTOR, _CROSSING_MAX_FACTOR)
-    return 1, _late_start(y, p, pg, stages[4], stages[0], h, matrix, late, rates, watch, rtol, atol, counters)
+    start = _late_start(y, p, pg, stages[4], stages[0], h, matrix, late, rates, watch, rtol, atol, counters)
+    if start < 1.0:
+        return 1, start
+    return 2, _lost_supply(y, p, pg, h, stages, rtol, atol, counters)
 """
 
 
@@ -556,25 +645,16 @@ _CROSSING_EDITS = (
      'def _refresh(y, p, pg, f, jacobian, watch, counters, failure):\n'
      '    g, G, D = watch\n'
      '    _rhs_jac_crossings(y, p, pg, f, jacobian, g, G, D)\n'),
-    ('            reason = _refresh(y, p, pg, f, jacobian, counters, failure)\n',
-     '            reason = _refresh(y, p, pg, f, jacobian, watch, counters, failure)\n'),
+    ('            reason, phase = _refresh(y, p, pg, f, jacobian, counters, failure), 1\n',
+     '            reason, phase = _refresh(y, p, pg, f, jacobian, watch, counters, failure), 1\n'),
     ('    t, h, tries, fresh = 0.0, dt, 0, True\n',
      '    late, rates = np.empty(size), np.empty(_CROSSINGS)\n'
      '    watch = np.empty(_CROSSINGS), np.empty((_CROSSINGS, size)), np.empty((size, _CROSSINGS))\n'
-     '    crossed = np.zeros(2, np.int64)  # stops and late starts\n'
      '    t, h, tries, fresh = 0.0, dt, 0, True\n'),
     ('        valid = _attempt(', '        pivots[0] = -1\n        valid = _attempt('),
-    ('        tries += 1\n',
-     '        if norm <= 1.0:\n'
+    ('            kind, shrink = 2, _lost_supply(y, p, pg, step, stages, rtol, atol, counters)\n',
      '            kind, shrink = _crossing_retry(y, p, pg, step, stages, jacobian, original, sparse_lu, b, matrix,\n'
-     '                                           pivots, late, rates, watch, rtol, atol, counters)\n'
-     '            if shrink < 1.0:\n'
-     '                if crossed[kind] < _CROSSING_LIMIT and t + step * shrink > t:\n'
-     '                    norm, factor = 2.0, shrink\n'
-     '                    crossed[kind] += 1\n'
-     '                else:\n'
-     '                    counters[7] += 1\n'
-     '        tries += 1\n'),
+     '                                           pivots, late, rates, watch, rtol, atol, counters)\n'),
 )
 
 
