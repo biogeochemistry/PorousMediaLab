@@ -1,0 +1,224 @@
+name: ROS3 lost-supply timing
+
+on:
+  push:
+    branches: [bench/lost-supply]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      NUMBA_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+      PYTHONDONTWRITEBYTECODE: "1"
+      BASE: c569c1e965f3d8fe51ebf747f420520e35c344ba
+      PR_HEAD: 1e5647da93b85e94948112b2efe4df18ddf5f3ba
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 12
+          persist-credentials: false
+
+      - name: Check out the two versions
+        run: |
+          test "$(git rev-parse HEAD^)" = "$PR_HEAD"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/lost-supply-timing.yml
+          git worktree add --detach "$RUNNER_TEMP/pml-base" "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/pml-head" "$PR_HEAD"
+          cmp "$RUNNER_TEMP/pml-base/poetry.lock" "$RUNNER_TEMP/pml-head/poetry.lock"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: snok/install-poetry@v1
+        with:
+          version: 2.5.1
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+
+      - name: Install locked benchmark dependencies
+        run: poetry install --no-interaction --no-root --only main -E fast
+
+      - name: Compare compiled states and time warm vansjo solves
+        run: |
+          poetry run python - <<'PY'
+          from contextlib import ExitStack
+          import json
+          import os
+          from pathlib import Path
+          from statistics import median, quantiles
+          import subprocess
+          import sys
+
+          import numba
+          import numpy
+          import scipy
+
+          WORKER = """
+          from contextlib import redirect_stdout
+          from hashlib import sha256
+          import json
+          from pathlib import Path
+          import sys
+
+          import numpy as np
+          import porousmedialab
+          from benchmarks.benchmark_batched_reactions import timed_solve
+
+          assert Path(porousmedialab.__file__).resolve().is_relative_to(Path.cwd())
+          assert porousmedialab.__version__ == sys.argv[1]
+          for case in sys.stdin:
+              name = case.strip()
+              with redirect_stdout(sys.stderr):
+                  column, metrics = timed_solve(name, 10, 'batched_stiff', backend='compiled', threads=1)
+              assert metrics['work']['last_route'] == 'ros3'
+              species_arrays = {sp_name: sp['concentration'] for sp_name, sp in column.species.items()}
+              state = b''.join(arr.tobytes() for arr in species_arrays.values())
+              Path('concentration-history.bin').write_bytes(state)
+              np.savez(f'{name}-history.npz', **species_arrays)
+              metrics['state_sha256'] = sha256(state).hexdigest()
+              metrics['rtol'] = float(column.rtol)
+              metrics['atol'] = {sp_name: float(column._atol_of(sp_name)) for sp_name in column.species}
+              print(json.dumps(metrics), flush=True)
+          """
+
+          def sample(process, case):
+              process.stdin.write(case + '\n')
+              process.stdin.flush()
+              line = process.stdout.readline()
+              if not line:
+                  raise RuntimeError(f'{case} worker stopped before returning a sample')
+              return json.loads(line)
+
+          def spread(values):
+              q1, _, q3 = quantiles(values, method='inclusive')
+              return dict(median=median(values), q1=q1, q3=q3, minimum=min(values), maximum=max(values))
+
+          def compare_states(runner_temp, case, base_meta):
+              base_npz = numpy.load(runner_temp / 'pml-base' / f'{case}-history.npz')
+              head_npz = numpy.load(runner_temp / 'pml-head' / f'{case}-history.npz')
+              assert set(base_npz.files) == set(head_npz.files)
+              rtol = base_meta['rtol']
+              max_units = 0.0
+              max_species = None
+              pointwise_max_units = 0.0
+              pointwise_species = None
+              for name in base_npz.files:
+                  base_arr = base_npz[name]
+                  head_arr = head_npz[name]
+                  atol = base_meta['atol'][name]
+                  diff = numpy.abs(head_arr - base_arr)
+                  scale = atol + rtol * float(numpy.max(numpy.abs(base_arr)))
+                  units = float(numpy.max(diff)) / scale
+                  if units > max_units:
+                      max_units = units
+                      max_species = name
+                  pw = float(numpy.max(diff / (atol + rtol * numpy.maximum(numpy.abs(base_arr), numpy.abs(head_arr)))))
+                  if pw > pointwise_max_units:
+                      pointwise_max_units = pw
+                      pointwise_species = name
+              return dict(
+                  max_diff_units=max_units,
+                  max_diff_species=max_species,
+                  pointwise_max_diff_units=pointwise_max_units,
+                  pointwise_max_diff_species=pointwise_species,
+              )
+
+          result = dict(base=os.environ['BASE'], head=os.environ['PR_HEAD'],
+                        workflow_head=os.environ['GITHUB_SHA'], steps=10, threads=1,
+                        numpy=numpy.__version__, scipy=scipy.__version__, numba=numba.__version__,
+                        cases={}, bitwise={}, attempts={}, diff_units={}, first_call_solve_ns={})
+          runner_temp = Path(os.environ['RUNNER_TEMP'])
+          with ExitStack() as stack:
+              workers = {}
+              for key, version in (('base', '4.35.3'), ('head', '4.35.4')):
+                  process = stack.enter_context(subprocess.Popen(
+                      [sys.executable, '-c', WORKER, version], cwd=runner_temp / f'pml-{key}',
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                      env={**os.environ, 'NUMBA_CACHE_DIR': str(runner_temp / f'numba-{key}')}))
+                  stack.callback(process.stdin.close)
+                  workers[key] = process
+
+              # The concentration digest includes every species and every saved step.
+              for case in ('vansjo', 'sediment'):
+                  runs = {key: sample(worker, case) for key, worker in workers.items()}
+                  result['bitwise'][case] = {key: data['state_sha256'] for key, data in runs.items()}
+                  result['bitwise'][case]['equal'] = (
+                      (runner_temp / 'pml-base/concentration-history.bin').read_bytes() ==
+                      (runner_temp / 'pml-head/concentration-history.bin').read_bytes())
+                  result['attempts'][case] = {
+                      key: data['work']['node_attempts'] for key, data in runs.items()
+                  }
+                  result['attempts'][case]['ratio'] = (
+                      runs['head']['work']['node_attempts'] / runs['base']['work']['node_attempts']
+                  )
+                  result['diff_units'][case] = compare_states(runner_temp, case, runs['base'])
+                  result['first_call_solve_ns'][case] = {key: data['solve_ns'] for key, data in runs.items()}
+
+              for case in ('vansjo',):
+                  for process in workers.values():
+                      sample(process, case)
+                      sample(process, case)
+                  pairs = []
+                  for i in range(12):
+                      order = ('base', 'head') if i % 2 == 0 else ('head', 'base')
+                      runs = {key: sample(workers[key], case) for key in order}
+                      diff = compare_states(runner_temp, case, runs['base'])
+                      deterministic = all(
+                          runs[key]['state_sha256'] == result['bitwise'][case][key]
+                          for key in ('base', 'head')
+                      )
+                      pairs.append(dict(
+                          order=order, runs=runs, deterministic=deterministic,
+                          max_diff_units=diff['max_diff_units'],
+                          solve_ratio=runs['head']['solve_ns'] / runs['base']['solve_ns'],
+                          reaction_ratio=(sum(runs['head']['reaction_step_ns']) /
+                                          sum(runs['base']['reaction_step_ns'])),
+                          attempt_ratio=(runs['head']['work']['node_attempts'] /
+                                         runs['base']['work']['node_attempts'])))
+                  result['cases'][case] = dict(
+                      pairs=pairs, solve=spread([p['solve_ratio'] for p in pairs]),
+                      reaction=spread([p['reaction_ratio'] for p in pairs]),
+                      max_attempt_ratio=max(p['attempt_ratio'] for p in pairs),
+                      max_diff_units=max(p['max_diff_units'] for p in pairs),
+                      all_deterministic=all(p['deterministic'] for p in pairs))
+
+          Path('lost-supply-timing.json').write_text(json.dumps(result, indent=2) + '\n')
+          for case, values in result['cases'].items():
+              print(case, json.dumps({key: value for key, value in values.items() if key != 'pairs'}))
+          print('first_call_solve_ns', json.dumps(result['first_call_solve_ns']))
+          print('attempts', json.dumps(result['attempts']))
+          print('diff_units', json.dumps(result['diff_units']))
+          print('bitwise', json.dumps(result['bitwise']))
+          if not result['bitwise']['sediment']['equal']:
+              raise SystemExit('Compiled sediment concentration history differs from the baseline')
+          if not result['cases']['vansjo']['all_deterministic']:
+              raise SystemExit('Compiled vansjo concentration history varied across runs')
+          if result['cases']['vansjo']['max_diff_units'] > 0.19:
+              raise SystemExit(
+                  f"Compiled vansjo max diff exceeded 0.19 units: {result['cases']['vansjo']['max_diff_units']}"
+              )
+          if result['cases']['vansjo']['max_attempt_ratio'] > 1.01:
+              raise SystemExit(
+                  f"Compiled vansjo attempt ratio exceeded 1.01: {result['cases']['vansjo']['max_attempt_ratio']}"
+              )
+          if any(case['solve']['median'] > 1.10 for case in result['cases'].values()):
+              raise SystemExit('A median solve-time ratio exceeded 1.10')
+          PY
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: lost-supply-timing
+          path: lost-supply-timing.json
+          if-no-files-found: error
