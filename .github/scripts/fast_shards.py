@@ -1,4 +1,4 @@
-"""Run a fast test shard or verify coverage across all four shards."""
+"""Run a fast test shard or verify coverage across all six shards."""
 
 import argparse
 from collections import Counter
@@ -6,25 +6,30 @@ import json
 from pathlib import Path
 
 
-# Balance expensive files using recent Actions timings, including runs 51701727164 and 51716433110.
-# Leave headroom in shard 4, which runs every other file discovered by pytest.
+# Balance shards to ~20 min each (splitting the heaviest file by test function), with headroom in the catch-all shard.
 HEAVY_FILES = (
     {
-        "tests/test_reaction_backend.py",
-        "tests/test_batched_stiff.py",
+        ("tests/test_reaction_backend.py", 0, 2),
         "tests/test_monolithic_api.py",
+        "tests/test_batched_stiff.py",
     },
     {
+        ("tests/test_reaction_backend.py", 1, 2),
         "tests/test_nonuniform_column.py",
-        "tests/test_implicit_ph.py",
+        "tests/test_monolithic_ledger.py",
+    },
+    {
+        "tests/test_ros3_crossing.py",
+    },
+    {
         "tests/test_relu_kink.py",
         "tests/test_ros3_sparse.py",
     },
     {
-        "tests/test_ros3_crossing.py",
-        "tests/test_clip_depletion.py",
         "tests/test_argument_floor.py",
-        "tests/test_monolithic_ledger.py",
+        "tests/test_zero_reads.py",
+        "tests/test_monolithic_solver.py",
+        "tests/test_implicit_ph.py",
     },
 )
 SHARDS = range(1, len(HEAVY_FILES) + 2)
@@ -40,12 +45,19 @@ class FastShard:
         self.collected.append(item.nodeid)
 
     def pytest_collection_modifyitems(self, config, items):
+        split_groups = {}
         selected, deselected = [], []
         for item in items:
             path = item.path.relative_to(config.rootpath).as_posix()
+            base = item.nodeid.split("[", 1)[0]
+            groups = split_groups.setdefault(path, {})
+            group_idx = groups.setdefault(base, len(groups))
             matching_shards = [
-                index for index, files in enumerate(HEAVY_FILES, start=1)
-                if path in files
+                index for index, entries in enumerate(HEAVY_FILES, start=1)
+                if path in entries or any(
+                    isinstance(entry, tuple) and entry[0] == path and group_idx % entry[2] == entry[1]
+                    for entry in entries
+                )
             ]
             if self.shard in (matching_shards or [SHARDS[-1]]):
                 selected.append(item)
