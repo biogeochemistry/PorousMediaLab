@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [4.35.4] - 2026-12-27
+## [4.35.5] - 2026-12-26
+
+### Fixed
+- The operator-split `batched_stiff` solver now checks whether a step loses the supply of a species near zero because its uptake, such as `V * A / (Km + A)` or `where(A > Km, V, V * A / Km)`, is saturated. It retries a step in which it finds such a loss with a smaller step size. Earlier versions could leave such a species near zero for the whole step, without a warning. Results can change for models in which this happened. The check does not find every loss.
+- If a cell with such retries reaches `ode_max_substeps`, its step size underflows, or its rates or Jacobian are not finite at the start of a step, the solver repeats the call for this cell once without them. It counts the steps that the check would have rejected in `node_crossing_unresolved`. A `NegativeConcentrationError` does not lead to this repeat.
+- Some models need many more attempts. A few runs that completed before can now stop: at the attempt limit in a later call, or with `NegativeConcentrationError` if `negative_tol=0`. With `negative_policy='allow'`, a few can end below zero instead. First try an `atol` of the species at or below a third of `Km`, and keep the default `negative_tol`. The guide on species and reactions has the details, also for the piecewise form.
+- Compiled operator-split `batched_stiff` models are compiled once more after the update.
+
+## [4.35.4] - 2026-12-26
 
 ### Fixed
 - The operator-split `batched_stiff` solver could end a step at wrong amounts, without a warning, if the argument of a clamp is not linear in the species, as in `k * (Fe * S - K)`. Factors in front of a hand-written clamp count as part of its argument, as in `k * M * where(Ca > K, Ca - K, 0)`. If such a clamp is on at the start of a step and the second stage finds its argument below zero, the solver now takes the step again as two halves. If both ends agree within the tolerance and the halves cross no positivity floor, it keeps the end of the halves. Otherwise it retries with a smaller step while the cell has used less than half of its attempts (`ode_max_substeps`). After that it accepts the step and counts it in `node_crossing_unresolved`. This covers the same clamps as the check for rates that switch off. Results can change for models with such clamps. Many of them need more evaluations, and a run that finished before can stop at the attempt limit; raise `ode_max_substeps` then. The cost is high with a very large rate constant, for example for a mineral at saturation; a smaller constant is then much cheaper. A species that follows only one of two opposite rates, such as precipitation and dissolution, can still be wrong; lower `rtol` and `atol` together to check this. Compiled models with such a clamp are compiled once more after the update. Models without such a clamp keep their results.
