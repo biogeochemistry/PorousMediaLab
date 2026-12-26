@@ -15,15 +15,18 @@ HEAVY_FILES = (
     },
     {
         ("tests/test_reaction_backend.py", 1, 2),
+        ("tests/test_monolithic_depletion.py", 0, 4),
         "tests/test_nonuniform_column.py",
         "tests/test_monolithic_ledger.py",
     },
     {
         "tests/test_ros3_crossing.py",
+        ("tests/test_monolithic_depletion.py", 1, 4),
     },
     {
         "tests/test_relu_kink.py",
         "tests/test_ros3_sparse.py",
+        ("tests/test_monolithic_depletion.py", 2, 4),
     },
     {
         "tests/test_argument_floor.py",

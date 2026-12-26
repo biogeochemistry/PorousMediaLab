@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `coupling='monolithic'` limits the mass created when a `negative_policy='clip'` species runs out inside a step. For a sink that vanishes with its reactant the clip then adds about one `atol` per node and step or less. Both backends reject an internal step that takes such a species below `-atol` if the reactions took more than they take without the species, and retry with half the step. Earlier versions accepted the step, gave the products the full turnover and clipped the reactant. After such a retry, the solver linearizes slightly negative entries of the reacting `'clip'` species just above zero in the nodes where one ran out. It can also halve a step if one of these species would refill at a quarter, at the middle or at the end of it and the step does not capture that, for example because its sink ended, or if the sinks of such a species change their shares by enough to affect a partner. Models with such a species can also take steps shorter than `16 * eps * dt`, which a metal that precipitates completely needs. A column step without such a retry is bitwise unchanged. `positivity_rejected` includes the new retries. Compiled models with a reacting `'clip'` species recompile once.
+- If a monolithic column step of a model with a reacting `'clip'` species ends with a solver error, it is solved once more without these checks. The model gives one `RuntimeWarning`, after the first such solve that passes the check of negative concentrations and is committed. In a model that mixes `'clip'` and `'raise'` species, the smaller steps can find a negative value of a `'raise'` species that earlier versions stepped over. The run then stops with `NegativeConcentrationError`.
+
 ## [4.35.3] - 2026-12-25
 
 ### Fixed
