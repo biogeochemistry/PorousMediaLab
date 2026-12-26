@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.35.4] - 2026-12-26
+
+### Fixed
+- The operator-split `batched_stiff` solver now retries most steps that lose the supply of a species near zero because its uptake, such as `V * A / (Km + A)` or `where(A > Km, V, V * A / Km)`, is saturated. Earlier versions could leave such a species near zero for the whole step, without a warning. Results change for models in which this happened. If the retries make a cell fail, the solver repeats the call for this cell without them and counts the affected steps in `node_crossing_unresolved`. Some models need many more attempts, and a few can stop at the attempt limit in a later call. Keep the `atol` of such a species at or below a third of `Km`.
+- Compiled `batched_stiff` models are compiled once more after the update.
+
 ## [4.35.3] - 2026-12-25
 
 ### Fixed

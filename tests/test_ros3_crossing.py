@@ -61,10 +61,17 @@ def _solve(model, names, *, unresolved=0):
     return np.array([model.species[n]['concentration'][:, -1] for n in names]), stats
 
 
-def _off(monkeypatch, build, names):
+def _off(monkeypatch, build, names, *, unresolved=0):
     with monkeypatch.context() as patch:
         patch.setattr(reaction_ir, '_CROSSING_CONTROL', False)
-        return _solve(build(), names)
+        return _solve(build(), names, unresolved=unresolved)
+
+
+def _limit_retries(monkeypatch, limit):
+    monkeypatch.setattr(rosenbrock, '_CROSSING_LIMIT', limit)
+    source = _ros3_numba.SOURCE
+    assert source.count('_CROSSING_LIMIT = 24') == 1
+    monkeypatch.setattr(_ros3_numba, 'SOURCE', source.replace('_CROSSING_LIMIT = 24', f'_CROSSING_LIMIT = {limit}'))
 
 
 def _accurate(actual, reference):
@@ -611,12 +618,11 @@ def test_k11_exhausted_crossing_budget(monkeypatch, backend, limit):
     def build():
         return _s1_batch(backend=backend, policy='clip', a0=1e-12, p0=1e-14)
     names = ('A', 'P')
-    monkeypatch.setattr(rosenbrock, '_CROSSING_LIMIT', limit)
-    monkeypatch.setattr(_ros3_numba, 'CROSSING_SOURCE',
-                        _ros3_numba.CROSSING_SOURCE.replace('_CROSSING_LIMIT = 24', f'_CROSSING_LIMIT = {limit}'))
+    _limit_retries(monkeypatch, limit)
     y, stats = _solve(build(), names, unresolved=1)
     if limit == 0:
-        off, _ = _off(monkeypatch, build, names)
+        # Without the crossing check, the check for lost supply still counts this step.
+        off, _ = _off(monkeypatch, build, names, unresolved=1)
         _bitwise(y, off)
     else:
         assert (stats.node_accepted, stats.node_rejected) == (17, 1)
@@ -791,20 +797,21 @@ def test_k16_old_stats_pickle_can_continue(backend):
 
 def test_k17_compiled_template_and_constants():
     for source, expected in {
-        'SOURCE': 'f4bf06904892c69d69d6cc3d3b5c0e9b7023b479eaae8c7b7fa59806b7978ea4',
+        'SOURCE': '659084aaa7328a93460d417bba7e9b76f2b785968174c169b39e382fd3d3e38b',
         'SPARSE_SOURCE': 'f78d44de5f7925d99aaccb447127f4aa351e4db0a85345ca6e836fddf77c3838',
         'DENSE_ROUTE_SOURCE': 'c36471003d091fecbd0e71ca5fb7c630b83cdfc8275abff1714eb4985b9fb47e',
     }.items():
         assert sha256(getattr(_ros3_numba, source).encode()).hexdigest() == expected
     compile(_ros3_numba.crossing_driver(), '<crossing-driver>', 'exec')
     # Evaluate the constants without importing the optional native engine.
-    constants = ast.parse(_ros3_numba.CROSSING_SOURCE)
+    constants = ast.parse(_ros3_numba.SOURCE + _ros3_numba.CROSSING_SOURCE)
     constants.body = [node for node in constants.body if isinstance(node, ast.Assign)]
     scope = {'_GAMMA': rosenbrock._GAMMA}
     exec(compile(constants, '<crossing-constants>', 'exec'), scope)
     for constant in ('_CROSSING_LIMIT', '_CROSSING_MIN_FACTOR', '_CROSSING_MAX_FACTOR', '_CROSSING_TAKEOVER',
                      '_CROSSING_END', '_LATE_START_MIN_FACTOR', '_LATE_START_MAX_FACTOR',
-                     '_LATE_START_SEEN'):
+                     '_LATE_START_SEEN', '_LOST_SUPPLY_TRACE', '_LOST_SUPPLY_JOINT',
+                     '_LOST_SUPPLY_SINGLE', '_LOST_SUPPLY_FACTOR'):
         assert scope[constant] == getattr(rosenbrock, constant)
 
 
@@ -881,11 +888,11 @@ def test_n6_failed_late_solve_retries(monkeypatch, backend):
         step = rosenbrock._ros3_step
 
         def invalid_late_factors(*args):
-            trial, error, valid, k1, factors = step(*args)
+            trial, error, valid, k1, factors, base = step(*args)
             # The ordinary stages are complete. Only the diagnostic solve
             # receives these factors.
             bad_factors = [(k, np.full_like(lu, np.nan), pivots) for k, lu, pivots in factors]
-            return trial, error, valid, k1, bad_factors
+            return trial, error, valid, k1, bad_factors, base
 
         monkeypatch.setattr(rosenbrock, '_ros3_step', invalid_late_factors)
     else:
@@ -1402,12 +1409,6 @@ def test_l5_start_that_moves_less_than_one_unit_adds_no_attempts(monkeypatch, ba
     assert _attempts(stats) == _attempts(off_stats)
     # The check evaluates the end of the step once, and the counters show it.
     assert (stats.rhs_node_evals, stats.jac_node_evals) == (3, 2)
-
-
-def _limit_retries(monkeypatch, limit):
-    monkeypatch.setattr(rosenbrock, '_CROSSING_LIMIT', limit)
-    monkeypatch.setattr(_ros3_numba, 'CROSSING_SOURCE',
-                        _ros3_numba.CROSSING_SOURCE.replace('_CROSSING_LIMIT = 24', f'_CROSSING_LIMIT = {limit}'))
 
 
 @pytest.mark.parametrize('limit', [0, 1])

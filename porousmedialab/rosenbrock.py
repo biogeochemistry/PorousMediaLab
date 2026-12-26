@@ -31,6 +31,10 @@ _CROSSING_TAKEOVER = 2.0
 _LATE_START_MIN_FACTOR = 0.2
 _LATE_START_MAX_FACTOR = 0.85
 _LATE_START_SEEN = 0.1
+_LOST_SUPPLY_TRACE = 100.0
+_LOST_SUPPLY_JOINT = 2.0
+_LOST_SUPPLY_SINGLE = 0.1
+_LOST_SUPPLY_FACTOR = 0.5
 _CROSSING_END = 1.0 / _GAMMA - 1.0
 
 
@@ -40,7 +44,7 @@ class ReactionSolverStats:
 
     Backend calls count successful compiled integrations. The last backend
     and its fallback describe ROS3 routing. SciPy routing has its own fields.
-    Crossing steps accepted when no crossing retry is available count as unresolved.
+    Steps accepted although a crossing or lost-supply check asked for a retry count as unresolved.
     """
 
     calls: int = 0
@@ -146,7 +150,7 @@ def _ros3_step(program, constants, nodes, y, f0, J, h, eye, work):
     trial = y + k1 + _M2 * k2 + _M3 * k3
     error = _E1 * k1 + _E2 * k2 + _E3 * k3
     valid &= np.isfinite(trial).all(axis=0)
-    return trial, error, valid, k1, factors
+    return trial, error, valid, k1, factors, stage_base
 
 
 def _crosses_floor(y, f, trial, lower):
@@ -242,9 +246,11 @@ class _Integration:
         self.eye = np.eye(species)
         self.work = _Work()
         self.crossings = None
+        self.crossing_rejects = np.zeros((3, size), dtype=int)  # stops, late starts and lost supplies
+        self.supply_tries = np.zeros(size, dtype=int)  # attempts before a start without lost-supply retries
+        self.initial = np.asarray(Y, dtype=np.float64)
         self.repeat_lower = repeat_lower
         if repeat_lower is not None:
-            self.initial = np.asarray(Y, dtype=np.float64)
             self.positivity_rejected = np.zeros(size, dtype=bool)
             self.prior_tries = np.zeros(size, dtype=int)
 
@@ -252,14 +258,26 @@ class _Integration:
         self.work.repeated.update(
             (int(node), 'attempt_limit' if limit else 'step_underflow')
             for node, limit in zip(nodes, exhausted))
+        self.prior_tries[nodes] = self.tries[nodes]
+        self._rewind(nodes)
+
+    def _rewind(self, nodes):
         self.Y[:, nodes] = self.initial[:, nodes]
         self.t[nodes] = 0.0
         self.h[nodes] = self.dt
-        self.prior_tries[nodes] = self.tries[nodes]
         self.tries[nodes] = 0
         self.fresh[nodes] = True  # Recompute the RHS, Jacobian and crossing data.
-        if self.crossings is not None:
-            self.crossing_rejects[:, nodes] = 0
+        self.crossing_rejects[:, nodes] = 0
+
+    def _start_over(self, failed):
+        # Smaller steps after a lost supply can make a node fail. It repeats the call with a used-up budget,
+        # so that lost steps are only counted.
+        retried = self.crossing_rejects[2, failed]
+        again = failed[(retried > 0) & (retried <= _CROSSING_LIMIT)]
+        self.supply_tries[again] += self.tries[again]
+        self._rewind(again)
+        self.crossing_rejects[2, again] = _CROSSING_LIMIT + 1
+        return again
 
     def _fail(self, reason, node, step):
         hint = '. Increase ode_max_substeps to allow more attempts.' if reason == 'attempt_limit' else ''
@@ -272,6 +290,8 @@ class _Integration:
         step = np.minimum(self.h[nodes], self.dt - t)
         exhausted = self.tries[nodes] >= max_attempts
         blocked = (t + step == t) | (step <= 0)
+        if self._start_over(nodes[exhausted | blocked]).size:
+            return self._steps(nodes, max_attempts)
         if self.repeat_lower is not None:
             restart = ((exhausted | blocked) & self.positivity_rejected[nodes]
                        & (self.prior_tries[nodes] == 0))
@@ -294,7 +314,7 @@ class _Integration:
     def _refresh(self, program, constants, nodes):
         fresh = nodes[self.fresh[nodes]]
         if not fresh.size:
-            return
+            return False
         if self.crossings is None:
             f, J = program.rhs_jac(self.Y[:, fresh], constants, fresh)
         else:
@@ -308,6 +328,10 @@ class _Integration:
         bad_f = ~np.isfinite(f).all(axis=0)
         finite_j = np.isfinite(J)
         failed = np.flatnonzero(bad_f | ~finite_j.all(axis=(1, 2)))
+        self.f[:, fresh], self.J[fresh] = f, J
+        self.fresh[fresh] = False
+        again = self._start_over(fresh[failed])
+        failed = failed[~np.isin(fresh[failed], again)]
         if failed.size:
             k = failed[0]
             node = fresh[k]
@@ -315,8 +339,9 @@ class _Integration:
                 self._fail('nonfinite_base_rhs', node, min(self.h[node], self.dt - self.t[node]))
             row, column = np.argwhere(~finite_j[k])[0]
             raise SingularTangent(node, row, column)
-        self.f[:, fresh], self.J[fresh] = f, J
-        self.fresh[fresh] = False
+        if again.size:
+            self._refresh(program, constants, again)
+        return again.size > 0
 
     def _advance(self, nodes, step, trial, factor, accept, positivity=None):
         self.tries[nodes] += 1
@@ -398,6 +423,53 @@ class _Integration:
             shrink = min(max(start, _LATE_START_MIN_FACTOR), _LATE_START_MAX_FACTOR)
             self._retry_crossing(1, k, nodes[k], step[k], shrink, factor, accept, unresolved)
 
+    def _probe(self, program, constants, nodes, states):
+        self.work.rhs_calls += 1
+        self.work.rhs_node_evals += len(nodes)
+        try:
+            return program.rhs(states, constants, nodes)
+        except ValueError:
+            # NumPy cannot evaluate the rates of some cell. Leave that cell out: a probe must not stop a run.
+            if len(nodes) == 1:
+                return np.full_like(states, np.nan)
+        cells = [self._probe(program, constants, nodes[k:k + 1], states[:, k:k + 1]) for k in range(len(nodes))]
+        return np.concatenate(cells, axis=1)
+
+    def _control_lost_supply(self, program, constants, nodes, step, y, trial, k1, hq2, rtol, atol, factor, accept,
+                             unresolved):
+        # An uptake that saturates between y and y + k1 keeps its steep slope at y in all three stages.
+        # That slope also damps the error estimate, so supply beyond the uptake can vanish unseen.
+        # (I - gamma h J) k1 = gamma h f, so k1 / gamma is the linear prediction of hq2 = h f(y + k1).
+        unit = atol + rtol * np.maximum(np.abs(y), np.abs(trial))
+        flagged = accept & ~unresolved & (y <= _LOST_SUPPLY_TRACE * atol) & (
+            hq2 - k1 / _GAMMA > _LOST_SUPPLY_JOINT * unit)
+        picks = np.flatnonzero(flagged.any(axis=0))
+        if not picks.size:
+            return
+        flagged, unit, trial = flagged[:, picks], unit[:, picks], trial[:, picks]
+        start = np.minimum(y[:, picks], trial)
+        part = np.ones(picks.size)
+        # The other species can change inside the step. Look at both states that are known.
+        for others in (trial, (y + k1)[:, picks]):
+            # Raise the flagged species together: raising one alone would show no uptake if its partner in the rate
+            # is at a trace too. If a species still gains more than the raise, the trial is too low for it.
+            raised = np.where(flagged, trial + _LOST_SUPPLY_JOINT * unit, others)
+            gain = step[picks] * self._probe(program, constants, nodes[picks], raised)
+            species, k = np.nonzero(flagged & (gain > raised - start) & (gain < np.inf))
+            if not k.size:
+                continue
+            # Confirm each one alone, closer to the trial: another raised species can feed it.
+            pair = np.arange(k.size)
+            single = np.where(flagged, trial, others)[:, k]
+            single[species, pair] += _LOST_SUPPLY_SINGLE * unit[species, k]
+            alone = step[picks[k]] * self._probe(program, constants, nodes[picks[k]], single)[species, pair]
+            lost = (alone > single[species, pair] - start[species, k]) & (alone < np.inf)
+            species, k = species[lost], k[lost]
+            np.minimum.at(part, k, (raised - start)[species, k] / gain[species, k])
+        for k in np.flatnonzero(part < 1.0):
+            shrink = max(_LOST_SUPPLY_FACTOR * part[k], _CROSSING_MIN_FACTOR)
+            self._retry_crossing(2, picks[k], nodes[picks[k]], step[picks[k]], shrink, factor, accept, unresolved)
+
     def run(self, program, constants, rtol, atol, max_attempts, lower=None):
         self._check_initial()
         rates = len(program.crossings)
@@ -405,13 +477,13 @@ class _Integration:
             species, size = self.Y.shape
             self.crossings = (np.empty((rates, size)), np.empty((rates, species, size)),
                               np.empty((species, rates, size)))
-            self.crossing_rejects = np.zeros((2, size), dtype=int)  # stops and late starts
         while (nodes := np.flatnonzero(self.t < self.dt)).size:
             step = self._steps(nodes, max_attempts)
-            self._refresh(program, constants, nodes)
+            if self._refresh(program, constants, nodes):  # a node has started over
+                step = self._steps(nodes, max_attempts)
             y = self.Y[:, nodes]
             f = self.f[:, nodes]
-            trial, error, valid, k1, factors = _ros3_step(
+            trial, error, valid, k1, factors, hq2 = _ros3_step(
                 program, constants, nodes, y, f, self.J[nodes], step,
                 self.eye, self.work)
             floors = lower
@@ -421,8 +493,8 @@ class _Integration:
                 y, trial, error, valid, rtol, atol, floors, f)
             if self.repeat_lower is not None:
                 self.positivity_rejected[nodes] |= positivity
+            unresolved = np.zeros(len(nodes), dtype=bool)
             if rates:
-                unresolved = np.zeros(len(nodes), dtype=bool)
                 self._control_crossings(nodes, step, y, trial, k1, factors, rtol, atol, factor, accept, unresolved)
                 late = nodes, step, y, trial, k1, factor, accept, unresolved
                 try:
@@ -433,7 +505,9 @@ class _Integration:
                     for k in range(len(nodes)):
                         with suppress(ValueError):
                             self._control_late_starts(program, constants, rtol, atol, *(a[..., k:k + 1] for a in late))
-                self.work.node_crossing_unresolved += int(np.count_nonzero(unresolved))
+            self._control_lost_supply(program, constants, nodes, step, y, trial, k1, hq2, rtol, atol, factor, accept,
+                                      unresolved)
+            self.work.node_crossing_unresolved += int(np.count_nonzero(unresolved))
             self._advance(nodes, step, trial, factor, accept, positivity)
 
 
@@ -464,7 +538,7 @@ def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=No
     finally:
         if workspace.repeat_lower is not None:
             workspace.work.clip_pass_rejected = bool(workspace.positivity_rejected.any())
-        tries = workspace.tries
+        tries = workspace.tries + workspace.supply_tries
         if workspace.work.repeated:
             tries = tries + workspace.prior_tries
         workspace.work.max_node_attempts = int(tries.max(initial=0))
