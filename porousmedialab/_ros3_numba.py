@@ -520,6 +520,103 @@ def _crossing_retry(y, p, pg, h, stages, J, original, lu, b, matrix, pivots, lat
 """
 
 
+# These helpers are used only for models with a curved clamp argument.
+CURVED_SOURCE = r"""
+
+@jit
+def _hidden(y, p, pg, k1, rates, g):
+    # The second stage finds a curved clamp below its threshold that is on at the start.
+    on = False
+    for r in _CURVED:
+        on |= g[r] > 0.0
+    if not on:
+        return False
+    _rhs_clamps(y + k1, p, pg, rates)
+    for r in _CURVED:
+        if g[r] > 0.0 and rates[r] < 0.0:
+            return True
+    return False
+
+
+@jit
+def _half_step(y, p, pg, h, f, J, original, lu, b, matrix, pivots, stages, end, counters):
+    if not _attempt(y, p, pg, h, f, J, original, lu, b, matrix, pivots, stages, counters):
+        return False
+    k1, k2, k3, _, _ = stages
+    for i in range(len(y)):
+        end[i] = ((y[i] + k1[i]) + _M2 * k2[i]) + _M3 * k3[i]
+    return _first_nonfinite(end) == -1
+
+
+@jit
+def _halves_norm(y, p, pg, h, f, J, original, lu, b, matrix, pivots, trial, rates, watch, lower, rtol, atol, counters):
+    # Compare a step with its two halves of length h. Keep the end of the halves if both ends agree.
+    stages, end = np.empty((5, len(y))), np.empty(len(y))
+    if not _half_step(y, p, pg, h, f, J, original, lu, b, matrix, pivots, stages, end, counters):
+        return np.inf
+    # The halves must not cross a floor that the whole step respects.
+    below = _crosses_floor(y, f, end, lower)
+    half_f, half_J, G, D = np.empty_like(f), np.empty_like(J), np.empty_like(watch[1]), np.empty_like(watch[2])
+    # end[::1] has the type of the strided view y, so Numba compiles the large kernels only once.
+    _rhs_jac_crossings(end[::1], p, pg, half_f, half_J, rates, G, D)
+    counters[0] += 1
+    counters[1] += 1
+    if not _half_step(end[::1], p, pg, h, half_f, half_J, original, lu, b, matrix, pivots, stages, end, counters):
+        return np.inf
+    if below:
+        return np.inf
+    norm = 0.0
+    for i in range(len(y)):
+        ratio = abs(end[i] - trial[i]) / (atol[i] + rtol * max(abs(y[i]), abs(trial[i])))
+        if not np.isfinite(ratio) or end[i] < lower[i] <= trial[i]:
+            return np.inf
+        norm = max(norm, ratio)
+    if norm <= 1.0:
+        trial[:] = end
+    return norm
+
+
+@jit
+def _use_retry(crossed, kind, t, h, shrink):
+    if crossed[kind] < _CROSSING_LIMIT and t + h * shrink > t:
+        crossed[kind] += 1
+        return True
+    return False
+
+
+@jit
+def _crossing_control(y, p, pg, t, h, f, stages, J, original, lu, b, matrix, pivots, late, rates, watch, lower, rtol,
+                      atol, tries, limit, crossed, counters):
+    # Return the factor of a retry, or 1.
+    k1, trial = stages[0], stages[4]
+    unresolved = missed = False
+    norm = _crossing_norm(y, h, stages, J, original, lu, b, matrix, pivots, late, rates, watch, rtol, atol, counters)
+    if norm > 1.0:
+        shrink = _clip(0.9 / norm, _CROSSING_MIN_FACTOR, _CROSSING_MAX_FACTOR)
+        if _use_retry(crossed, 0, t, h, shrink):
+            return shrink
+        unresolved = True
+    if _hidden(y, p, pg, k1, rates, watch[0]):
+        norm = _halves_norm(y, p, pg, h / 2, f, J, original, lu, b, matrix, pivots, trial, rates, watch, lower, rtol,
+                            atol, counters)
+        if norm > 1.0:
+            shrink = _clip(0.9 * norm ** -0.5, _LATE_START_MIN_FACTOR, _LATE_START_MAX_FACTOR)
+            # Keep half of the attempts for the ordinary steps.
+            if 2 * tries < limit and t + h * shrink > t:
+                return shrink
+            missed = True
+    if not unresolved:
+        shrink = _late_start(y, p, pg, trial, k1, h, matrix, late, rates, watch, rtol, atol, counters)
+        if shrink < 1.0:
+            if _use_retry(crossed, 1, t, h, shrink):
+                return shrink
+            unresolved = True
+    if unresolved or missed:
+        counters[7] += 1
+    return 1.0
+"""
+
+
 CROSSING_DENSE_SOURCE = r"""
 
 @jit
@@ -577,12 +674,24 @@ _CROSSING_EDITS = (
      '        tries += 1\n'),
 )
 
+_CURVED_EDITS = (
+    *_CROSSING_EDITS[:-1],
+    ('        tries += 1\n',
+     '        if norm <= 1.0:\n'
+     '            shrink = _crossing_control(y, p, pg, t, step, f, stages, jacobian, original, sparse_lu, b, matrix,\n'
+     '                                       pivots, late, rates, watch, lower, rtol, atol, tries, limit,\n'
+     '                                       crossed, counters)\n'
+     '            if shrink < 1.0:\n'
+     '                norm, factor = 2.0, shrink\n'
+     '        tries += 1\n'),
+)
 
-def crossing_driver():
+
+def crossing_driver(curved=False):
     """Add crossing control to the existing driver after the acceptance tests."""
     source = SOURCE
-    for anchor, replacement in _CROSSING_EDITS:
+    for anchor, replacement in _CURVED_EDITS if curved else _CROSSING_EDITS:
         if source.count(anchor) != 1:
             raise RuntimeError(f'ROS3 crossing driver expected one occurrence of {anchor!r}')
         source = source.replace(anchor, replacement)
-    return source + CROSSING_SOURCE
+    return source + CROSSING_SOURCE + (CURVED_SOURCE if curved else '')
