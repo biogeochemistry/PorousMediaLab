@@ -41,6 +41,7 @@ class ReactionSolverStats:
     Backend calls count successful compiled integrations. The last backend
     and its fallback describe ROS3 routing. SciPy routing has its own fields.
     Crossing steps accepted when no crossing retry is available count as unresolved.
+    If ROS3 takes a step again as two halves, these count as evaluations, not as attempts.
     """
 
     calls: int = 0
@@ -363,6 +364,65 @@ class _Integration:
             shrink = min(max(0.9 / norm, _CROSSING_MIN_FACTOR), _CROSSING_MAX_FACTOR)
             self._retry_crossing(0, k, node, h, shrink, factor, accept, unresolved)
 
+    def _halves(self, program, constants, nodes, h, y):
+        """Take each step again as two steps of length h. Return both ends, the second is infinite if it fails."""
+        work = vars(self.work).copy()
+        try:
+            half, _, valid, _, _ = _ros3_step(
+                program, constants, nodes, y, self.f[:, nodes], self.J[nodes], h, self.eye, self.work)
+            half = np.where(valid, half, y)
+            f, J = program.rhs_jac(half, constants, nodes)
+            self.work.rhs_calls += 1
+            self.work.jac_calls += 1
+            self.work.rhs_node_evals += len(nodes)
+            self.work.jac_node_evals += len(nodes)
+            end, _, complete, _, _ = _ros3_step(program, constants, nodes, half, f, J, h, self.eye, self.work)
+            return np.array([half, np.where(valid & complete, end, np.inf)])
+        except ValueError:
+            # NumPy cannot evaluate the rates of some cell. It must not change the other cells.
+            if len(nodes) == 1:
+                return np.full((2, *y.shape), np.inf)
+            vars(self.work).update(work)  # Each cell starts again. Do not count the evaluations of the batch.
+            return np.concatenate([self._halves(program, constants, nodes[[k]], h[[k]], y[:, [k]])
+                                   for k in range(len(nodes))], axis=2)
+
+    def _control_curved(self, program, constants, rtol, atol, lower, nodes, step, y, trial, k1, factor, accept,
+                        unresolved, max_attempts):
+        """Compare a step with its two halves if the second stage finds a curved clamp below its threshold.
+
+        The step holds the linear form of an argument such as Fe * S - K at zero, but the product of the changes can
+        take the second stage below zero. The clamp hides that from the solution and from the error estimate. Keep the
+        end of the halves if both ends agree.
+        """
+        watched = accept & self.curved[:, None] & (self.crossings[0][:, nodes] > 0.0)
+        picks = np.flatnonzero(watched.any(axis=0))
+        if not picks.size:
+            return
+        second = program.rhs_clamps(y[:, picks] + k1[:, picks], constants, nodes[picks])
+        picks = picks[(watched[:, picks] & (second < 0.0)).any(axis=0)]
+        if not picks.size:
+            return
+        half, end = trial.copy(), trial.copy()
+        half[:, picks], end[:, picks] = self._halves(program, constants, nodes[picks], step[picks] / 2, y[:, picks])
+        scale = atol + rtol * np.maximum(np.abs(y), np.abs(trial))
+        norm = np.max(np.abs(end - trial) / scale, axis=0)
+        norm[~np.isfinite(norm)] = np.inf
+        if lower is not None:
+            floor = lower[:, None] if lower.ndim == 1 else lower
+            # The halves must not cross a floor that the whole step respects.
+            below = ((end < floor) & (trial >= floor)).any(axis=0)
+            norm[below | _crosses_floor(y, self.f[:, nodes], half, lower)] = np.inf
+        agree = norm <= 1.0
+        trial[:, agree] = end[:, agree]
+        for k in np.flatnonzero(accept & ~agree):
+            shrink = min(max(0.9 * norm[k] ** -0.5, _LATE_START_MIN_FACTOR), _LATE_START_MAX_FACTOR)
+            t, tries = self.t[nodes[k]], self.tries[nodes[k]]
+            # Keep half of the attempts for the ordinary steps.
+            if 2 * tries < max_attempts and t + step[k] * shrink > t:
+                accept[k], factor[k] = False, shrink
+            else:
+                unresolved[k] = True
+
     def _control_late_starts(self, program, constants, rtol, atol, nodes, step, y, trial, k1, factor, accept,
                              unresolved):
         # ROS3 evaluates no stage after y + k1, so the trial state can miss a rate that starts later.
@@ -402,6 +462,7 @@ class _Integration:
         self._check_initial()
         rates = len(program.crossings)
         if rates:
+            self.curved = np.isin(np.arange(rates), program.ir.curved)
             species, size = self.Y.shape
             self.crossings = (np.empty((rates, size)), np.empty((rates, species, size)),
                               np.empty((species, rates, size)))
@@ -424,6 +485,10 @@ class _Integration:
             if rates:
                 unresolved = np.zeros(len(nodes), dtype=bool)
                 self._control_crossings(nodes, step, y, trial, k1, factors, rtol, atol, factor, accept, unresolved)
+                hidden = np.zeros(len(nodes), dtype=bool)
+                self._control_curved(program, constants, rtol, atol, floors, nodes, step, y, trial, k1, factor,
+                                     accept, hidden, max_attempts)
+                # Test late starts at the end that the step keeps, also if a curved argument is unresolved.
                 late = nodes, step, y, trial, k1, factor, accept, unresolved
                 try:
                     self._control_late_starts(program, constants, rtol, atol, *late)
@@ -433,7 +498,7 @@ class _Integration:
                     for k in range(len(nodes)):
                         with suppress(ValueError):
                             self._control_late_starts(program, constants, rtol, atol, *(a[..., k:k + 1] for a in late))
-                self.work.node_crossing_unresolved += int(np.count_nonzero(unresolved))
+                self.work.node_crossing_unresolved += int(np.count_nonzero((unresolved | hidden) & accept))
             self._advance(nodes, step, trial, factor, accept, positivity)
 
 
