@@ -77,7 +77,7 @@ With `negative_policy='clip'`, a species that runs out inside a reaction step ca
 | Reaction solver | Mass created per node and step |
 | --- | --- |
 | `batched_stiff`, operator-split | About one `atol`, or $1.4 \times 10^{-14}$ of the initial profile peak if that is larger, for a sink that vanishes with its reactant and completes with the depletion floor. The 4.34.0 tests reached about `0.56 * k * dt` for a Monod sink with `Km` far below `k * dt` and about `0.8 * k * dt` for a fast-dissolving mineral. |
-| `rk4`, `butcher5` | Up to `k * dt`, and more for `k * A / (Km + A)`, because a negative `A` can come close to `-Km`. These solvers have no error control. |
+| `rk4`, `butcher5` | About round-off for a sink that vanishes with its reactant: the solver repeats the step in this node and leaves the species out after its run-out. Up to `k * dt` for a sink that ignores its reactant (`R = k`). These solvers have no error control, so the products can still be wrong, see below. |
 | `scipy`, `scipy_sequential` | In a test with a Monod sink (`Km = 1e-9`, `k * dt = 0.1`) at default tolerances: 0.7 times `atol` with `'LSODA'`, 2 times with `'Radau'`, 14 times with `'BDF'` and 335 times with `'RK45'`. A smaller `Km` can give more. With a fast-dissolving mineral and the same `k * dt`: about `0.2 * k * dt` with `'LSODA'`. |
 | `batched_stiff` with `coupling='monolithic'` | Up to `0.5 * k * dt` in the same test at default tolerances. A metal that precipitates completely gave up to twice the right amount of mineral. |
 
@@ -86,13 +86,17 @@ With `negative_policy='clip'`, a species that runs out inside a reaction step ca
 - `model.mass_balance()['O2'].clamp` is the amount that clipping added. Compare it with `.reaction`.
 - A balance can still satisfy `closes()` because clipping is a term in the balance.
 - `model.clamp_count.beyond_tolerance` above zero means that at least one clip was larger than the tolerance. `max_correction` is the largest one.
-- For `rk4` and `butcher5`, `solve()` checks the initial state for `ReactionStepWarning`. A warning can signal inaccurate product amounts. Check the balance and the products for depletion that develops later in the run.
+- For `rk4` and `butcher5`, `solve()` checks only the initial state for `ReactionStepWarning`. The warning can appear although the products are right, for example at an O2 front with a small `Km`. There is no warning if the fast rate starts later in the run. Compare the products with a `batched_stiff` run.
 - The concentration of the species itself can look right. Check its products.
 
 **What to do**
 
 - Use operator-split `batched_stiff` when a species can run out.
-- With `rk4` and `butcher5`, a smaller `dt` may not help if `Km` is small. Set `negative_policy='raise'` to stop at the first such step.
+- With `rk4` and `butcher5`, the products can be far too small if two species turn into each other and both are used up in the same step, such as Fe2 and Fe3 in a boundary cell with a fixed concentration of 0. In a test model, the turnover in this cell was 0.35 (`rk4`) and 0.48 (`butcher5`) instead of 8.76. Earlier versions gave 4.40 and 8.11. A smaller `dt` does not help there, the balance closes, and there can be no warning. `batched_stiff` gives the right turnover. A chain of three or more species that are all used up in such a cell can lose a part of its product in the same way.
+- With `rk4` and `butcher5`, a rate that depends on the small concentration left of a used-up species can be wrong while other reactions supply that species. Examples are an inhibition such as `Ki / (Ki + O2)`, or two sinks of O2 with very different `Km`. In a test model with `k * dt = 0.1`, 22 % of the supply went to the wrong sink.
+- Use `batched_stiff` for such models, or set `negative_policy='raise'` to stop at the first step in which a species runs out. With `rk4` and `butcher5`, a smaller `dt` does not always help.
+- If `rk4` or `butcher5` cannot use the repeated step, because it is not finite or takes a `'raise'` species below 0, the node keeps the ordinary step, and the model gives one `RuntimeWarning`. Clipping can create mass there.
+- With `rk4` and `butcher5`, `A / (A + B)` is `NaN` when both species are used up, and the run can continue without a message. Add a small constant: `A / (A + B + 1e-6)`.
 - With SciPy solvers, lower `rtol` and `atol`.
 - With `coupling='monolithic'` and `'clip'`, a species that runs out can still create product. `mass_balance()[name].clamp` is the amount that clipping added back to this species, not the amount of product. `clamp_count.beyond_tolerance` counts only clips above the tolerance. Use operator split, or set `negative_policy='raise'`: the solver then takes smaller steps or stops with an error. A smaller `dt` or lower tolerances helped only in a few of the tests.
 

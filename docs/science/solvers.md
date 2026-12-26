@@ -31,6 +31,8 @@ In operator-split mode, unsupported expressions or non-finite Jacobians emit `Re
 
 Fixed-step explicit 4th-order Runge-Kutta and 5th-order Butcher integrators evaluated with `numexpr`. Accuracy and stability depend directly on `dt`; `rtol`, `atol`, and `scipy_method` are ignored.
 
+If a step takes a `negative_policy='clip'` species below 0 and below its start value in a node, the solver repeats the step there. It runs up to the time at which the species is used up, sets the species to 0 and runs the rest of the step without it. If other reactions still supply the species, one more run contains a trace of it, and the solver mixes both runs so that the species reacts as fast as it is supplied. Reactions that need two used-up species, such as the precipitation of FeS, get a further run. A step with one such species costs three ordinary steps, or four if the species has a supply. Further species in the same step cost more. The step then no longer has the 4th or 5th order. All other steps are unchanged. See [Species that run out inside a step](../how-to/checks-and-mass-balance.md#species-that-run-out-inside-a-step) for the limits.
+
 ## Monolithic coupled solver (`coupling='monolithic'`)
 
 Integrates the coupled spatial-chemical system over each outer `step(dt)` with an adaptive 3rd-order L-stable Rodas3 method:

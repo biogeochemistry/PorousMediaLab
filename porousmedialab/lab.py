@@ -3093,16 +3093,18 @@ class Lab:
     def reactions_integrate(self, i):
         self._require_step_stage('reactions_integrate')
         dcdt = self._reaction_dcdt()
-        C_new, rates_per_elem, rates_per_rate = desolver.ode_integrate(
-            self.profiles,
-            dcdt,
-            self.rates,
-            self._expression_constants(),
-            self.dt,
-            solver=self.ode_method,
-            functions=self._expression_functions(),
-            non_negative_rates=self.non_negative_rates)
+        step = (self.profiles, dcdt, self.rates, self._expression_constants(), self.dt)
+        options = dict(solver=self.ode_method, functions=self._expression_functions(),
+                       non_negative_rates=self.non_negative_rates)
         policies = self._negative_policies()
+        followed = {**policies, 'pH': 'allow'} if self._has_acid_base() else policies  # a calculated pH can be below 0
+        (C_new, rates_per_elem, rates_per_rate), kept = desolver._follow_run_outs(
+            desolver.ode_integrate(*step, **options), followed, *step, **options)
+        if kept:
+            self._warn_clip_once(
+                f"{self.ode_method}: a 'clip' species runs out in {kept} node(s), but the corrected step is not "
+                "finite or takes a 'raise' species below 0. The ordinary step is kept there. "
+                "Clipping can create mass there. Use a smaller dt or ode_method='batched_stiff'.")
         names = tuple(policies)
         raw = np.asarray([C_new[name] for name in names])
         self._commit_negative_policy(i, names, raw, floor=0.0, policies=policies)
@@ -3308,15 +3310,16 @@ class Lab:
             **counters)
 
     def _warn_clip_repeat(self, cause, count):
-        if self.__dict__.get('_clip_repeat_warned', False):
-            return
-        warnings.warn(
+        self._warn_clip_once(
             f'batched_stiff: {cause}. '
             f"{count} node(s) solved again without the 'clip' depletion check. "
             'Clipping can create mass there. Set atol at or below the smallest '
-            'half-saturation constant, or use a smaller dt.',
-            RuntimeWarning, stacklevel=_reaction_warning_stacklevel())
-        self._clip_repeat_warned = True
+            'half-saturation constant, or use a smaller dt.')
+
+    def _warn_clip_once(self, message):
+        if not self.__dict__.get('_clip_repeat_warned', False):
+            warnings.warn(message, RuntimeWarning, stacklevel=_reaction_warning_stacklevel())
+            self._clip_repeat_warned = True
 
     def _warn_reaction_backend(self, key, reason, location, message):
         notices = self.__dict__.setdefault('_reaction_fallback_warnings', set())

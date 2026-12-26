@@ -1254,6 +1254,130 @@ def ode_integrate(C0, dcdt, rates, coef, dt, solver='rk4', *, functions=None,
     return step(C0, stage)
 
 
+def _follow_run_outs(ordinary, policies, C0, dcdt, rates, coef, dt, solver, functions, non_negative_rates):
+    """Repeat an explicit step in the cells where it takes a 'clip' species below 0.
+
+    The new step runs up to the time at which the first species is used up, and
+    goes on without it. If other reactions still supply a used-up species, a run
+    with a trace of it and the run without it are mixed so that exactly the
+    supply is used up. Each run holds whole reactions, so the mixture does too.
+
+    A run is used only for the time it covers. If it does not confirm the time
+    of the run-out, what is left of the species counts as a supply that is
+    spread evenly over the rest of the step.
+
+    Return the step, and the number of cells that keep the ordinary one because
+    the new one is not finite or takes a 'raise' species further below 0.
+    """
+    names, count = list(C0), len(C0)
+    start, end = np.array(list(C0.values())), np.array(list(ordinary[0].values()))
+    clip, guarded = (np.array([policies[name] == policy for name in names])[:, None] for policy in ('clip', 'raise'))
+    hit = (clip & (end < 0) & (end < start)).any(axis=0)
+    if not hit.any():
+        return ordinary, 0
+    step, functions = _rk4_step if solver == 'rk4' else _butcher5_step, _ordered_functions(functions)
+    at = np.arange(hit.size)
+
+    def table(result):
+        return np.array([np.broadcast_to(row, hit.shape) for part in result[1:] for row in part.values()])
+
+    # A run that moves a species further than this is unstable.
+    huge = 1e8 * np.fmax(np.abs(start), np.abs(table(ordinary)[:count])).max(axis=0)
+
+    def run(share, trace=np.zeros_like(start)):
+        """Increments per full step, mean rates and which species have no trace, over the next ``share`` of the step."""
+
+        def stage(conc):
+            read = {name: np.where(gone[row], trace[row], np.abs(value) if clip[row] else value)
+                    for row, (name, value) in enumerate(conc.items())}
+            return _k_loop(read, rates, dcdt, coef, dt * share, non_negative_rates, functions)
+
+        flow = table(step(dict(zip(names, start + done[:count])), stage))
+        flow[:count] /= share
+        return np.vstack([flow, trace == 0])
+
+    def balanced(share):
+        """As ``run``, but the used-up species react as fast as they are supplied."""
+        stock = np.where(gone, np.maximum(start + done[:count], 0), 0.0)
+        spent = np.where(left > 0, stock / left, 0.0)  # per full step, so that nothing is left at its end
+        flow = without = run(share)
+        turns, traces, earlier = np.zeros_like(start), np.zeros_like(start), []
+        for turn in range(2 * count):  # the second time with the others: a reaction can need two used-up species
+            supply = np.where(gone & (turns <= turn // count), np.maximum(flow[:count] + spent, 0), 0.0)
+            row = supply.argmax(axis=0)  # in each cell the species with the largest supply first
+            supply = supply[row, at]
+            if not (supply > 0).any():
+                continue
+            trace = traces * (turn >= count)
+            trace[row, at] = np.maximum(0.03 * supply * share, 0.5 * stock[row, at])
+            present = run(share, trace)
+            # Later, beside others, only what is supplied counts. The stock is soon gone.
+            traces[row, at] = np.where(supply > 0, np.maximum(0.03 * flow[row, at] * share, 0), traces[row, at])
+            change = present - without
+            for other, effect in earlier:  # keep the earlier species in balance
+                kept = effect[other, at] < 0
+                change = change - np.where(kept, change[other, at] / effect[other, at], 0.0) * effect
+                change[other, at] = np.where(kept, 0.0, change[other, at])
+            uses = (supply > 0) & (change[row, at] < 0)
+            change = np.where(uses, change, 0.0)
+            # Up to the first limit: a used-up species has lost what is supplied, a reaction would run backwards, or a
+            # species would react faster than it can. No limit is a species that already loses more than is supplied,
+            # to a reaction that ignores it. fmin, because a rate such as 1 / A is infinite without A.
+            less = np.vstack([gone & (flow[:count] >= -spent), (np.minimum(without, present) >= 0)[count:]]) & (change < 0)
+            rest = np.maximum(np.vstack([flow[:count] + spent, flow[count:]]), 0)
+            mix = np.where(uses, np.fmin.reduce(np.where(less, rest / -change, np.inf)), 0.0)
+            flow = flow + mix * change
+            empty = less & (rest <= -(1 + 1e-14) * mix * change)  # exactly, without round-off
+            flow[:count] = np.where(empty[:count], -spent, flow[:count])
+            # Two unstable runs that cancel each other leave no valid digits.
+            flow[:count][(np.abs(mix * change[:count]) > huge) & (np.abs(flow[:count]) < huge)] = np.nan
+            earlier.append((row, change))
+            turns[row, at] += np.where(uses, 2, supply > 0)
+        return flow[:-count]
+
+    def run_out(flow):
+        """The row of the species that runs out first at this ``flow``, and after which part of the step (inf: none)."""
+        state = start + done[:count]
+        short = clip & ~gone & (flow[:count] < 0) & (state + left * flow[:count] < 0)
+        when = np.where(short, np.where(state > 0, -state / flow[:count], 0.0), np.inf)
+        first = when.argmin(axis=0)
+        return first, when[first, at]
+
+    with np.errstate(all='ignore'):
+        gone, left, flow = np.zeros_like(start, dtype=bool), np.ones(hit.size), table(ordinary)
+        done = np.zeros_like(flow)
+        for _ in names:
+            first, when = run_out(flow)
+            cells = np.isfinite(when)
+            if not cells.any():
+                break
+            expected = np.where(cells, when, 0.0)
+            near = balanced(0.99 * expected) if expected.any() else flow  # at the run-out a Monod rate would be 0
+            then, when = run_out(near)
+            if (early := (when > 0) & (when < 0.95 * expected)).any():  # once more, over the time that was found
+                expected = np.where(early, when, expected)
+                near = balanced(0.99 * expected)
+                then, when = run_out(near)
+            fits = (expected > 0) & (when > 0.8 * expected)
+            out = cells & ((expected == 0) | fits & (when < 1.05 * expected))
+            flow, first = np.where(fits, near, flow), np.where(fits & out, then, first)
+            part = np.where(fits, np.where(out, when, 0.99 * expected), 0.0)
+            done, left = done + part * flow, left - part
+            done[first, at] = np.where(out & (start[first, at] >= 0), -start[first, at], done[first, at])
+            gone[first, at] |= cells
+            flow = np.where(cells, balanced(left), flow)
+        slip = 1e-14 * (np.abs(start) + np.abs(done[:count]) + np.abs(left * flow[:count]))  # round-off
+        done += left * flow
+        done[:count] = np.where(gone & (start >= 0) & (np.abs(start + done[:count]) < slip), -start, done[:count])
+        new = start + done[:count]
+        lower = np.minimum(end, 0) - 1e-12 * np.where(gone, np.maximum(np.abs(start), np.abs(end)), 0).max(axis=0)
+        use = hit & (np.isfinite(new) & ~(guarded & (new < lower))).all(axis=0)
+        done = np.where(use, done, table(ordinary))
+        kept = np.count_nonzero(hit & ~use & np.isfinite(end).all(axis=0))
+    new = dict(zip(names, np.where(use, new, end)))
+    return (new, dict(zip(names, done)), dict(zip(rates, done[count:]))), kept
+
+
 def _legacy_numpy_scalar(value):
     """Match the literals emitted for finite NumPy scalars in the SciPy backend."""
     if isinstance(value, (np.number, np.bool_)) and not isinstance(value, np.timedelta64):

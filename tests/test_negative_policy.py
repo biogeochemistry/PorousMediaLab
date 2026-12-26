@@ -156,14 +156,14 @@ def test_t5_counter_matches_raw_monod_commits(method, monkeypatch):
 
         monkeypatch.setattr(model, '_clip_reaction_concentrations', observe_clip)
     else:
-        integrate = desolver.ode_integrate
+        follow = desolver._follow_run_outs
 
         def observe_explicit(*args, **kwargs):
-            result = integrate(*args, **kwargs)
+            result, kept = follow(*args, **kwargs)
             spy(result[0], result[0].values())
-            return result
+            return result, kept
 
-        monkeypatch.setattr(desolver, 'ode_integrate', observe_explicit)
+        monkeypatch.setattr(desolver, '_follow_run_outs', observe_explicit)
 
     model.solve(verbose=False)
     snapshot = model.clamp_count
@@ -171,8 +171,8 @@ def test_t5_counter_matches_raw_monod_commits(method, monkeypatch):
     assert snapshot.by_species == {name: count for name, count in expected[0].items() if count}
     assert snapshot.total == sum(expected[0].values())
     assert snapshot.beyond_tolerance == sum(expected[1].values()) > 0
-    # The explicit schemes also overshoot O2 on this stiff fixture.
-    assert (expected[1]['O2'] == 0) == (method in ADAPTIVE)
+    # OM goes below zero because its sink ignores it. O2 does not.
+    assert expected[1]['O2'] == 0
     if method == 'batched_stiff':
         _assert_reconciled(model)
     with pytest.raises(FrozenInstanceError):

@@ -306,6 +306,7 @@ def test_t6_reacting_open_column(kind, splitting, method, policy):
 def test_t6_clipping_contributes_positive_mass(splitting):
     model = _reacting_column('rk4', splitting)
     model.set_constants(k=400.)
+    model.rates['R'] = 'k'  # ignores its reactants, so it still takes them below 0
     model.solve(verbose=False)
     balance = model.mass_balance()
     assert model.clamp_count.total > 0

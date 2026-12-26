@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- With `rk4` and `butcher5`, a `negative_policy='clip'` species that runs out inside a step no longer creates product, if its sinks vanish with it. Earlier versions set the species back to 0 but kept the turnover of the whole step in the products, up to 3.3 times the right amount at an O2 front with a small `Km`, while `mass_balance().closes()` was True. The solver now repeats such a step in the node: up to the time at which the species is used up, and then without it. Results change where a `'clip'` species runs out inside a step. All other steps are unchanged.
+- Such a step of `rk4` and `butcher5` now costs more: three ordinary steps for one species, four if the species still has a supply, and more if several species run out. In the sediment column of the tutorial, 400 steps took about 8 s with `rk4` (0.9 s before), 14 s with `butcher5` and 8 s with `batched_stiff`.
+- A model with both `'clip'` and `'raise'` species can now stop with `NegativeConcentrationError` where it finished before, because it reaches other concentrations.
+- The products of `rk4` and `butcher5` can still be wrong, most of all if two species turn into each other and both are used up in the same step in a boundary cell with a fixed concentration of 0. The turnover there can be much smaller than in earlier versions (0.35 instead of 4.40 with `rk4`, right is 8.76). Use `batched_stiff` for such models.
+- If the new step is not finite or takes a `'raise'` species below 0, the node keeps the ordinary step and the model gives one `RuntimeWarning`.
+
 ## [4.35.5] - 2026-12-26
 
 ### Fixed
