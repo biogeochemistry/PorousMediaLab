@@ -1,0 +1,79 @@
+name: Monolithic clip-depletion timing
+
+on:
+  push:
+    branches: [bench/clip-depletion]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monolithic-clip-depletion-timing
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    name: timing (${{ matrix.top }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        top: [fixed, reservoir]
+    env:
+      BENCHMARK: benchmarks/benchmark_monolithic_step_cost.py
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Resolve benchmark refs
+        id: refs
+        run: |
+          base="$(python3 "$BENCHMARK" --ref base)"
+          target="$(python3 "$BENCHMARK" --ref target)"
+          test "$(git rev-parse HEAD^)" = "$target"
+          printf 'base=%s\ntarget=%s\n' "$base" "$target" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.refs.outputs.base }}
+          path: base
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.refs.outputs.target }}
+          path: target
+          persist-credentials: false
+
+      - name: Verify identical lockfile
+        run: cmp base/poetry.lock target/poetry.lock
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: snok/install-poetry@v1
+        with:
+          version: 2.5.1
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+
+      - name: Install locked benchmark dependencies
+        run: poetry install --no-interaction --only main --no-root -E fast
+
+      - name: Check verdict calculations
+        run: poetry run python "$BENCHMARK" --self-test
+
+      - name: Compare Vansjo steps (${{ matrix.top }})
+        run: poetry run python "$BENCHMARK" --top "${{ matrix.top }}" --compare base target "${RUNNER_TEMP}/vansjo-results"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: clip-depletion-timing-${{ matrix.top }}
+          path: ${{ runner.temp }}/vansjo-results/blocks.json
+          if-no-files-found: error
