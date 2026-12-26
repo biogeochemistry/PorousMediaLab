@@ -24,9 +24,10 @@ jobs:
           python-version: "3.11"
 
       - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          version: 2.5.1
+        env:
+          PIP_RETRIES: "10"
+          PIP_DEFAULT_TIMEOUT: "60"
+        run: pipx install --python "$(command -v python)" "poetry==2.5.1"
 
       - name: Verify release tag and source versions
         id: release
