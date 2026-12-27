@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The guide on species and reactions now recommends `where(Ca > K, Ca - K, 0)` for hand-written clamps. A clamp that is on at its threshold, such as `where(Ca >= K, Ca - K, 0)`, can take mineral that should have stayed, without a warning, if a `batched_stiff` step starts exactly at `K`. The solver itself is unchanged.
+
 ## [4.35.9] - 2026-12-27
 
 ### Fixed
