@@ -634,6 +634,10 @@ def _located_roots(graph, entries, rate_entries):
         located.extend((f'rates[{r}]', i) for r, _, mask, partial in rate_entries for i in (mask, partial))
     if graph.ph_root is not None:
         located.append((0, graph.ph_root))
+    for rate, (arg, gradient, feeds) in enumerate(graph.crossings):
+        label = f'clamp[{rate}]'
+        located.append((label, arg))
+        located.extend((label, value) for _, value in (*gradient, *feeds))
     return located
 
 
@@ -645,10 +649,6 @@ def lower(program, species=None, *, include_rates=False):
     rate_entries = _rate_jacobian_entries(graph) if include_rates else None
     located = _located_roots(graph, entries, rate_entries)
     crossings = graph.crossings
-    for rate, (arg, gradient, feeds) in enumerate(crossings):
-        label = f'clamp[{rate}]'
-        located.append((label, arg))
-        located.extend((label, value) for _, value in (*gradient, *feeds))
     roots = [root for _, root in located]
     reachable = ir._reachable(nodes, roots)
     # Large scalar integers inside a hoisted expression keep Python semantics.

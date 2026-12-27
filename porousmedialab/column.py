@@ -2457,6 +2457,35 @@ class Column(ColumnPlottingMixin, Lab):
             out = replace(out, stats=replace(out.stats, recompiles=out.stats.recompiles + sig_delta))
         return out
 
+    def _monolithic_passes(self, tr, prog, atol):
+        clip = _monolithic.clip_rows(self, prog)
+        raised = _monolithic.clip_rows(self, prog, 'raise')
+        clip_floor = _monolithic.clip_floor(atol, clip, raised)
+        crossings = prog is not None and bool(prog.crossings)
+        passes = [(clip_floor, _monolithic_checks.CROSSING_LIMIT)]
+        if raised and (clip or crossings):
+            # Without the tests that cover the 'raise' species on their own. All other checks stay.
+            passes.append((np.where(np.isnan(clip_floor), -inf, clip_floor), _monolithic_checks.CROSSING_LIMIT))
+        if clip or raised or crossings:
+            # This pass takes the steps of a solver without the checks. If it fails too, its error stands.
+            passes.append((np.full(tr.S_tot, -inf), -1))
+        return passes, bool(clip or raised)
+
+    @staticmethod
+    def _solve_monolithic_passes(advance, passes):
+        failed = spent = None
+        for checked, crossing_limit in passes:
+            try:
+                out = advance(checked, crossing_limit)
+                break
+            except MonolithicSolverError as error:
+                if checked is passes[-1][0]:
+                    raise
+                failed = failed or error
+                spent = _monolithic.merge_monolithic_stats(spent, error._work)
+        out = replace(out, stats=_monolithic.merge_monolithic_stats(spent, out.stats))
+        return out, failed, crossing_limit
+
     def _monolithic_step(self, width):
         if not self.species:
             empty = _monolithic.MonolithicSolverStats(backend=self.reaction_backend)
@@ -2478,20 +2507,10 @@ class Column(ColumnPlottingMixin, Lab):
         atol = self._reaction_atol()
         floor, commit_floor, ntols = _monolithic.positivity_floor(self, tr, Y0, policies)
         res_floor, commit_res_floor = _monolithic.reservoir_floor(self, tr, Y0, res, policies, ntols)
-        clip = _monolithic.clip_rows(self, prog)
-        raised = _monolithic.clip_rows(self, prog, 'raise')
-        clip_floor = _monolithic.clip_floor(atol, clip, raised)
-        crossings = prog is not None and bool(prog.crossings)
-        passes = [(clip_floor, _monolithic_checks.CROSSING_LIMIT)]
-        if raised and (clip or crossings):
-            # Without the tests that cover the 'raise' species on their own. All other checks stay.
-            passes.append((np.where(np.isnan(clip_floor), -inf, clip_floor), _monolithic_checks.CROSSING_LIMIT))
-        if clip or raised or crossings:
-            # This pass takes the steps of a solver without the checks. If it fails too, its error stands.
-            passes.append((np.full(tr.S_tot, -inf), -1))
+        passes, check_species = self._monolithic_passes(tr, prog, atol)
 
         def advance(checked, crossing_limit):
-            lower = np.concatenate((floor, checked)) if clip or raised else floor
+            lower = np.concatenate((floor, checked)) if check_species else floor
             if self.reaction_backend == 'compiled':
                 return self._monolithic_run_compiled(
                     tr, res, prog, consts, rate_theta, Y0, width, t0, atol, lower, res_floor,
@@ -2502,17 +2521,7 @@ class Column(ColumnPlottingMixin, Lab):
                 MonolithicSolverError, backend='numpy', solver=self._monolithic_banded_solver(tr),
                 crossing_limit=crossing_limit)
 
-        failed = spent = None
-        for checked, crossing_limit in passes:
-            try:
-                out = advance(checked, crossing_limit)
-                break
-            except MonolithicSolverError as error:
-                if checked is passes[-1][0]:
-                    raise
-                failed = failed or error
-                spent = _monolithic.merge_monolithic_stats(spent, error._work)
-        out = replace(out, stats=_monolithic.merge_monolithic_stats(spent, out.stats))
+        out, failed, crossing_limit = self._solve_monolithic_passes(advance, passes)
         self._commit_monolithic_result(tr, res, out, policies, commit_floor, commit_res_floor, ntols, rate_names)
         if failed is not None:
             self._warn_monolithic_repeat(failed, unchecked=crossing_limit < 0)

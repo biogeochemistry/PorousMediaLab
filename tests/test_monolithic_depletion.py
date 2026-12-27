@@ -1125,6 +1125,19 @@ def test_a_negative_result_of_the_repeat_gives_the_error_and_no_warning(backend)
     np.testing.assert_allclose(column.profiles['Q'], 0.02)
 
 
+def test_zero_negative_tol_disables_refill_with_subnormal_atol(backend):
+    column = _column(backend, {}, {}, {}, {}, nodes=3, dt=1.0, tolerance=(0.25, 16.0),
+                     negative_policy='raise', negative_tol=0.0, non_negative_rates=False)
+    column.add_species('B', theta=1.0, init_conc=0.0, mobile=False, atol=1e-316)
+    column.dcdt['B'] = 'where(TIME > 0.4, where(TIME < 0.6, 1.0, 0.0), 0.0) - where(TIME < 0.1, 1.0, 0.0) * B'
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RuntimeWarning)
+        _run(column)
+    assert _work(column) == [1, 1, 0, 0]
+    assert_array_equal(column.profiles['B'], 0.0)
+
+
 def test_the_repeat_is_reported_once_even_as_an_error(backend):
     column = _mineral(backend, ode_max_substeps=20)
     opening = {name: column.profiles[name].copy() for name in column.species}
