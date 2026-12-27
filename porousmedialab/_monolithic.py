@@ -1365,7 +1365,8 @@ def _numpy_holds_back_growth(h, tr, res, program, constants, Y, Ynew, atol, band
     # An entry within one atol of zero is too small for the error test. A released one below zero follows its own rate.
     small = (Y >= -atol[:, None]) & (Y < atol[:, None]) & ~res.pinned_eff
     # The tangent holds a 'raise' species in all nodes in which it has a sink of its own.
-    tested = small & np.where(clip, ran_out & ((Y > 0.0) | np.isfinite(edge)), np.einsum('nss->sn', J_chem) < 0.0)
+    tested = small & np.where(clip, ran_out & ((Y > 0.0) | np.isfinite(edge)),
+                              (edge < 0.0) & (np.einsum('nss->sn', J_chem) < 0.0))
     tested &= clip | ran_out.any() | np.isnan(low)[:, None]
     # A species that ran out in one node is small in others too, and the refill can start there.
     tested |= small & np.isnan(edge) & tested.any(axis=1)[:, None]

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [4.35.10] - 2026-12-27
+## [4.35.10] - 2026-12-28
 
 ### Changed
 - The guide on species and reactions now recommends `where(Ca > K, Ca - K, 0)` for hand-written clamps. A clamp that is on at its threshold, such as `where(Ca >= K, Ca - K, 0)`, can take mineral that should have stayed, without a warning, if a `batched_stiff` step starts exactly at `K`. The solver itself is unchanged.
@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Models with a reacting `'raise'` species can now take internal steps shorter than `16 * eps * max(abs(t), dt)`, with `t` the model time, as models with a reacting `'clip'` species do since 4.35.6. A column step that stopped with `underflow` before can now finish. If a column step of such a model ends with a solver error, for example at `ode_max_substeps`, the solver repeats it with the checks of 4.35.8, and only if this fails too without all checks. The first repeat of each kind that succeeds gives one `RuntimeWarning`.
 - `monolithic_solver_stats` now counts the work of failed solves too, if the solver repeats a column step after a solver error. Before, it counted only the last solve.
 - Compiled monolithic models with a reacting `'clip'` or `'raise'` species recompile once.
+- In NumPy monolithic runs, the check for clamped rates that switch off no longer rejects a step when a change overflows in a species that the rate does not depend on. The compiled check already ignores those changes.
 
 ## [4.35.9] - 2026-12-27
 
