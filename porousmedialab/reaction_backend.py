@@ -408,10 +408,10 @@ def _monolithic_tableau_digest():
     return (_monolithic.GAMMA, _monolithic.A, _monolithic.C, _monolithic.M_VEC, _monolithic.B_VEC)
 
 
-def _monolithic_dispatcher(numba, lowering):
+def _monolithic_dispatcher(numba, lowering, clipped=False):
     """Compile or retrieve the cached monolithic Rodas3 Numba dispatcher."""
-    from porousmedialab import _monolithic_numba
-    template = _monolithic_numba.MONOLITHIC_DRIVER_SOURCE
+    from porousmedialab import _monolithic_checks
+    template = _monolithic_checks.driver(clipped)
     la_digest = _mono_la_digest()
     power_digest = _power_digest()
     key = sha256(repr(('monolithic', lowering.key, _template_digest(template),
@@ -461,7 +461,9 @@ def prepare(model) -> None:
         lowering = reaction_lowering.lower(program, tuple(snapshot.species), include_rates=monolithic)
         lowering.params(constants, snapshot.N)
         if monolithic:
-            _, key, _ = _monolithic_dispatcher(numba or _import_numba(), lowering)
+            from porousmedialab import _monolithic
+            clipped = bool(_monolithic.clip_rows(snapshot, program))
+            _, key, _ = _monolithic_dispatcher(numba or _import_numba(), lowering, clipped)
             model._monolithic_last_dispatcher_key = key
         else:
             _dispatcher(numba or _import_numba(), lowering, snapshot.reaction_threads > 1)
