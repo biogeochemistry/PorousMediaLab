@@ -31,7 +31,7 @@ _COMPARE = {
     ast.Gt: 'gt', ast.GtE: 'ge', ast.Lt: 'lt', ast.LtE: 'le', ast.Eq: 'eq', ast.NotEq: 'ne',
 }
 _UNARY = {ast.USub: 'neg', ast.UAdd: 'pos', ast.Invert: 'not'}
-_PREDICATES = frozenset(_COMPARE.values()) | {'and', 'or', 'not'}
+_PREDICATES = frozenset(_COMPARE.values()) | {'and', 'or', 'not', 'falls'}
 _CROSSING_CONTROL = True  # Private comparison switch for crossing control.
 _ALWAYS_NONNEG = _PREDICATES | frozenset(('exp', 'abs', 'relu', 'sqrt', 'ph_alpha'))
 _PRESERVE_NONNEG = frozenset(('add', 'mul', 'div', 'pos'))
@@ -42,6 +42,7 @@ _SOURCE = {
     'eq': '{0} == {1}', 'ne': '{0} != {1}', 'and': '{0} & {1}', 'or': '{0} | {1}',
     'not': '~{0}', 'where': 'np.where({0}, {1}, {2})', 'relu': '{0} * ({0} > 0)',
     'sign': 'np.sign({0})',
+    'falls': '{0} < 0',  # NaN gives False here, but makes the result of a comparison NaN
     **{name: f'np.{name}({{0}})' for name in sorted(_FUNCTIONS - {'where'})},
 }
 
@@ -198,8 +199,8 @@ def _merge_kind(lkind, rkind):
 class _Tangents:
     """Forward-mode derivatives, with absent directions represented structurally."""
 
-    def __init__(self, graph, closed=()):
-        self.graph, self.closed = graph, closed
+    def __init__(self, graph, closed=(), monolithic=False):
+        self.graph, self.closed, self.monolithic = graph, closed, monolithic
         self.add = graph.add
         self.zero, self.one = graph.lit(0.0), graph.lit(1.0)
         self._zero_raw = {}
@@ -209,6 +210,7 @@ class _Tangents:
         self._unsafe_mask = set()
         self._state = []
         self._nonneg_memo = {}
+        self._inclusive, self._outputs = {}, ()
 
     def _depends_on_state(self, index):
         nodes, state = self.graph.nodes, self._state
@@ -519,6 +521,8 @@ class _Tangents:
             return {}
         if op == 'where':
             condition, yes, no = args
+            if index in self._inclusive:
+                condition = self._moving_side(condition, previous, *self._inclusive[index])
             return self._where(condition, previous[yes], previous[no])
         directions = [previous[arg] for arg in args]
         if not any(directions):
@@ -527,10 +531,36 @@ class _Tangents:
             return self._unary(op, args[0], directions[0], index)
         return self._binary(op, args, *directions, index)
 
-    def _hand_clamp(self, condition, value, zero, signs):
-        """Recognize the written form of sign * max(z, 0) and return (z, sign, factors).
+    def _moving_side(self, condition, previous, terms, rest, sign, on):
+        """Return the test that selects the slope of a clamp that is on at its threshold, as with ``>=``.
 
-        The value is F * (a - b) or F * (b - a) for the compared terms a and b, or F * a
+        If the difference ``rest`` of the compared terms falls from there, the clamp switches off at once. The
+        crossing checks count it as off, so its slope must be off too. Only the reactions decide. Monolithic runs
+        do not use this rule, because transport can outweigh the reactions there. If the change is NaN, or if the
+        difference depends on an implicit pH, the clamp keeps the slope of its branch.
+        """
+        slopes = previous[rest]
+        if not slopes or -1 in slopes:  # Only tests depend on the state, or an implicit pH takes part.
+            return condition
+        add, equal, change = self.add, self.add('eq', *terms), self.zero
+        unit = add('where', equal, self.one, self.one)  # Keeps the sum in binary64 for constants of other types.
+        for col, (_, slope) in slopes.items():
+            change = add('add' if sign > 0 else 'sub', change, add('mul', add('mul', unit, self._outputs[col]), slope))
+        falls = add('falls', add('where', equal, change, self.zero))
+        return add('and', condition, add('not', falls)) if on else add('or', condition, falls)
+
+    def _register_inclusive(self, index, rest, sign):
+        """Register a recognized clamp for `_moving_side` if it is on at its threshold."""
+        condition, yes, _ = self.graph.nodes[index][1]
+        test, terms, _ = self.graph.nodes[condition]
+        on = self.graph.literal(yes) != 0
+        if not self.monolithic and (test in ('ge', 'le')) == on:
+            self._inclusive[index] = terms, rest, sign, on
+
+    def _hand_clamp(self, condition, value, zero, signs):
+        """Recognize the written form of sign * max(z, 0) and return ((z, sign, factors), rest).
+
+        The value is F * rest. Here rest is a - b or b - a for the compared terms a and b, or a
         if b is 0. The returned factor nodes can include a recognized clamp.
         """
         nodes, literal = self.graph.nodes, self.graph.literal
@@ -558,7 +588,7 @@ class _Tangents:
                     z = z if sign > 0 else self._negate(z)
                     for op, args, side in reversed(path):
                         z = self.add(op, *(z if k == side else arg for k, arg in enumerate(args)))
-                    return z, sign, [args[1 - side] for _, args, side in path]
+                    return (z, sign, [args[1 - side] for _, args, side in path]), rest
             if op == 'mul' and signs[args[0]] > 0:
                 side = 1
             elif op in ('mul', 'div') and signs[args[1]] > 0:
@@ -592,8 +622,9 @@ class _Tangents:
                         if op in ('mul', 'div') else int(nonneg))
             if op == 'where' and (clamp := self._hand_clamp(*args, signs)):
                 # The clamps among its factors belong to z, as in a product of clamps.
-                written[i] = clamp
-                signs[i] = clamp[1]
+                written[i], rest = clamp
+                signs[i] = written[i][1]
+                self._register_inclusive(i, rest, signs[i])
             for side in {'neg': (0,), 'mul': (0, 1), 'div': (0,)}.get(op, ()):
                 # A factor belongs to z, up to the whole rate, as in the automatic clamp.
                 factor = -1 if op == 'neg' else signs[args[1 - side]]
@@ -661,6 +692,7 @@ class _Tangents:
 
     def jacobian(self, seeds, outputs, ph_root=None, *, extra_outputs=None):
         primal = tuple(self.graph.nodes)
+        self._outputs = outputs
         self._unsafe_mask = _unsafe_mask_nodes(primal)
         previous, masks = [], {}
         for index, (op, args, payload) in enumerate(primal):
@@ -1339,8 +1371,8 @@ def _lower_rates(graph, bindings, assigned, plan, rates, non_negative_rates):
     return rate_ids
 
 
-def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, closed):
-    tangents = _Tangents(graph, closed)
+def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, closed, monolithic):
+    tangents = _Tangents(graph, closed, monolithic)
     clamps = tangents.crossing_rates(outputs, rate_ids) if _CROSSING_CONTROL else []
     arguments = [clamp[1] for clamp in clamps]
     # Share the Jacobian's derivative operations and kink decisions. Casting
@@ -1373,7 +1405,7 @@ def _curved_rows(nodes, crossings):
 
 
 def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative,
-              implicit_ph=None, zero_floor=(), closed=()):
+              implicit_ph=None, zero_floor=(), closed=(), monolithic=False):
     effective_zero = frozenset(zero_floor) - frozenset(allow_negative) if zero_floor else ()
     plan = _argument_floor.plan(species, keys, functions, rates, dcdt, effective_zero)
     graph = _Graph()
@@ -1399,20 +1431,22 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
         for name in species)
     jacobian, rate_jac, crossings = _crossing_jacobians(
         graph, seeds, outputs, rate_ids, ph_root, raw,
-        {i for i, name in enumerate(species) if name in closed})
+        {i for i, name in enumerate(species) if name in closed}, monolithic)
     return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs,
                       MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac), crossings,
                       _curved_rows(graph.nodes, crossings))
 
 
 def compile_reactions(species, functions, constants, rates, dcdt, *, N,
-                      non_negative_rates=True, allow_negative=(), implicit_ph=None, zero_floor=(), closed=()):
+                      non_negative_rates=True, allow_negative=(), implicit_ph=None, zero_floor=(), closed=(),
+                      monolithic=False):
     """Compile the model structure. Constant values are checked at integration time.
 
-    Rates have no slope in the ``closed`` species where these are exactly 0.
+    Rates have no slope in the ``closed`` species where these are exactly 0. With ``monolithic``, a clamp that is
+    on at its threshold always keeps its slope there.
     """
     desolver._validate_dcdt_species(species, dcdt)
     keys = tuple(sorted(constants))
     ir = _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative, implicit_ph, zero_floor,
-                   closed)
+                   closed, monolithic)
     return ReactionProgram(ir, keys, N, *_compile_kernels(ir, keys))

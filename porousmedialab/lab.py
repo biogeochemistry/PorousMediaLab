@@ -2952,7 +2952,8 @@ class Lab:
             N=self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species(), implicit_ph=implicit,
             zero_floor=self._zero_floor_species(),
-            closed=[name for name, policy in self._negative_policies().items() if policy == 'clip'])
+            closed=[name for name, policy in self._negative_policies().items() if policy == 'clip'],
+            monolithic=getattr(self, 'coupling', 'operator_split') == 'monolithic')
 
     def _compile_batched(self):
         dcdt = self._reaction_dcdt()

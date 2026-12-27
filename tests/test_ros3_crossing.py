@@ -7,6 +7,7 @@ from math import cos, exp, expm1, log1p
 import pickle
 import re
 import sys
+import warnings
 
 import numpy as np
 from numpy.testing import assert_array_equal
@@ -15,7 +16,7 @@ import pytest
 from benchmarks.benchmark_batched_reactions import build_case
 from porousmedialab import Batch, Column, NumericalInstabilityError, Recorder
 from porousmedialab import _implicit_ph, _ros3_numba, reaction_backend, reaction_ir, reaction_lowering, rosenbrock
-from tests.test_reaction_lowering import _kernel_scope, model_program, workload
+from tests.test_reaction_lowering import _kernel_scope, _native_kernel, model_program, workload
 from tests.test_relu_kink import _s1_batch
 
 
@@ -1585,3 +1586,246 @@ def test_l15_second_pass_of_a_call_has_a_new_budget(monkeypatch, backend):
     with pytest.warns(RuntimeWarning, match='solved again'):
         y, _ = _solve(model, ('Q',))
     _accurate(y.T, [1.245, 1.245])
+
+
+# Eight ways to write a clamp that is on at its threshold. The first four are on above K, the others below K.
+AT_THRESHOLD = (
+    'k * where(X >= K, X - K, 0)', 'k * where(X < K, 0, X - K)',
+    '-k * where(X >= K, K - X, 0)', '-k * where(X < K, 0, K - X)',
+    'k * M * where(X <= K, K - X, 0)', 'k * where(X > K, 0, K - X)',
+    '-k * where(X <= K, X - K, 0)', '-k * where(X > K, 0, X - K)')
+
+
+def _at_threshold(add_species, forms, m):
+    """Every X starts at K and leaves the range of its clamp at once, so the clamps move nothing."""
+    rates, dcdt = {}, {}
+    for i, form in forms:
+        sign = 1 if i < 4 else -1
+        add_species(f'X{i}', 0.5)
+        add_species(f'M{i}', m)
+        rates[f'R{i}'] = form.replace('X', f'X{i}').replace('M', f'M{i}')
+        dcdt.update({f'X{i}': f'{-sign} - {sign} * R{i}', f'M{i}': f'{sign} * R{i}'})
+    return rates, dcdt
+
+
+@pytest.mark.parametrize('place', ['rates', 'dcdt'])
+def test_e1_clamp_that_leaves_its_threshold_moves_nothing(backend, place):
+    model = _batch(backend, {}, {}, {}, {'k': 1e6, 'K': 0.5}, tend=0.1, non_negative_rates=place == 'dcdt')
+    rates, dcdt = _at_threshold(model.add_species, list(enumerate(AT_THRESHOLD)), 0.2)
+    if place == 'dcdt':
+        dcdt = {name: re.sub(r'R\d', lambda rate: f'({rates[rate[0]]})', rhs) for name, rhs in dcdt.items()}
+        rates = {}
+    model.rates.update(rates)
+    model.dcdt.update(dcdt)
+    y, stats = _solve(model, [f'{name}{i}' for name in 'XM' for i in range(8)])
+    _accurate(y, [0.4] * 4 + [0.6] * 4 + [0.2] * 8)
+    assert stats.node_attempts == 1
+
+
+def _threshold_column(coupling, backend='numpy'):
+    model = Column(1.0, 0.5, 0.1, 0.1, ode_method='batched_stiff', reaction_backend=backend, coupling=coupling,
+                   streaming=True, non_negative_rates=False)
+    rates, dcdt = _at_threshold(
+        lambda name, value: model.add_species(theta=1.0, name=name, init_conc=value, mobile=False),
+        enumerate(AT_THRESHOLD), 0.2)
+    model.constants.update(k=1e6, K=0.5)
+    model.rates.update(rates)
+    model.dcdt.update(dcdt)
+    return model
+
+
+def test_e2_operator_split_column_that_starts_at_the_threshold(backend):
+    model = _threshold_column('operator_split', backend)
+    model.step(0.1)
+    for i in range(8):
+        np.testing.assert_allclose(model.state[f'X{i}'], 0.4 if i < 4 else 0.6, rtol=0, atol=2e-6)
+        np.testing.assert_allclose(model.state[f'M{i}'], 0.2, rtol=0, atol=2e-6)
+    stats = model.reaction_solver_stats
+    assert (stats.last_backend, stats.fallback_calls) == (backend, 0)
+    assert stats.backend_calls == (stats.calls if backend == 'compiled' else 0)
+
+
+def test_e3_change_of_the_whole_argument_decides(backend):
+    # The threshold of R0 and R1 falls with time. X0 falls faster, so R0 stays off. X1 falls more slowly, so R1
+    # starts at once. The argument of R2 is at rest at the start of the step and rises later. X3 rises, but its
+    # threshold S rises faster, so R3 stays off.
+    model = _batch(backend, {**{f'X{i}': 0.5 for i in range(4)}, **{f'M{i}': 0.2 for i in range(4)}, 'S': 0.5},
+                   {'R0': 'k * where(X0 >= K - TIME, X0 - (K - TIME), 0)',
+                    'R1': 'k * where(X1 >= K - TIME, X1 - (K - TIME), 0)', 'R2': 'k * where(X2 >= K, X2 - K, 0)',
+                    'R3': 'k * where(X3 >= S, X3 - S, 0)'},
+                   {'X0': '-1.5 - R0', 'X1': '-0.5 - R1', 'X2': 'TIME - R2', 'X3': '1 - R3', 'S': '2',
+                    **{f'M{i}': f'R{i}' for i in range(4)}},
+                   {'k': 1e9, 'K': 0.5}, tend=0.1, non_negative_rates=False)
+    y, stats = _solve(model, ('X0', 'X1', 'X2', 'X3', 'M0', 'M1', 'M2', 'M3'))
+    _accurate(y, [0.35, 0.4, 0.5, 0.6, 0.2, 0.25, 0.205, 0.2])
+    assert stats.node_attempts == 1
+
+
+def _digest(ir):
+    return sha256(repr((ir.nodes, ir.crossings)).encode()).hexdigest()[:16]
+
+
+@pytest.mark.parametrize('rate, digest', [
+    ('k * where(X > K, X - K, 0)', '6cdc39a7f92e7a81'), ('k * where(X <= K, 0, X - K)', '83f32fc7b9835702'),
+    ('k * where(X < K, K - X, 0)', 'b5f46bade3277795'), ('k * where(X >= K, 0, K - X)', '355b472d4573ced8'),
+    ('where((X > 0) * n >= K, M * ((X > 0) * n - K), 0)', '16d03fd125373f1f'),
+    ('k * where(pH >= K, pH - K, 0)', '83223ae1ffb6a710'),
+    ('k * where(X + pH >= K, X + pH - K, 0)', '3b573620ecc64730')])
+def test_e4_clamp_outside_the_rule_keeps_its_program(rate, digest):
+    # The first four are off at their threshold. The difference of the fifth has no slope in any species. The last two
+    # depend on an implicit pH, which moves with the ion X.
+    dcdt, constants, structure = {'X': '-R', 'M': 'R'}, {'k': 2.0, 'K': 0.5, 'n': 1.0}, None
+    if 'pH' in rate:
+        dcdt['pH'] = '0'
+        constants.update(dict.fromkeys(_implicit_ph.WATER_KEYS, 1.0))
+        structure = _implicit_ph.Structure(((0, 1.0, ()),), (None, None), None)
+
+    def program(**options):
+        return reaction_ir.compile_reactions(tuple(dcdt), {}, constants, {'R': rate}, dcdt, N=2,
+                                             non_negative_rates=False, implicit_ph=structure, **options)
+    ir = program().ir
+    assert len(ir.crossings) == 1
+    assert ir == program(monolithic=True).ir  # no rule
+    assert _digest(ir) == digest  # of version 4.35.7
+
+
+def test_e5_slope_that_is_not_finite_below_the_threshold_does_no_harm(backend):
+    # The slopes of R0 and R1 are NaN below K, those of R2 and R3 infinite at A = B = 0. All four clamps are off.
+    rates = {'R0': 'k * where(X0 >= K, (X0 - K) * sqrt(X0 - K), 0)',
+             'R1': 'k * where(X1 < K, 0, (X1 - K)**1.5 * (X1 - K))',
+             'R2': 'k * where(sqrt(A) >= K, sqrt(A) - K, 0)',
+             'R3': 'k * where(X3 >= K + sqrt(B), X3 - (K + sqrt(B)), 0)'}
+    dcdt = {'X0': '1 - R0', 'X1': '1 - R1', 'A': '1 - R2', 'X3': '1 - R3', 'B': '0 * B', 'M': 'R0 + R1 + R2 + R3'}
+    species = {'X0': 0.3, 'X1': 0.3, 'A': 0.0, 'X3': 0.3, 'B': 0.0, 'M': 0.2}
+    y, stats = _solve(_batch(backend, species, rates, dcdt, {'k': 1e3, 'K': 0.5}, tend=0.1, non_negative_rates=False,
+                             negative_policy='allow'), species)
+    _accurate(y, [0.4, 0.4, 0.1, 0.4, 0.0, 0.2])
+    assert stats.node_attempts == 1
+
+
+def test_e6_negative_constant_does_not_turn_the_direction_around(backend):
+    # X0 and X1 rise from K, so their clamps start at once. X2 and X3 fall from K, so theirs move nothing.
+    forms = ('where(X{0} >= K, a * (X{0} - K), 0)', 'where(X{0} < K, 0, a * (X{0} - K))')
+    species = {**{f'X{i}': 0.5 for i in range(4)}, **{f'M{i}': 0.2 for i in range(4)}}
+    dcdt = {f'X{i}': f'{1 if i < 2 else -1} + R{i}' for i in range(4)}
+    dcdt.update({f'M{i}': f'-R{i}' for i in range(4)})
+    y, stats = _solve(_batch(backend, species, {f'R{i}': forms[i % 2].format(i) for i in range(4)}, dcdt,
+                             {'a': -1e8, 'K': 0.5}, tend=0.1, non_negative_rates=False), species)
+    _accurate(y, [0.5, 0.5, 0.4, 0.4, 0.3, 0.3, 0.2, 0.2])
+    assert stats.node_attempts == 1
+
+
+def test_e7_two_tests_or_a_ph_in_a_clamp_keep_the_backend(backend):
+    # The slope of R in Ca and the change of Ca are tests, 0 or 1. The argument of Q changes with no species, and
+    # the difference in P has no slope at all.
+    model = _implicit(backend, dt=1.0, non_negative_rates=False)
+    for terms in (model.rates, model.dcdt, model.constants):
+        terms.clear()
+    model.constants.update(K=1.0, p0=14.0, n=2.0)
+    model.rates.update(R='where((X > 0) * Ca >= K, (X > 0) * Ca - K, 0)', Q='where(pH >= p0, pH - p0, 0)',
+                       P='where((X > 0) * n >= K, DIC * ((X > 0) * n - K), 0)')
+    model.dcdt.update(X='0 * X', DIC='0', Ca='(X > 0)', M='R + Q + P', Bg='0', pH='0')
+    y, stats = _solve(model, ('Ca', 'M'))
+    _accurate(y, [3.0, 4.0])
+    assert stats.node_attempts == 2
+
+
+def test_e8_direction_uses_binary64_for_int64_constants():
+    n = np.array([3_500_000_000], dtype=np.int64)
+    constants = {'n': n, 'L': 3.5e9}
+    program = reaction_ir.compile_reactions(('X', 'M'), {}, constants, {'R': 'where(n * X >= L, n * X - L, 0)'},
+                                            {'X': 'n', 'M': 'R'}, N=1, non_negative_rates=False)
+    assert program.rhs_jac(np.array([[1.0], [0.2]]), constants, np.arange(1))[1][0, 1, 0] == 3.5e9
+
+
+def test_e9_species_at_zero_moves_the_threshold(backend):
+    # Both thresholds rise faster than X, because S and Y grow from 0. A slope that is masked at 0 would hide this.
+    # The comparison of X1 reads Y = 1e-16 for 0, so its threshold starts at K + 1e-8.
+    model = _batch(backend, {'X0': 0.5, 'X1': 0.5 + 1e-8, 'Y': 0.0, 'M0': 0.2, 'M1': 0.2},
+                   {'R0': 'k * where(X0 >= K * (1 + S / h), X0 - K * (1 + S / h), 0)',
+                    'R1': 'k * where(X1 >= K + sqrt(Y), X1 - (K + sqrt(Y)), 0)'},
+                   {'X0': '0.2 - R0', 'X1': '0.2 - R1', 'Y': '1', 'M0': 'R0', 'M1': 'R1'},
+                   {'k': 1e6, 'K': 0.5, 'h': 1.0}, tend=0.1, non_negative_rates=False, rtol=1e-3, atol=1e-6)
+    model.add_species('S', 0.0, negative_policy='raise')
+    model.dcdt['S'] = '1'
+    y, stats = _solve(model, ('X0', 'X1', 'M0', 'M1'))
+    _accurate(y, [0.52, 0.52 + 1e-8, 0.2, 0.2])
+    assert stats.node_attempts == 1
+
+
+def test_e10_implicit_ph_in_the_difference_keeps_the_slope(backend):
+    # The only acid is absent, so the pH stays 7, where the slope of the root is NaN. X rises from K, so R starts at
+    # once. The difference in S does not depend on the pH, so the rule holds: Z falls from K, and S moves nothing.
+    model = _batch(backend, {'X': 0.5, 'Z': 0.5, 'M': 0.2, 'Q': 0.2, 'A': 0.0},
+                   {'R': 'k * where(X + sqrt((pH - 7)**2) >= K, X + sqrt((pH - 7)**2) - K, 0)',
+                    'S': 'k * where(Z >= K, Z - K, 0)'},
+                   {'X': '0.2 - R', 'Z': '-1 - S', 'M': 'R', 'Q': 'S', 'A': '0', 'pH': '0'}, {'k': 1e6, 'K': 0.5},
+                   tend=0.1, ph_coupling='implicit', non_negative_rates=False)
+    model.add_species('pH', 7.0, negative_policy='raise')
+    model.add_acid(('HA', 'An'), (5.0,), total='A')
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        y, stats = _solve(model, ('X', 'Z', 'M', 'Q'))
+    _accurate(y, [0.5 + 2e-7, 0.4, 0.22 - 2e-7, 0.2])
+    assert stats.node_attempts == 1
+
+
+@pytest.mark.parametrize('coupling, same', [('operator_split', False), ('monolithic', True)])
+def test_e11_only_monolithic_columns_keep_the_program_without_the_rule(monkeypatch, coupling, same):
+    with_rule = model_program(_threshold_column(coupling)).ir
+    monkeypatch.setattr(reaction_ir._Tangents, '_moving_side', lambda self, condition, *_: condition)
+    assert (model_program(_threshold_column(coupling)).ir == with_rule) is same
+    assert (_digest(with_rule) == '6534a10dd339edaa') is same  # of version 4.35.7
+
+
+def test_e12_monolithic_clamp_starts_at_once_if_transport_raises_its_species(backend):
+    # The reactions alone would lower G. A clamp that waits until G is above K needs hundreds of attempts here.
+    model = Column(1.0, 0.1, 0.1, 0.1, ode_method='batched_stiff', reaction_backend=backend, coupling='monolithic',
+                   streaming=True, non_negative_rates=False)
+    model.add_species(theta=1.0, name='G', D=0.01, init_conc=1.0, bc_top_value=2.0, bc_top_type='dirichlet',
+                      bc_bot_value=0.0, bc_bot_type='flux')
+    model.constants.update(k=1e6, K=1.0, s=0.1)
+    model.rates['R'] = 'k * where(G >= K, G - K, 0)'
+    model.dcdt['G'] = '-R - s * G / (G + 0.1)'
+    model.step(0.1)
+    np.testing.assert_allclose(model.state['G'][[1, -1]], [1.0, 0.990913], rtol=0, atol=2e-5)
+    assert model.monolithic_solver_stats.attempts <= 20
+
+
+def test_e14_change_that_cannot_be_computed_keeps_the_slope(backend):
+    # Y - Z stays 0, where the root has an infinite slope. In the first cell Y and Z rest, in the second they grow.
+    model = _batch(backend, {'X': 0.5, 'M': 0.2, 'Y': 0.0, 'Z': 0.0},
+                   {'R': 'k * where(X + sqrt(Y - Z) >= K, X + sqrt(Y - Z) - K, 0)'},
+                   {'X': 'w - R', 'M': 'R', 'Y': 'v', 'Z': 'v'},
+                   {'k': 1e6, 'K': 0.5, 'w': 0.2, 'v': np.array([0.0, 1e-3])}, N=2, tend=0.1, non_negative_rates=False)
+    y, stats = _solve(model, ('X', 'M'))
+    _accurate(y.reshape(-1, 1), [0.5 + 2e-7] * 2 + [0.22 - 2e-7] * 2)
+    assert stats.node_attempts == 2
+
+
+def test_e15_infinite_change_has_a_direction(backend):
+    # The slope of sqrt(Y) is infinite at 0. Y raises the threshold in the first cell and lowers it in the second, so
+    # the clamps are off in the first cell only. S subtracts the terms in the other order.
+    model = _batch(backend, {'X': 0.5, 'M': 0.2, 'Q': 0.2, 'Y': 0.0},
+                   {'R': 'k * where(X >= K + sqrt(Y), X - (K + sqrt(Y)), 0)',
+                    'S': '-k * where(X >= K + sqrt(Y), K + sqrt(Y) - X, 0)'},
+                   {'X': '0', 'M': 'R', 'Q': 'S', 'Y': 'v'}, {'k': 1e6, 'K': 0.5, 'v': np.array([1.0, -1.0])}, N=2,
+                   non_negative_rates=False, negative_policy='allow')
+    program, constants, nodes = model_program(model), model._reaction_constants(), np.arange(2)
+    y = np.array([species['concentration'][:, 0] for species in model.species.values()])
+    if backend == 'compiled':
+        jacobian = _native_kernel(program, constants, y, nodes, tuple(model.species))[1]
+    else:
+        jacobian = program.rhs_jac(y, constants, nodes)[1]
+    assert_array_equal(jacobian[:, 1:3, 0], [[0.0, 0.0], [1e6, 1e6]])
+
+
+def test_e16_direction_uses_binary64_for_float16_constants():
+    # n * u is above the largest float16 number. X starts at the threshold of X - Y, below and above it. Y rises faster.
+    model = _batch('numpy', {'X': np.array([1.0, 0.8, 2.5]), 'Y': 0.5, 'M': 0.0}, {},
+                   {'X': 'u', 'Y': '2 * u', 'M': 'where(n * X - n * Y >= K, n * X - n * Y - K, 0)'},
+                   {'n': np.full(3, 0.25, dtype=np.float16), 'K': 0.125, 'u': 4e5}, N=3, tend=1e-6, dt=1e-6,
+                   non_negative_rates=False)
+    y, stats = _solve(model, ('M',))
+    _accurate(y.T, [0.0, 0.0, 3.25e-7])
+    assert stats.node_attempts == 3

@@ -13,7 +13,7 @@ from porousmedialab import _implicit_ph, _ros3_sparse, reaction_ir as ir
 _SCHEMA = '2'
 _PREDICATES = ir._PREDICATES
 _COMPARE = frozenset(ir._COMPARE.values())
-_BITWISE = _PREDICATES - _COMPARE
+_BITWISE = frozenset(('and', 'or', 'not'))
 _ARITHMETIC = frozenset(('add', 'sub', 'mul', 'div', 'pow', 'neg', 'pos'))
 _NARROW_UFUNCS = frozenset(('exp', 'log', 'log10', 'sqrt', 'sin', 'cos', 'tan'))
 _INTEGER_BOUNDS = {'add': operator.add, 'sub': operator.add, 'mul': operator.mul,
@@ -27,6 +27,7 @@ _OPS = {
     'not': '_flag({0} == 0.0)',
     'where': '_where({0}, {1}, {2})',
     'relu': '{0} * _flag({0} > 0.0)',
+    'falls': '_flag({0} < 0.0)',
     'sign': '_sign({0})',
     'pow': '_npow({0}, {1})',
 }

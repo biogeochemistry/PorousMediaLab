@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `batched_stiff` no longer moves mass the wrong way, without a warning, in `Batch` and operator-split `Column` runs if a step starts exactly at the threshold of a hand-written clamp that is on there, as in `k * where(Ca >= K, Ca - K, 0)` or `k * where(Ca < K, 0, Ca - K)` with a start value of `K`. If another reaction lowered `Ca` below `K`, the clamp ran in reverse and took mineral that should have stayed, up to the supply of a whole step. This happened with `non_negative_rates=False`, and with the default `non_negative_rates=True` if the clamp stands directly in `dcdt`. Clamps that are off at their threshold, such as `where(Ca > K, Ca - K, 0)` and `where(Ca <= K, 0, Ca - K)`, and the automatic clamp were not affected. Models with a clamp that is on at its threshold can be compiled once more after the update.
+- A clamp whose difference depends on an implicit pH, such as `where(Ca * CO3 >= K, Ca * CO3 - K, 0)` with `ph_coupling='implicit'`, is unchanged and can still lose the supply of a step that starts exactly at its threshold. Other cases remain too, for example a net rate of exactly 0 at the start of the step and a sink that grows later, or, with `non_negative_rates=True`, a clamp in `dcdt` next to a rate that the solver cannot prove to be nonnegative. In `Batch` and operator-split runs, the form `where(Ca > K, Ca - K, 0)` avoids these three. Runs with `coupling='monolithic'` are unchanged: a start exactly at `K` can still take up to about 2e-4 of `K` from the mineral, without a warning. The guide on species and reactions has the details.
+
 ## [4.35.7] - 2026-12-27
 
 ### Fixed
