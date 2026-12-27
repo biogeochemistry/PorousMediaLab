@@ -23,7 +23,7 @@ def backend(request):
 
 
 def _column(backend, species, rates, dcdt, constants, *, top=None, solids=(), tolerance='default', nodes=5,
-            D=1e-2, dt=0.1, w=0.0, **options):
+            D=1e-2, dt=0.1, w=0.0, height=5.0, **options):
     rtol, atol = TOLERANCES.get(tolerance, tolerance)
     column = Column(1.0, 1.0 / (nodes - 1), 100.0 * dt, dt, w, streaming=True, ode_method='batched_stiff',
                     coupling='monolithic', reaction_backend=backend, rtol=rtol, atol=atol, **options)
@@ -32,7 +32,7 @@ def _column(backend, species, rates, dcdt, constants, *, top=None, solids=(), to
             column.add_species(name, theta=1.0, init_conc=value, mobile=False)
             continue
         start = float(np.ravel(value)[0])
-        bc = {None: NoFlux(), 'fixed': Fixed(start), 'reservoir': Reservoir(5.0, conc=start, source=0.0)}[top]
+        bc = {None: NoFlux(), 'fixed': Fixed(start), 'reservoir': Reservoir(height, conc=start, source=0.0)}[top]
         column.add_species(name, theta=1.0, D=1e-9 if top is None else D, init_conc=value, top=bc, bottom=NoFlux())
     column.constants.update(constants)
     column.rates.update(rates)
@@ -56,7 +56,15 @@ def _work(column):
     return [getattr(column.monolithic_solver_stats, name) for name in WORK]
 
 
-def _no_floor(atol, rows):
+def _refill_functions(column, program, constants):
+    """The compiled functions of the program that this column ran or prepared, and its bound parameters."""
+    run = reaction_backend._cached_monolithic_dispatcher(column._monolithic_last_dispatcher_key)
+    lowering = reaction_backend._monolithic_lowering(column, program)
+    return run.py_func.__globals__, [
+        np.ascontiguousarray(part.T) for part in reaction_backend._live_params(column, lowering, constants, column.N)]
+
+
+def _no_floor(atol, rows, raised=()):
     return np.full(len(atol), -np.inf)
 
 
@@ -369,18 +377,45 @@ def test_a_raise_species_refills_beside_one_that_ran_out(backend, sink, end, t0,
     np.testing.assert_allclose(column.profiles['P'][1:], 2e-4 - supply, rtol=5e-2)
 
 
+@pytest.mark.parametrize('beside', (True, False), ids=('beside one that ran out', 'alone'))
 @pytest.mark.parametrize('t0, P, Q', [(0.45, 2.65913e-4, 3.43570e-4), (0.5, 2.94659e-4, 3.14823e-4), (0.55, 3.23406e-4, 2.86077e-4), (0.6, 3.52152e-4, 2.57331e-4)])
-def test_a_raise_species_gives_its_supply_to_the_right_sink(backend, t0, P, Q):
+def test_a_raise_species_gives_its_supply_to_the_right_sink(backend, t0, P, Q, beside):
     """The larger sink of B ('raise') fades until t0. The other one then gets the whole supply, but B still stands near zero, so the refill test sees nothing."""
-    column = _column(backend, dict(A=1e-4, B=1e-5, P=0.0, Q=0.0),
+    column = _column(backend, dict(A=1e-4 * beside, B=1e-5, P=0.0, Q=0.0),
                      dict(RA='0.1 * A / (1e-8 + A)', RP='6e-3 * where(TIME < t0, cos(1.5707963267948966 * TIME / t0), 0) * B / (1e-8 + B)',
                           RQ='3.5e-3 * B / (2.5e-6 + B)'),
-                     dict(A='2e-4 - RA', B='6e-4 - RP - RQ', P='RP', Q='RQ'), dict(t0=t0), solids=('A', 'B', 'P', 'Q'), nodes=3, dt=1.0,
+                     dict(A='s - RA', B='6e-4 - RP - RQ', P='RP', Q='RQ'), dict(t0=t0, s=2e-4 * beside), negative_policy='clip' if beside else 'raise', solids=('A', 'B', 'P', 'Q'), nodes=3, dt=1.0,
                      non_negative_rates=False)
     column.species['B']['negative_policy'] = 'raise'
     _run(column)
     assert column.profiles['P'] == pytest.approx(P, rel=0.05)
     assert column.profiles['Q'] == pytest.approx(Q, rel=0.05)
+
+
+@pytest.mark.parametrize('t0', (0.35, 0.5, 0.6))
+@pytest.mark.parametrize('sink, end', (('1', 1.0), ('1 - TIME / t0', 0.99)), ids=('jump', 'ramp'))
+def test_a_raise_species_refills_without_a_clip_species(backend, sink, end, t0):
+    column = _column(backend, dict(B=1e-4, P=0.0), dict(RB=f'1e-2 * where(TIME < t0, {sink}, 0) * B / (1e-7 + B)'),
+                     dict(B='1e-4 - RB', P='RB'), dict(t0=t0), solids=('B', 'P'), nodes=3, dt=1.0, non_negative_rates=False,
+                     negative_policy='raise')
+    _run(column)
+    supply = 1e-4 * (1 - end * t0)
+    np.testing.assert_allclose(column.profiles['B'], supply, rtol=5e-2)
+    np.testing.assert_allclose(column.profiles['P'], 2e-4 - supply, rtol=5e-2)
+
+
+def test_a_raise_model_that_needs_the_second_solve(backend):
+    """The second solve needs fewer attempts than the solve with the test, and the warning names the loss."""
+    def column(**options):
+        return _column(backend, dict(B=1e-4, P=0.0), dict(RB='1e-2 * where(TIME < 0.5, 1, 0) * B / (1e-7 + B)'),
+                       dict(B='1e-4 - RB', P='RB'), {}, solids=('B', 'P'), nodes=3, dt=1.0, non_negative_rates=False,
+                       negative_policy='raise', **options)
+    free = _run(column()).monolithic_solver_stats
+    assert free.positivity_rejected > 0
+    short = column(ode_max_substeps=free.attempts - 1)
+    with pytest.warns(RuntimeWarning, match="solved again .*a 'raise' species can lose its supply"):
+        _run(short)
+    assert 0 < short.monolithic_solver_stats.attempts - (free.attempts - 1) < free.attempts    # the work of both solves
 
 
 def test_a_raise_species_without_a_sink_is_not_tested(backend):
@@ -894,10 +929,9 @@ def test_a_fast_precipitation_forms_the_right_amount_of_mineral(backend, ksp, k)
     np.testing.assert_allclose(column.profiles['MeS'], 0.1, rtol=1e-4)
 
 
-def test_a_raise_model_keeps_its_smallest_step(backend):
-    """Its driver is unchanged, so the same metal still ends with an error there."""
-    with pytest.raises(MonolithicSolverError, match='underflow'):
-        _run(_metal(backend, 1e-18, 0.1, negative_policy='raise'))
+def test_a_raise_model_can_take_short_steps(backend):
+    """A 'raise' model uses the new driver. It ended with an underflow before."""
+    np.testing.assert_allclose(_run(_metal(backend, 1e-18, 0.1, negative_policy='raise')).profiles['MeS'], 0.1, rtol=1e-4)
 
 
 @pytest.mark.parametrize('node', (0, 4))
@@ -996,7 +1030,7 @@ def test_a_failed_step_is_repeated_without_the_check(backend, monkeypatch):
         assert new.mass_balance()[name].reaction == old.mass_balance()[name].reaction
         assert new.mass_balance()[name].clamp == old.mass_balance()[name].clamp
     assert after.rate_amounts == before.rate_amounts
-    assert _work(new) == _work(old)
+    assert _work(new)[0] == 20 + _work(old)[0]
     assert float(new.time[-1]) == float(old.time[-1])
 
 
@@ -1010,7 +1044,25 @@ def test_the_repeat_starts_from_the_opening_state(backend, monkeypatch):
     assert _work(_run(build()))[0] > limit
     with pytest.warns(RuntimeWarning, match='solved again'):
         new = _run(build(limit))
-    _assert_same(new, old)
+    assert _work(new)[0] == limit + _work(old)[0]
+    assert_array_equal(new.profiles['A'], old.profiles['A'])
+
+
+@pytest.mark.parametrize('clamped', (True, False))
+def test_a_repeat_without_the_test_of_raise_species_keeps_the_check(backend, clamped):
+    """The sink of B stops, and its small supply cannot be followed in 45 attempts. The mineral that runs out still creates no mass."""
+    def build(limit):
+        column = _mineral(backend, ode_max_substeps=limit, non_negative_rates=clamped)
+        column.add_species('B', theta=1.0, init_conc=0.0, mobile=False, negative_policy='raise')
+        column.rates['Rb'] = 'where(TIME < 0.02, 1, 0) * B / (1e-7 + B)'
+        column.dcdt['B'] = '1e-2 - Rb'
+        return column
+    assert 45 < _work(_run(build(4096)))[0] < 90
+    column = build(45)
+    with pytest.warns(RuntimeWarning, match="solved again without the refill check of the 'raise' species"):
+        _run(column)
+    assert 45 < _work(column)[0] < 90
+    assert np.sum(np.abs(column.mass_balance()['M'].clamp)) < 1e-6
 
 
 def test_a_raise_species_keeps_its_promise(backend, monkeypatch):
@@ -1064,6 +1116,69 @@ def test_the_solver_owned_ph_is_not_checked():
     assert [names[row] for row in _monolithic.clip_rows(column, program)] == ['DIC']
 
 
+def test_the_rate_of_one_species_is_that_of_the_whole_program(backend):
+    """With the implicit pH as one of its inputs, also where the pH has no root."""
+    column = _column(backend, dict(DIC=2.0, Fe=0.3, X=0.2, Z=0.4, Bg=0.5),
+                     dict(R='k * H2CO3 * Fe', S='k * X**1.5 / (Fe + X)', Q='k * Z * where(Fe < 9.0, 1.0, H2CO3)'),
+                     dict(DIC='-R', Fe='-R - S', X='-S', Z='-Q'), dict(k=1.0), ph_coupling='implicit')
+    column.add_acid(['H2CO3', 'HCO3', 'CO3'], pKa=[6.3, 10.3], charge=0, total='DIC')
+    column.add_background_charge('Bg')
+    column.step(0.1)
+    program, constants = column._monolithic_program(column._negative_policies())
+    names, nodes = list(column.species), np.arange(column.N)
+    Y = np.random.default_rng(1).uniform(0.0, 3.0, (len(names), column.N))
+    Y[names.index('Bg'), -1] = np.inf
+    for name in ('DIC', 'Fe', 'X', 'Z'):
+        s, value = names.index(name), np.linspace(1e-6, 1.0, column.N)
+        states = np.stack((Y, Y))
+        states[0, s], states[1, s] = value, 0.0
+        whole, own = np.stack([program.rhs(state, constants, nodes)[s] for state in states]), np.empty((2, column.N))
+        if backend == 'numpy':
+            own[:] = [program.own_rate(s, state, constants, nodes) for state in states]
+        else:
+            compiled, inputs = _refill_functions(column, program, constants)
+            compiled['_own_rates'](s, value, np.ascontiguousarray(Y.T), *inputs, np.ones(column.N, bool), *own)
+            rates = np.empty(len(program.ir.rates))
+            for state, row in zip(states, whole):
+                for n in nodes:
+                    out = np.empty(len(names))
+                    compiled['_rhs_rates'](state[:, n].copy(), *(part[n] for part in inputs), out, rates)
+                    row[n] = out[s]
+        assert np.isfinite(own[:, :-1]).all() and np.isfinite(whole[:, :-1]).all() and np.isnan(whole[:, -1]).all()
+        assert_array_equal(own[:, :-1], whole[:, :-1])
+        # Only a rate that reads the pH is lost with it.
+        assert np.isnan(own[:, -1]).all() == (name != 'X')
+
+
+@pytest.mark.parametrize('top', (None, 'fixed', 'reservoir'))
+def test_backends_give_the_same_refill_answer(top):
+    """Random states near zero, also in the water of the reservoir and in the node of a fixed value."""
+    if not reaction_backend.available():
+        pytest.skip('compiled backend unavailable')
+    column = _column('compiled', dict(A=2e-5, B=1e-5), dict(R='V * A / (K + A) * L / (L + B)', G='mu * B'), dict(A='s - R', B='0.2 * R - G'),
+                     dict(V=1e-4, K=2e-6, L=1e-5, mu=2.0, s=3e-5), top=top, height=0.2, D=1.0, negative_policy='raise')
+    reaction_backend.prepare(column)
+    program, constants = column._monolithic_program(column._negative_policies())
+    compiled, inputs = _refill_functions(column, program, constants)
+    transport = _monolithic.build_transport(column, 0.1)
+    reservoir = _monolithic.build_reservoir(column, transport)
+    size, atol, nodes = (transport.S_tot, column.N), np.full(transport.S_tot, 1e-6), np.arange(column.N)
+    low, edge, state = np.full(size[0], np.nan), np.full(size, -1e-6), np.zeros((size[0], 1))
+    random, held = np.random.default_rng(5), 0
+    for _ in range(400):
+        Y, Ynew = (1e-6 * random.choice(values, size) * random.uniform(0.8, 1.2, size) for values in ((-0.5, 0.0, 0.1, 0.5, 2.0, 5.0), (0.2, 0.5, 2.0, 5.0)))
+        h, J = 10.0**random.uniform(-2.5, 0.0), program.rhs_jac(Y, constants, nodes)[1]
+        expected = _monolithic._numpy_holds_back_growth(
+            h, transport, reservoir, program, constants, Y, Ynew, atol, (edge.copy(), state), J, low)
+        found = compiled['_holds_back_growth'](
+            h, *(np.ascontiguousarray(part.T) for part in (Y, Ynew)), *inputs, np.vstack((edge.T, state.T)), atol, J, low,
+            transport.diag_t, transport.sub_t, transport.sup_t, transport.rhs_const, reservoir.pinned_eff, transport.L_face, transport.R_face,
+            reservoir.res_idx, reservoir.S, reservoir.m0, reservoir.den, reservoir.alpha, reservoir.Wirr)
+        assert found == ((-1, -1) if expected[0] is None else expected)
+        held += expected[0] is not None
+    assert 100 < held < 300
+
+
 def test_a_step_that_fails_without_the_check_still_fails(backend):
     column = _mineral(backend, ode_max_substeps=3)
     with pytest.raises(MonolithicSolverError, match='attempt_limit'):
@@ -1071,23 +1186,23 @@ def test_a_step_that_fails_without_the_check_still_fails(backend):
     np.testing.assert_allclose(column.profiles['M'], 0.051)
 
 
-def test_prepare_compiles_the_same_driver():
+@pytest.mark.parametrize('policy', ('clip', 'raise'))
+def test_prepare_compiles_the_same_driver(policy):
     if not reaction_backend.available():
         pytest.skip('compiled backend unavailable')
-    column = _mineral('compiled')
+    column = _mineral('compiled', negative_policy=policy)
     reaction_backend.prepare(column)
     assert column.step(0.1).monolithic_solver_stats.recompiles == 0
 
 
-def test_a_model_without_a_clip_row_keeps_its_compiled_driver(monkeypatch):
+def test_an_allow_model_keeps_its_compiled_driver(monkeypatch):
     """Such a model is not compiled again after the update."""
     if not reaction_backend.available():
         pytest.skip('compiled backend unavailable')
     from porousmedialab import _monolithic_numba
     driver, built = _monolithic_checks.driver, []
     monkeypatch.setattr(_monolithic_checks, 'driver', lambda *parts: built.append(driver(*parts)) or built[-1])
-    column = _mineral('compiled', k=1e4, negative_policy='raise', non_negative_rates=False)
-    column.species['S']['negative_policy'] = 'allow'
+    column = _mineral('compiled', k=1e4, negative_policy='allow', non_negative_rates=False)
     reaction_backend.prepare(column)
     column.step(0.1)
     assert built and set(built) == {_monolithic_numba.MONOLITHIC_DRIVER_SOURCE}

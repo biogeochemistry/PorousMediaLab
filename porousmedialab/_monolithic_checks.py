@@ -19,8 +19,8 @@ sink shows, and from the own values of the species, from which a profile at rest
 grow as long as the others keep it at rest. If a species feeds its own growth at the end
 of the step, the driver drops the tangent. The tangent and this test cover all reacting
 'clip' species of a node where one ran out: the tangent of one makes the steps longer for
-the others as well. From then on this test also covers the 'raise' species, in all nodes
-in which they have a sink of their own. Their tangent is at zero from the start.
+the others as well. This test always covers the 'raise' species, in all nodes in which they
+have a sink of their own. Their tangent is at zero from the start.
 
 Direction: a held species passes its supply on through its sinks, in the shares that
 the tangent has at the start of the step. If one of two sinks ends inside the step, the
@@ -28,16 +28,17 @@ species stays at zero, but its partners get the wrong amounts. So the driver com
 the shares with those at the middle and at the end of the step. This test covers the same
 species as the refill test.
 
-Without a depletion the steps are those of the plain driver. Steps can get as small as
-time resolves: a fast precipitation that uses up its metal at the start of a column
-step needs steps far below round-off of dt.
+Without a depletion or a small 'raise' entry the steps are those of the plain driver. Steps
+can get as small as time resolves: a fast precipitation that uses up its metal at the start
+of a column step needs steps far below round-off of dt.
 
 Crossing: the linear model of a step runs a clamped rate in reverse after its
 argument crosses zero. The check follows the argument through the linear state at
 h/2 and h. Two backward Euler substeps lead there and the first two stages already
 contain them: the changes are K0 and (K0 + K1) / 2. If the amount in reverse
 exceeds one tolerance unit, the step is retried up to the point where the first
-rate reaches zero. If an opposed clamp takes over, the net effect decides.
+rate reaches zero. If another watched clamp starts in the same node, the net effect
+decides.
 """
 
 import numpy as np
@@ -55,7 +56,7 @@ _MAX_SHARE = 0.98
 def _below(a, b):
     """Mean of max(-x, 0) on a straight line from a to b."""
     low, high = np.minimum(a, b), np.maximum(a, b)
-    # A ratio cannot overflow as high - low can. NaN stays NaN.
+    # high - low can overflow. The ratio can too, but the mean is then below 3e-309. NaN stays NaN.
     return np.where(low >= 0.0, 0.0, np.where(high <= 0.0, -0.5 * (a + b), 0.5 * low / (high / low - 1.0)))
 
 
@@ -79,8 +80,8 @@ class Watch:
     def share(self, h, Y, Ynew, K0, K1, J_chem, rtol, atol):
         """Return 1 to accept the step, or the share of it to retry."""
         g, fed = self.g, (self.D != 0.0).any(axis=0)
-        # The compiled sum has separate products too. np.einsum can fuse them, which hides an overflow.
-        mid, end = (g + (np.where(change != 0.0, self.G, 0.0) * change).sum(axis=1)
+        # The compiled sum skips the same zeros and has separate products too. np.einsum can fuse them, which hides an overflow.
+        mid, end = (g + np.where((self.G != 0.0) & (change != 0.0), self.G * change, 0.0).sum(axis=1)
                     for change in (K0, 0.5 * (K0 + K1)))
         stops = fed & (g > 0.0) & ~((mid >= 0.0) & (end >= 0.0))
         share = 1.0
@@ -210,29 +211,24 @@ def _implicit_step(half, coupling, sink, b, x, work):
 
 
 @jit
-def _own_rate(value, s, part, Y, Ynew, p, pg, y, f, r):
-    # The rate of species s at this value, if all others are as they are at this part of the step.
-    for j in range(len(Y)):
-        y[j] = (1.0 - part) * Y[j] + part * Ynew[j]
-    y[s] = value
-    _rhs_rates(y, p, pg, f, r)
-    return f[s]
-
-
-@jit
-def _holds_back_growth(h, Y, Ynew, P, PG, band, atol, J_chem, diag_t, sub_t, sup_t, rhs_const, pinned, L_face, R_face,
-                       res_idx, res_S, res_m0, res_den, res_alpha, res_Wirr, y, f, r):
+def _holds_back_growth(h, Y, Ynew, P, PG, band, atol, J_chem, low, diag_t, sub_t, sup_t, rhs_const, pinned, L_face, R_face,
+                       res_idx, res_S, res_m0, res_den, res_alpha, res_Wirr):
     N, S = Y.shape
     held = np.zeros(S, np.bool_)
     for s in range(S):
         for n in range(N):
             held[s] = held[s] or not pinned[s, n] and _is_tested(Y[n, s], band[n, s], band[N, s], atol[s], J_chem[n, s, s])
-    if not (_ran_out(band) and held.any()):
+    if not _ran_out(band):
+        held &= np.isnan(low)
+    if not held.any():
         return -1, -1
-    start, share, chem, sink, rate, first, second = np.empty((7, N))
-    tested, feeds, release = np.empty(N, np.bool_), np.empty(N, np.bool_), np.zeros((N, S), np.bool_)
-    work = np.empty((5, N))
+    start, share, chem, bare, sink, rate, first, second = np.empty((8, N))
+    tested, feeds, wanted = np.empty((3, N), np.bool_)
+    work, others, release = np.empty((5, N)), np.empty((N, S)), np.zeros((N, S), np.bool_)
     for part in (0.25, 0.5, 1.0):
+        for n in range(N):
+            for s in range(S):
+                others[n, s] = (1.0 - part) * Y[n, s] + part * Ynew[n, s]
         for s in range(S):
             if not held[s]:
                 continue
@@ -253,19 +249,19 @@ def _holds_back_growth(h, Y, Ynew, P, PG, band, atol, J_chem, diag_t, sub_t, sup
                         coupling[3, n] = 0.0 if pinned[s, n] else res_alpha[k, n]
                         coupling[4, n] = res_Wirr[k, n] / res_den[k]
             for n in range(N):
-                start[n], tested[n] = Y[n, s], False
-                chem[n], sink[n], feeds[n] = 0.0, 0.0, False
+                start[n], tested[n], wanted[n] = Y[n, s], False, not pinned[s, n]
+                chem[n], bare[n] = 0.0, 0.0
                 if pinned[s, n]:
                     source[n] = 0.0
-                    continue
-                if -atol[s] <= Y[n, s] < atol[s]:
+                elif -atol[s] <= Y[n, s] < atol[s]:
                     start[n] = atol[s]
                     # A species that ran out in one node is small in others too, and the refill can start there.
                     tested[n] = np.isnan(band[n, s]) or _is_tested(Y[n, s], band[n, s], band[N, s], atol[s], J_chem[n, s, s])
-                # Where would this species go from its start, if all others were as they are at this part of the step?
-                chem[n] = share[n] * _own_rate(start[n], s, part, Y[n], Ynew[n], P[n], PG[n], y, f, r)
+            # Where would this species go from its start, if all others were as they are at this part of the step?
+            _own_rates(s, start, others, P, PG, wanted, chem, bare)
+            for n in range(N):
                 # Its own sink is a line through zero, so it takes less where the supply does not reach.
-                slope = chem[n] - share[n] * _own_rate(0.0, s, part, Y[n], Ynew[n], P[n], PG[n], y, f, r)
+                slope = share[n] * chem[n] - share[n] * bare[n]
                 sink[n] = min(0.0, slope / start[n]) if start[n] > 0.0 else 0.0
                 feeds[n] = slope > 0.0
             # The end of a sink shows only at one atol. A profile at rest can grow there, but not from its own values,
@@ -273,11 +269,11 @@ def _holds_back_growth(h, Y, Ynew, P, PG, band, atol, J_chem, diag_t, sub_t, sup
             for own in (False, True):
                 if own:
                     for n in range(N):
-                        if start[n] != Y[n, s] and not pinned[s, n]:
-                            chem[n] = share[n] * _own_rate(Y[n, s], s, part, Y[n], Ynew[n], P[n], PG[n], y, f, r)
+                        wanted[n] = start[n] != Y[n, s] and not pinned[s, n]
                         start[n] = Y[n, s]
+                    _own_rates(s, start, others, P, PG, wanted, chem, bare)
                 for n in range(N):
-                    rate[n] = chem[n] + source[n] + coupling[1, n] * start[n] + coupling[3, n] * start[0]
+                    rate[n] = share[n] * chem[n] + source[n] + coupling[1, n] * start[n] + coupling[3, n] * start[0]
                     rate[n] += coupling[0, n] * start[n - 1] if n > 0 else 0.0
                     rate[n] += coupling[2, n] * start[n + 1] if n < N - 1 else 0.0
                     rate[0] += coupling[4, n] * start[n]
@@ -306,16 +302,16 @@ def _holds_back_growth(h, Y, Ynew, P, PG, band, atol, J_chem, diag_t, sub_t, sup
 
 
 @jit
-def _misdirects(h, Y, Ynew, P, PG, K0, K1, K2, K3, J_chem, Y_tan, tan_flag, band, atol, rtol, y, f, f_low, J):
+def _misdirects(h, Y, Ynew, P, PG, K0, K1, K2, K3, J_chem, Y_tan, tan_flag, band, low, atol, rtol, y, f, f_low, J):
     N, S = Y.shape
-    if not _ran_out(band):
-        return -1, -1
+    covered = np.isnan(low)
+    covered |= _ran_out(band)
     for n in range(N):
         if not tan_flag[n]:
             continue
         for part in (0.5, 1.0):
             for j in range(S):
-                held = Y_tan[n, j] != Y[n, j]
+                held = covered[j] and Y_tan[n, j] != Y[n, j]
                 y[j] = Y_tan[n, j] if held else (1.0 - part) * Y[n, j] + part * Ynew[n, j]
             # The supply lifts a held species against the sinks of this state to a value. Weak sinks and sinks of higher order need it.
             for k in range(_LEVEL_ROUNDS):
@@ -324,7 +320,7 @@ def _misdirects(h, Y, Ynew, P, PG, K0, K1, K2, K3, J_chem, Y_tan, tan_flag, band
                 for s in range(S):
                     if k == 0:
                         f_low[s] = f[s]
-                    if Y_tan[n, s] != Y[n, s]:
+                    if covered[s] and Y_tan[n, s] != Y[n, s]:
                         w = h * (_B1 * K0[n, s] + _B2 * K1[n, s] + _B3 * K2[n, s] + _B4 * K3[n, s])
                         move = ((-w * J_chem[n, s, s] + h * (f[s] - f_low[s]) - (y[s] - Y_tan[n, s]))
                                 / (1.0 - h * min(J[s, s], 0.0)))
@@ -335,7 +331,7 @@ def _misdirects(h, Y, Ynew, P, PG, K0, K1, K2, K3, J_chem, Y_tan, tan_flag, band
                     break
             _rhs_jac(y, P[n], PG[n], f, J)
             for s in range(S):
-                if not (Y_tan[n, s] != Y[n, s] and J[s, s] < 0.0):
+                if not (covered[s] and Y_tan[n, s] != Y[n, s] and J[s, s] < 0.0):
                     continue
                 w = h * (_B1 * K0[n, s] + _B2 * K1[n, s] + _B3 * K2[n, s] + _B4 * K3[n, s])
                 for j in range(S):
@@ -359,19 +355,18 @@ _CLIP_EDITS = (
      '                                band[n, s] = -_CLIP_HOLD * atol[s]\n'
      '            else:\n'
      '                vs, vn = _misdirects(\n'
-     '                    step, Y, Ynew, P, PG, K0, K1, K2, K3, J_chem, Y_tan, tan_flag, band, atol, rtol,\n'
+     '                    step, Y, Ynew, P, PG, K0, K1, K2, K3, J_chem, Y_tan, tan_flag, band, floor[Y.shape[1]:], atol, rtol,\n'
      '                    rhs_tmp[0], F2[0], F3[0], J_end[0])\n'
      '            if vs < 0:\n'
      '                vs, vn = _holds_back_growth(\n'
-     '                    step, Y, Ynew, P, PG, band, atol, J_chem, diag_t, sub_t, sup_t, rhs_const, pinned_eff, L_face, R_face,\n'
-     '                    res_idx, res_S, res_m0, res_den, res_alpha, res_Wirr, rhs_tmp[0], F2[0], R_end)\n'),
+     '                    step, Y, Ynew, P, PG, band, atol, J_chem, floor[Y.shape[1]:], diag_t, sub_t, sup_t, rhs_const, pinned_eff, L_face, R_face,\n'
+     '                    res_idx, res_S, res_m0, res_den, res_alpha, res_Wirr)\n'),
     ('            if v >= band[s] and v < 1e-3 * band[s] and F0[n, s] > 0.0:\n',
      '            if v >= band[n, s] and v < 1e-3 * band[n, s] and F0[n, s] > 0.0:\n'),
     ('                Y_tan[n, s] = 0.0\n', '                Y_tan[n, s] = band[N, s]\n'),
     ('    band = np.empty(Y.shape[1])\n',
      '    band = np.empty((Y.shape[0] + 1, Y.shape[1]))\n'
-     '    J_end = np.empty_like(J_chem)\n'
-     '    R_end = np.empty(R2.shape[1])\n'),
+     '    J_end = np.empty_like(J_chem)\n'),
     ('    if not is_final and step < 16.0 * _EPS * max(abs(t0 + t), dt):\n', '    if not is_final and (t + step == t or dt < _TIME_SHARE * abs(t0) and step < 16.0 * _EPS * abs(t0 + t)):\n'),
     ('        band[s] = -atol[s] if np.isfinite(floor[s]) else np.nan\n',
      '        band[:, s] = -atol[s] if np.isfinite(floor[s]) else np.nan\n'

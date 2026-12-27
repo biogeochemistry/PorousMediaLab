@@ -4,6 +4,7 @@ import ast
 from dataclasses import dataclass
 from hashlib import sha256
 import operator
+import re
 
 import numpy as np
 
@@ -33,6 +34,8 @@ _OPS = {
 _POW_LITERALS = {-1.0: '1.0 / {0}', 0.0: '1.0', 0.5: 'np.sqrt({0})',
                  1.0: '{0}', 2.0: '{0} * {0}'}
 _EXACT_INT = 2 ** 53
+_LOCAL = re.compile(r'\b[bfgv](\d+)\b')
+_TARGET = re.compile(r'    [bfgv](\d+) = ')
 
 
 def _integer_fits(value):
@@ -56,6 +59,7 @@ class Lowering:
     stage_plan: _ros3_sparse.Symbolic | None = None
     crossings: bool = False
     curved: bool = False
+    own_rates: str = ''
 
     def params(self, constants, size):
         """Pack all nodes' live values and guard flags in species-major order."""
@@ -578,6 +582,28 @@ class _Source:
             lines.append('    pass')
         return '\n'.join(lines)
 
+    def own_rates_kernel(self, species, root, ph_root=None):
+        """Emit the rate of one species at a value of its own and at zero, from the nodes that this rate reads."""
+        reachable = ir._reachable(self.nodes, (root,))
+        own = set()
+        for index in reachable:
+            op, args, payload = self.nodes[index]
+            if op == 'species' and payload == species or not own.isdisjoint(args):
+                own.add(index)
+        val_lines, guard_lines, _, _ = self._body_split(reachable)
+        lines = [*val_lines, *guard_lines, f'    f{root} = {self.root(root)}']
+        if ph_root in reachable:
+            lines.append(f'    f{root} = _guard(f{root}, v{ph_root} == v{ph_root})')
+        lines = [line.replace(f'= y[{species}]', '= value') for line in lines]
+        bare = [self._at_zero(line, own) for line in lines if int(_TARGET.match(line)[1]) in own]
+        result = f'f{root}, {self._at_zero(f"f{root}", own)}'
+        return '\n'.join([f'def _own_rates_{species}(y, p, pg, value):', *lines, *bare, f'    return {result}'])
+
+    @staticmethod
+    def _at_zero(line, own):
+        line = _LOCAL.sub(lambda name: name[0] + '_0' if int(name[1]) in own else name[0], line)
+        return re.sub(r'= value$', '= 0.0', line)
+
     def rates_jvp_kernel(self, rate_roots, rate_entries, ph_root=None):
         reachable = self._kernel_reachable(rate_roots, rate_entries, ph_root)
         val_lines, guard_lines, checked, hoist_used = self._body_split(reachable)
@@ -638,7 +664,8 @@ def lower(program, species=None, *, include_rates=False):
     float_required = _float_requirements(nodes, variant, reachable, frontier, integer_nodes, ph_params)
     stage_plan = _sparse_topology(len(rhs), entries)
     return Lowering(key, source, frontier, hoist, names, nodes, float_required, bool_required, stage_plan,
-                    bool(crossings), bool(crossings and graph.curved))
+                    bool(crossings), bool(crossings and graph.curved),
+                    _own_rates_source(graph, emitter) if include_rates else '')
 
 
 def _ph_params(graph):
@@ -675,6 +702,22 @@ def _kernel_source(graph, emitter, entries, *, rate_entries=None):
     if ph_root is not None:
         source += '\n' + _implicit_ph.scalar_source(graph.nodes[ph_root][2]) + '\n'
     return source
+
+
+def _own_rates_source(graph, emitter):
+    """Kernels that evaluate the rate of a single species over the column, for the refill test of the monolithic solver."""
+    kernels, calls = [], []
+    for species, root in enumerate(graph.dcdt):
+        op, _, payload = graph.nodes[root]
+        if op == 'lit' and payload[1] in ('0', '0.0'):
+            continue
+        kernels.append('@jit\n' + emitter.own_rates_kernel(species, root, graph.ph_root))
+        calls.append(f"""    if s == {species}:
+        for n in range(len(wanted)):
+            if wanted[n]:
+                at_value[n], at_zero[n] = _own_rates_{species}(Y[n], P[n], PG[n], value[n])""")
+    calls = '\n'.join(calls) or '    pass'
+    return '\n\n\n'.join(('', *kernels, f'@jit\ndef _own_rates(s, value, Y, P, PG, wanted, at_value, at_zero):\n{calls}\n'))
 
 
 def _sparse_topology(size, entries):

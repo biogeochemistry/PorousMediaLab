@@ -38,7 +38,7 @@ Integrates the coupled spatial-chemical system over each outer `step(dt)` with a
 - The coupled Jacobian has block-tridiagonal structure (tridiagonal spatial transport blocks coupled to dense node-local chemical + implicit-pH blocks).
 - When `Reservoir` top boundaries are attached, the lumped node-0/reservoir capacity $H + m_0$ and bioirrigation rows form a bordered sparse-C linear system solved via a structured Schur complement.
 - Both NumPy (LAPACK banded) and compiled Numba (`reaction_backend='compiled'`) engines are available with zero warm recompilations across forcing updates.
-- Unlike operator-split `'batched_stiff'`, monolithic mode never falls back to another solver; step failures raise `MonolithicSolverError` and roll back to the pre-step state. In a model with reacting `'clip'` species or with clamped rates that the solver checks, the solver first repeats a failed column step without these checks. Only the first repeat that succeeds gives a `RuntimeWarning` ([details](../how-to/checks-and-mass-balance.md)).
+- Unlike operator-split `'batched_stiff'`, monolithic mode never falls back to another solver; step failures raise `MonolithicSolverError` and roll back to the pre-step state. In a model with reacting `'clip'` or `'raise'` species or with clamped rates that the solver checks, the solver first repeats a failed column step with fewer or without checks. The first repeat that succeeds gives a `RuntimeWarning` ([details](../how-to/checks-and-mass-balance.md)).
 
 ## Acid-base equilibrium solver
 

@@ -130,6 +130,86 @@ def test_an_accepted_step_keeps_its_release(backend, monkeypatch):
         assert_array_equal(new.profiles[name], old.profiles[name])
 
 
+@pytest.mark.parametrize('stop', (0.35, 0.5, 0.6, 0.9))
+def test_a_crossing_and_a_refill_in_one_step(backend, stop):
+    """Precipitation stops at t = 0.8. The sink of the 'raise' species B ends before or after it, then B keeps its supply."""
+    def build(name):
+        column = _column(name, dict(X=1.0, Ca=0.5 + 1e-8, M=0.2, B=0.0),
+                         dict(Rp='k * (Ca - K)', Rb='where(TIME < stop, 1, 0) * B / (1e-7 + B)'),
+                         dict(X='-c', Ca='X - Rp', M='Rp', B='s - Rb'), dict(k=1e8, K=0.5, c=1.25, s=1e-2, stop=stop),
+                         n=3, immobile='MB')
+        column.species['B']['negative_policy'] = 'raise'
+        return _run(column)
+    column = build(backend)
+    assert _error(column, dict(M=0.6, B=1e-2 * (1.0 - stop))) <= 1.0
+    attempts, _, rejected, refills = _work(column)
+    assert attempts <= 50 and 0 < refills <= rejected
+    assert _work(build('numpy')) == _work(column)
+
+
+def _supplied_beside_a_ramp(backend, sink, supply, limit, X=0.52):
+    """Precipitation stops at t = X. B is a 'raise' species near zero with its own supply and sink. Exact: M = 0.02 * X**2."""
+    column = _column(backend, dict(X=X, Ca=0.5 + X / 1e8, M=0.0, B=0.0), dict(Rp='k * (Ca - K)', Rb=sink),
+                     dict(X='-1', Ca='X - Rp', M='Rp - demand', B=f'{supply} - Rb'), dict(k=1e8, K=0.5, demand=0.48 * X**2),
+                     n=3, immobile='MB', ode_max_substeps=limit)
+    for name in 'MB':
+        column.species[name]['negative_policy'] = 'raise'
+    return column
+
+
+ENDS = 'where(TIME < 0.52, 1, 0) * B / (1e-7 + B)', '1e-2'
+INHIBITED = '1e4 * B / (1e-9 + B) * 1e-9 / (1e-9 + B)', '100 * (1 + TIME)'
+
+
+@pytest.mark.parametrize('sink, limit, message', (
+    (ENDS, 4096, None), (ENDS, 30, "refill check of the 'raise' species"), (ENDS, 14, 'depletion, refill and rate-crossing checks'),
+    (INHIBITED, 200, "refill check of the 'raise' species"), (INHIBITED, 14, 'depletion, refill and rate-crossing checks')),
+    ids=('all checks', 'as before', 'no check', 'inhibited, as before', 'inhibited, no check'))
+def test_each_pass_of_a_step(backend, monkeypatch, sink, limit, message):
+    """The first pass has all checks, the next one no test of B on its own, the last one none. Each starts from the opening state."""
+    column = _supplied_beside_a_ramp(backend, *sink, limit)
+    if message is None:
+        _run(column)
+        assert _error(column, dict(M=0.02 * 0.52**2, B=1e-2 * 0.48)) <= 1.0
+        return
+    with pytest.warns(RuntimeWarning, match='solved again without the ' + message) as caught:
+        report = column.step(1.0)
+    assert sum('solved again' in str(w.message) for w in caught) == 1
+    failed = 1 if message.startswith('refill') else 2
+    if failed == 1:
+        assert _error(column, dict(M=0.02 * 0.52**2)) <= 1.0
+
+    clip_floor = _monolithic.clip_floor
+    monkeypatch.setattr(_monolithic, 'clip_floor', lambda atol, rows, raised=(): clip_floor(atol, rows))
+    if failed == 2:
+        monkeypatch.setattr(_monolithic_checks, 'CROSSING_LIMIT', -1)
+    alone = _supplied_beside_a_ramp(backend, *sink, limit)
+    expected = alone.step(1.0)
+    for name in column.species:
+        assert_array_equal(column.profiles[name], alone.profiles[name])
+        if name != 'TIME':
+            assert column.mass_balance()[name].clamp == alone.mass_balance()[name].clamp
+    assert report.rate_amounts == expected.rate_amounts
+    assert report.reaction_amounts == expected.reaction_amounts
+    new, old = report.monolithic_solver_stats, expected.monolithic_solver_stats
+    assert new.attempts == old.attempts + failed * limit
+    assert new.attempts == new.accepted_steps + new.rejected_steps
+    assert (new.min_step, new.max_step_taken) == (old.min_step, old.max_step_taken)
+    assert (new.clamp_count, new.negative_policy_events) == (old.clamp_count, old.negative_policy_events)
+
+
+def test_each_kind_of_repeat_warns_once(backend):
+    column = _supplied_beside_a_ramp(backend, *INHIBITED, 200)
+    opening = {name: column.profiles[name].copy() for name in column.species}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        for limit in (200, 200, 14, 14, 200):
+            column.ode_max_substeps = limit
+            column.set_state(opening)
+            column.step(1.0)
+    assert [str(w.message).count('refill check of') for w in caught if 'solved again' in str(w.message)] == [1, 0]
+
+
 @pytest.mark.parametrize('top', ('fixed', 'reservoir'))
 @pytest.mark.parametrize('tolerance', TOLERANCES)
 def test_crossing_with_transport(backend, top, tolerance):
@@ -237,11 +317,12 @@ def test_a_clamp_that_is_off_may_overflow_elsewhere(backend, top):
     np.testing.assert_allclose(column.profiles['P'], 1.0)
 
 
-@pytest.mark.parametrize('top, fed, rejected', (
-    (None, 'Ca', 1), ('fixed', 'Ca', 0), ('fixed', 'M', 1), ('reservoir', 'Ca', 0), ('reservoir', 'M', 1)))
-def test_feeds_at_the_top_node(backend, top, fed, rejected):
-    """A fixed value takes nothing. A reservoir of height 1 takes a fifth. Only the top node has 1.8 units in reverse."""
-    k = 2 * 1.8 * (1e-6 + 1e-3) / 0.99 ** 2
+@pytest.mark.parametrize('top, fed, units, rejected', (
+    (None, 'Ca', 1.8, 1), ('fixed', 'Ca', 1.8, 0), ('fixed', 'M', 1.8, 1),
+    ('reservoir', 'Ca', 1.8, 0), ('reservoir', 'Ca', 5.4, 1), ('reservoir', 'M', 1.8, 1)))
+def test_feeds_at_the_top_node(backend, top, fed, units, rejected):
+    """A fixed value takes nothing. A reservoir of height 1 takes a fifth. Only the top node runs in reverse."""
+    k = 2 * units * (1e-6 + 1e-3) / 0.99 ** 2
     column = _column(backend, dict(Z=[32768.01, 32767.0, 32767.0], Ca=1.0, M=1.0), dict(Rp='k * (Z - K)'),
                      dict(Z='-1.0', **{fed: 'Rp'}), dict(k=k, K=32768.0), top=top, height=1.0, n=3)
     assert _run(column).monolithic_solver_stats.rejected_steps == rejected
@@ -312,6 +393,16 @@ def test_extreme_arguments(backend, model, constants, attempts):
         assert _error(column, dict(P=1.16024126)) <= 1.0
 
 
+def test_a_change_that_overflows_does_not_count_without_a_slope(backend):
+    """The first two stages of A add up to more than the largest number. R does not depend on A."""
+    column = _column(backend, dict(X=1.0, A=0.0, P=1.0), dict(R='X'), dict(X='0', A='a', P='R'), dict(a=1.25e307),
+                     n=3, immobile='AXP')
+    column.atol = 4e307
+    column.step(10.0)
+    np.testing.assert_allclose(column.profiles['P'], 11.0)
+    assert column.monolithic_solver_stats.rejected_steps == 0
+
+
 def test_the_tangent_keeps_the_opening_argument(backend):
     """The state of the tangent can lie on the other side of the clamp."""
     column = _run(_late(backend, n=3))
@@ -354,7 +445,7 @@ def test_a_failed_step_is_repeated_without_the_check(backend, monkeypatch):
     assert sum('solved again' in str(w.message) for w in caught) == 1
     for name in new.species:
         assert_array_equal(new.profiles[name], old.profiles[name])
-    assert _work(new) == _work(old)
+    assert _work(new)[0] == limit + _work(old)[0]
 
 
 def test_a_step_that_fails_without_the_check_still_fails(backend):

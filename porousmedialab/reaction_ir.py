@@ -1219,7 +1219,17 @@ def _compile_kernels(ir, keys):
         def crossings(Y, K):
             return crossing_kernels()['rhs_jac_crossings'](Y, K)
 
-    return source, scope['rhs'], scope['rhs_jac'], scope['rates'], rates_jvp, arguments, crossings
+    @cache
+    def own_rate(row):
+        # Built only for a species that the refill test of the monolithic solver covers.
+        part = ir if ir.ph_root in _reachable(ir.nodes, (rhs[row],)) else replace(ir, ph_root=None)
+        rate = f'np.where(invalid_ph, np.nan, v{rhs[row]})' if part.ph_root is not None else f'v{rhs[row]}'
+        kernel = dict(scope)
+        exec(compile(_emit_kernel(part, 'own_rate', keys, (rhs[row],), [f'    return {rate}'], split_guards=split),
+                     '<pml-own-rate>', 'exec'), kernel)
+        return kernel['own_rate']
+
+    return source, scope['rhs'], scope['rhs_jac'], scope['rates'], rates_jvp, own_rate, arguments, crossings
 
 
 @dataclass(frozen=True)
@@ -1234,6 +1244,7 @@ class ReactionProgram:
     _rhs_jac: object
     _rates: object
     _rates_jvp: object
+    _own_rate: object
     _rhs_clamps: object = None
     _rhs_jac_crossings: object = None
 
@@ -1254,6 +1265,10 @@ class ReactionProgram:
         bound = tuple(_constant_at(C[key], nodes, self.size) for key in self.constant_names)
         with np.errstate(all='ignore'):
             return kernel(Y, bound)
+
+    def own_rate(self, row, Y, C, nodes):
+        """Return the rate of one species, without the rest of the network."""
+        return np.broadcast_to(self._evaluate(self._own_rate(row), Y, C, nodes), (Y.shape[1],))
 
     def rhs(self, Y, C, nodes):
         return self._evaluate(self._rhs, Y, C, nodes)

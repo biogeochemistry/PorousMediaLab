@@ -76,6 +76,8 @@ class NumericalInstabilityError(RuntimeError):
 class MonolithicSolverError(NumericalInstabilityError):
     """Raised when the monolithic coupled solver fails to complete a step."""
 
+    _work = None    # counters of the failed solve
+
     def __init__(self, message, *, reason=None, time=None, step_size=None,
                  species=None, node=None):
         super().__init__(message, species=species, node=node, time=time)

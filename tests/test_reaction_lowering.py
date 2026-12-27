@@ -28,9 +28,9 @@ def _kernel_scope(lowered):
             return base ** exponent.flat[0].item()
         return np.power(base, exponent)
 
-    scope = dict(np=np, _power=power, _npow=np.power, _flag=lambda b: np.asarray(b, dtype=float),
+    scope = dict(np=np, jit=lambda kernel: kernel, _power=power, _npow=np.power, _flag=lambda b: np.asarray(b, dtype=float),
                  _where=np.where, _guard=lambda x, g: np.where(g, x, np.nan), _clip=clip, _sign=np.sign)
-    exec(compile(lowered.source, '<test-reaction-source>', 'exec'), scope)
+    exec(compile(lowered.source + lowered.own_rates, '<test-reaction-source>', 'exec'), scope)
     return scope
 
 
@@ -124,6 +124,31 @@ def test_t2_lowering_matches_numpy_for_workload_kernels(name):
     actual = _evaluate(lowered, y, constants)
     for observed, reference in zip(actual, expected):
         _assert_exact(observed, reference)
+
+
+@pytest.mark.parametrize('name', ['vansjo', 'sediment'])
+def test_the_rate_of_one_species_is_that_of_the_whole_program(name):
+    """At a value of its own and at zero, to the last bit. The kernel must not read the old value of the species."""
+    model = workload(name)
+    program, constants, nodes = model_program(model), model._expression_constants(), np.arange(model.N)
+    lowered = reaction_lowering.lower(program, tuple(model.species), include_rates=True)
+    scope, (p, pg) = _kernel_scope(lowered), lowered.params(constants, model.N)
+    rng = np.random.default_rng(414)
+    y, value = rng.normal(size=(len(model.species), model.N)), rng.normal(size=model.N)
+    y[:, :5] = [np.nan, np.inf, -np.inf, -1e20, 1e20]
+    reacting = 0
+    for s in range(len(y)):
+        hidden, kernel = y.copy(), scope.get(f'_own_rates_{s}')
+        hidden[s] = np.nan
+        with np.errstate(all='ignore'):
+            rates = (0.0, 0.0) if kernel is None else kernel(hidden, p, pg, value)
+        reacting += kernel is not None
+        for own, rate in zip((value, 0.0), rates):
+            hidden[s] = own
+            expected = program.rhs(hidden, constants, nodes)[s]
+            _assert_exact(np.broadcast_to(rate, model.N), expected)
+            _assert_exact(program.own_rate(s, hidden, constants, nodes), expected)
+    assert reacting > 10
 
 
 @pytest.mark.parametrize('expression, constants, expected', [
