@@ -29,7 +29,7 @@ In operator-split mode, unsupported expressions or non-finite Jacobians emit `Re
 
 ### `'rk4'` and `'butcher5'`
 
-Fixed-step explicit 4th-order Runge-Kutta and 5th-order Butcher integrators evaluated with `numexpr`. Accuracy and stability depend directly on `dt`; `rtol`, `atol`, and `scipy_method` are ignored.
+Fixed-step explicit 4th-order Runge-Kutta and 5th-order Butcher integrators evaluated with `numexpr`. Accuracy and stability depend directly on `dt`; `rtol`, `atol`, and `scipy_method` are ignored. Use these solvers only for models in which no species runs out; on the first reaction step in which the reactions take a `'clip'` species below zero by more than its tolerance (counting only the further fall if transport left it negative), the solver emits `ReactionStepWarning` once per model. Otherwise use `'batched_stiff'`.
 
 ## Monolithic coupled solver (`coupling='monolithic'`)
 

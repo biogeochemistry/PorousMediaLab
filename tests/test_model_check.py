@@ -131,9 +131,11 @@ def test_t4_solve_warns_once_and_obeys_warning_filters():
         model.solve(verbose=False)
         model.solve(verbose=False)
         _decaying_batch(k=1).solve(verbose=False)
-    assert [entry.category for entry in caught] == [ReactionStepWarning] * 2
+    assert [entry.category for entry in caught] == [ReactionStepWarning] * 3
     assert all(entry.filename == __file__ for entry in caught)
     assert 'Use dt <= 0.002785' in str(caught[0].message)
+    assert "'A' ran out in a reaction step of 'rk4'" in str(caught[1].message)
+    assert 'Use dt <= 0.002785' in str(caught[2].message)
     model = _decaying_batch()
     with warnings.catch_warnings():
         warnings.simplefilter('error', ReactionStepWarning)

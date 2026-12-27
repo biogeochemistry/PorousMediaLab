@@ -3118,7 +3118,9 @@ class Lab:
         policies = self._negative_policies()
         names = tuple(policies)
         raw = np.asarray([C_new[name] for name in names])
-        self._commit_negative_policy(i, names, raw, floor=0.0, policies=policies)
+        worst = self._commit_negative_policy(
+            i, names, raw, floor=0.0, policies=policies,
+            find_worst=not self.__dict__.get('_clip_run_out_warned', False))
         if self._step_ledger is not None:
             lower = np.array([0.0 if policies[name] == 'clip' else -np.inf for name in names])
             self._record_stream_reaction(names, raw, np.maximum(raw, lower[:, None]))
@@ -3139,6 +3141,8 @@ class Lab:
             self.species[element]['rates'][:, i] = rates_per_elem[
                 element] / self.dt
             self._refresh_transport_after_reaction(element, i)
+        if worst is not None:
+            self._warn_explicit_run_out(i, *worst)
 
     def _integrate_cells(self, dydt, initial):
         """Solve a reaction step of all cells, once more with BDF if LSODA fails or stalls."""
@@ -3331,6 +3335,22 @@ class Lab:
             RuntimeWarning, stacklevel=_reaction_warning_stacklevel())
         self._clip_repeat_warned = True
 
+    def _warn_explicit_run_out(self, i, name, node, fall):
+        if self.__dict__.get('_clip_run_out_warned', False):
+            return
+        _, time = self._negative_cursor(i)
+        grid = getattr(self, 'x', None)
+        where = (f'node {node} (x = {grid[node]:.6g}, t = {time:.6g})'
+                 if grid is not None else f'cell {node} (t = {time:.6g})')
+        warnings.warn(
+            f"{name!r} ran out in a reaction step of {self.ode_method!r} at {where}. "
+            f"The reactions took {fall:.6g} too much, and clipping to zero added this amount, "
+            "so the products can be too large. A smaller dt may not help. "
+            f"Use ode_method='batched_stiff'. mass_balance()[{name!r}].clamp gives the "
+            "amount added during the run. This warning appears once per model.",
+            desolver.ReactionStepWarning, stacklevel=_reaction_warning_stacklevel())
+        self._clip_run_out_warned = True
+
     def _warn_reaction_backend(self, key, reason, location, message):
         notices = self.__dict__.setdefault('_reaction_fallback_warnings', set())
         notice = (key, reason, location)
@@ -3490,7 +3510,7 @@ class Lab:
         return np.array([[cached[1][name]] for name in names])
 
     def _commit_negative_policy(self, i, names, raw, *,
-                                floor=None, policies=None):
+                                floor=None, policies=None, find_worst=False):
         if policies is None:
             policies = self._negative_policies()
         rows = {name: row for name, row in zip(names, raw) if policies[name] == 'raise'}
@@ -3498,26 +3518,30 @@ class Lab:
         clip = np.array([policies[name] == 'clip' for name in names], dtype=bool)
         if floor is None:
             floor = self._stored_floors(names, policies)
-        self._tally_clamps(names, raw, floor, clip)
+        return self._tally_clamps(names, raw, floor, clip, find_worst=find_worst)
 
-    def _tally_clamps(self, names, raw, floor, clip):
+    def _tally_clamps(self, names, raw, floor, clip, *, find_worst=False):
         if raw.size == 0:
-            return
+            return None
         negative = (raw < 0) & clip[:, None]
         counts = np.count_nonzero(negative, axis=1)
         if self._clamp_tally is None:
             self._clamp_tally = _ClampTally()
         tally = self._clamp_tally
+        worst = None
         if counts.any():
-            self._tally_negative_clamps(names, raw, floor, negative, counts, tally)
+            worst = self._tally_negative_clamps(
+                names, raw, floor, negative, counts, tally, find_worst=find_worst)
         if np.ndim(floor):
             limit = desolver.CONCENTRATION_CLIP_MAX
             lifts = (raw >= 0) & (raw < floor) & (floor == desolver.CONCENTRATION_CLIP_MIN)
             limits = (raw > limit) | ((raw < -limit) & ~clip[:, None])
             tally.floor_lifts += int(np.count_nonzero(lifts, axis=1).sum())
             tally.ceiling_clips += int(np.count_nonzero(limits, axis=1).sum())
+        return worst
 
-    def _tally_negative_clamps(self, names, raw, floor, negative, counts, tally):
+    def _tally_negative_clamps(self, names, raw, floor, negative, counts, tally, *,
+                               find_worst=False):
         active = np.flatnonzero(counts)
         refs = []
         for idx in active:
@@ -3528,9 +3552,21 @@ class Lab:
         atol = np.array([self._atol_of(names[idx]) for idx in active])
         tolerance = self._negative_tolerance(values, np.asarray(refs), atol)
         beyond = values < -np.asarray(tolerance)[..., None]
-        tally.beyond_tolerance += int(np.count_nonzero(beyond, axis=1).sum())
+        added = int(np.count_nonzero(beyond, axis=1).sum())
+        tally.beyond_tolerance += added
         tally.max_correction = max(tally.max_correction,
                                    float(np.max(floor - raw, where=negative, initial=0)))
+        if not (find_worst and added):
+            return None
+        tol = np.asarray(tolerance, dtype=float)[..., None]
+        fall = np.minimum(np.asarray(refs), 0) - values  # transport may leave a negative start
+        beyond = fall > tol
+        if not beyond.any():
+            return None
+        with np.errstate(divide='ignore', invalid='ignore'):
+            score = np.where(beyond, fall / tol if np.all(tol > 0) else fall, -np.inf)
+        row, node = np.unravel_index(int(np.argmax(score)), score.shape)
+        return names[active[row]], int(node), float(fall[row, node])
 
     def reconstruct_rates(self):
         """Evaluate reaction rates and concentration changes after a run."""
