@@ -6,8 +6,10 @@ import time
 
 import numpy as np
 from scipy.linalg import lapack, lu_factor, lu_solve
+from scipy.sparse import csc_matrix
+from scipy.sparse.linalg import splu
 
-from porousmedialab import _column_transport, desolver, phase as phase_rates, reaction_ir
+from porousmedialab import _column_transport, _monolithic_checks, desolver, phase as phase_rates, reaction_ir
 from porousmedialab._column_grid import ColumnGrid
 
 
@@ -473,6 +475,23 @@ def reservoir_floor(model, tr, Y0, res, policies, ntols):
     return floor, commit
 
 
+def clip_rows(model, program):
+    """Rows of 'clip' species with a reaction term."""
+    if program is None:
+        return ()
+    nodes = program.ir.nodes
+    return tuple(
+        row for row, (policy, root) in enumerate(zip(model._negative_policies().values(), program.ir.dcdt))
+        if policy == 'clip' and not (nodes[root][0] == 'lit' and nodes[root][2][1] in ('0', '0.0')))
+
+
+def clip_floor(atol, rows):
+    """Lowest value that a reaction may leave in each checked species, or -inf for no check."""
+    floor = np.full(len(atol), -np.inf)
+    floor[list(rows)] = -atol[list(rows)]
+    return floor
+
+
 def positivity_floor(model, tr, Y0, policies):
     """Per-species in-step and commit positivity floors fixed from opening state (Spec 4.4)."""
     floor = np.full(tr.S_tot, -np.inf, dtype=np.float64)
@@ -887,7 +906,7 @@ def integrate_compiled(run, ws, plan, tr, res, Y0, dt, t0, max_step, P_T, PG_T,
     """Run the compiled Rodas3 monolithic driver over [t0, t0 + dt]."""
     ws.ensure_reservoir(res.m)
     ws.zero_outputs()
-    Y_ns = np.ascontiguousarray(Y0.T, dtype=np.float64)
+    Y_ns = np.array(Y0.T, dtype=np.float64, order='C')  # the driver overwrites it
     ms = math.inf if max_step is None else float(max_step)
     t_wall0 = time.perf_counter()
     run(
@@ -1041,24 +1060,25 @@ def _numpy_eval_rhs(tr, res, program, constants, nodes, Y_sn):
 _TANGENT_ROUNDOFF = 1e-3
 
 
-def _tangent_band(floor, atol):
-    """Per-species lower edge -atol of the kink band for guarded species, NaN elsewhere."""
-    return np.where(np.isfinite(floor), -np.asarray(atol, dtype=np.float64), np.nan)
+def _tangent_band(floor, atol, nodes=1):
+    """Per species and node: lower edge -atol of the kink band (NaN if not guarded). Per species: the new state."""
+    atol, guarded = np.asarray(atol, dtype=np.float64)[:, None], np.isfinite(floor)[:, None]
+    # A 'clip' entry is guarded after it ran out. Its rates have no slope at or below zero,
+    # so its tangent is taken above zero.
+    return (np.repeat(np.where(guarded, -atol, np.nan), nodes, axis=1),
+            np.where(guarded, 0.0, _monolithic_checks.CLIP_TANGENT * atol))
 
 
 def _tangent_state(Y, F, band):
-    """Use the tangent at 0+ for guarded entries in [-atol, -1e-3 atol) with F > 0.
+    """Use the tangent above zero for guarded entries between the band edge and 1e-3 of it, with F > 0.
 
     Below zero the rate floor suppresses sink derivatives. Close to the kink,
     a positive total RHS can move a stage onto the active side. The band omits
     round-off near zero. Return None if every entry keeps its original tangent.
     """
-    mask = (Y >= band[:, None]) & (Y < _TANGENT_ROUNDOFF * band[:, None]) & (F > 0.0)
-    if not mask.any():
-        return None
-    Y_tan = Y.copy()
-    Y_tan[mask] = 0.0
-    return Y_tan
+    edge, state = band
+    mask = (Y >= edge) & (Y < _TANGENT_ROUNDOFF * edge) & (F > 0.0)
+    return np.where(mask, state, Y) if mask.any() else None
 
 
 def _numpy_eval_jac(tr, res, program, constants, nodes, Y_sn, band):
@@ -1223,11 +1243,13 @@ def _numpy_trial_error(tr, active_mask, Y, stage_out, stage_rc, rtol, atol):
     return Ynew, err
 
 
-def _numpy_check_limits(step, is_final, t0, t, dt, attempts, max_attempts, err_cls, viol):
+def _numpy_check_limits(step, is_final, t0, t, dt, attempts, max_attempts, err_cls, viol, any_step):
     sp_name, node_idx = viol
     if attempts >= max_attempts:
         _raise_solver_error(err_cls, 'attempt_limit', t0 + t, step, species=sp_name, node=node_idx)
-    if step <= 0.0 or (not is_final and step < 16.0 * _EPS * max(abs(t0 + t), dt)):
+    # A fast precipitation that uses up its metal at the start needs steps far below round-off of dt.
+    smallest = 0.0 if any_step else 16.0 * _EPS * max(abs(t0 + t), dt)
+    if step <= 0.0 or (not is_final and (step < smallest or t + step == t)):
         _raise_solver_error(err_cls, 'underflow', t0 + t, step, species=sp_name, node=node_idx)
 
 
@@ -1268,6 +1290,133 @@ def _numpy_violates_floor(tr, res, Ynew, guarded, floor, res_floor, base_active)
     return None, None
 
 
+def _numpy_violates_clip(h, Y, Ynew, stages, Fc0, J_chem, low, program, constants):
+    """Return (row, node) of a 'clip' entry that the chemistry overdraws.
+
+    An entry passes if a smaller step cannot help: it is below the floor already, or the
+    chemistry removes as much without the species, at the start or at the end of the step.
+    """
+    K0, K1, K2, K3, Y2, _, Fc2, Fc3 = stages
+    for s, n in zip(*np.nonzero((Ynew < low[:, None]) & (Y >= low[:, None]))):
+        w = B_VEC[0] * K0[:, n] + B_VEC[1] * K1[:, n] + B_VEC[2] * K2[:, n] + B_VEC[3] * K3[:, n]
+        booked = _B12 * Fc0[s, n] + B_VEC[2] * Fc2[s, n] + B_VEC[3] * Fc3[s, n] + J_chem[n, s] @ w
+        ends = np.stack((Y[:, n], Y2[:, n]), axis=1)
+        ends[s] = 0.0
+        without = program.rhs(ends, constants, np.array([n, n]))[s]
+        less = h * (without - booked)
+        if not (np.isfinite(less) & (less <= -low[s])).any():
+            return int(s), int(n)
+    return None, None
+
+
+def _numpy_growth(h, tr, res, s, rates, sink):
+    """Return the growth of species s in two implicit half steps from each of these rates, plus what its own sink takes back."""
+    n, own, above, below = np.arange(tr.N), tr.diag_t[s].copy(), tr.sup_t[s].copy(), tr.sub_t[s].copy()
+    move = []
+    for k in np.flatnonzero(res.res_idx == s):
+        # The terms of _numpy_res_add_rhs. The water and node 1 share their entries with the transport, which can cancel them.
+        own[0], above[0] = -(tr.L_face[s, 0] + res.Wsum[k]) / res.den[k], (res.Wirr[k, 1] - tr.R_face[s, 0]) / res.den[k]
+        below[0] += res.alpha[k, 1]
+        sink[0] = sink[0] * res.m0[k] / res.den[k]
+        move += [(res.alpha[k, 2:], n[2:], 0 * n[2:]), (res.Wirr[k, 2:] / res.den[k], 0 * n[2:], n[2:])]
+    rates[:, res.pinned_eff[s]] = 0.0
+    move += [(own + sink, n, n), (above, n[:-1], n[1:]), (below, n[1:], n[:-1])]
+    value, row, column = (np.concatenate(part) for part in zip(*move))
+    try:
+        solve = splu(csc_matrix(((row == column) - 0.5 * h * value, (row, column)))).solve
+    except RuntimeError:
+        # The matrix is singular, for example with strong flow into a node. A shorter step has an answer.
+        return np.full_like(rates, np.inf)
+    first = solve(0.5 * h * rates.T)
+    return (first + solve(first)).T * (1.0 - h * sink)
+
+
+def _numpy_holds_back_growth(h, tr, res, program, constants, Y, Ynew, atol, band, J_chem):
+    """Return (row, node) of a small held entry that would refill in such a step. Release a 'clip' entry that feeds itself."""
+    edge, state = band
+    clip = state > 0.0
+    ran_out = clip & ~np.isnan(edge)
+    if not ran_out.any():
+        return None, None
+    # An entry within one atol of zero is too small for the error test. A released one below zero follows its own rate.
+    small = (Y >= -atol[:, None]) & (Y < atol[:, None]) & ~res.pinned_eff
+    # The tangent holds a 'raise' species in all nodes in which it has a sink of its own.
+    tested = small & np.where(clip, ran_out & ((Y > 0.0) | np.isfinite(edge)), np.einsum('nss->sn', J_chem) < 0.0)
+    # A species that ran out in one node is small in others too, and the refill can start there.
+    tested |= small & np.isnan(edge) & tested.any(axis=1)[:, None]
+    release, nodes = [], np.arange(tr.N)
+    # An entry that starts below zero sees no sink, so the end of its step proves nothing.
+    reached = np.where(Y < 0.0, 0.0, np.maximum(Ynew, 0.0))
+    for part in (0.25, 0.5, 1.0):
+        for s in np.flatnonzero(tested.any(axis=1)):
+            # Where would this species go from its start, if all others were as they are at this part of the step?
+            now = (1.0 - part) * Y + part * Ynew
+            now[s] = Y[s]
+            flat, bare = now.copy(), now.copy()
+            flat[s, small[s]], bare[s] = atol[s], 0.0
+            # The end of a sink shows only at one atol. A profile at rest can grow there, but not from its own values,
+            # as long as the others keep it at rest.
+            rates = []
+            for profile in (now, flat):
+                Fc = program.rhs(profile, constants, nodes)
+                F = Fc + _numpy_transport_rhs(tr, profile)
+                _numpy_res_add_rhs(tr, res, profile, Fc, F)
+                rates.append(F[s])
+            # Its own sink is a line through zero, so it takes less where the supply does not reach.
+            slope = Fc[s] - program.rhs(bare, constants, nodes)[s]
+            sink = np.fmin(0.0, slope / np.where(flat[s] > 0.0, flat[s], np.inf))
+            if part == 1.0:
+                # The start of such a growth is now inside a short step, and the tangent above zero would never let it go.
+                release.append((s, clip[s] & tested[s] & (rates[1] > 0.0) & (slope > 0.0)))
+            growth, share = _numpy_growth(h, tr, res, s, np.array(rates), sink), _monolithic_checks.CLIP_GROWTH
+            held = tested[s] & (share * (growth - share * atol[s]) > reached[s]).all(axis=0)
+            if held.any():
+                return int(s), int(np.argmax(held))
+    for s, nodes in release:
+        edge[s, nodes] = np.inf
+    return None, None
+
+
+def _numpy_supplied_level(program, constants, nodes, h, low, held, supply):
+    """Return the state with each held species at the value to which its supply lifts it against its sinks."""
+    level, moving = low, np.ones(len(nodes), bool)
+    for k in range(_monolithic_checks.LEVEL_ROUNDS):
+        R, J = program.rhs_jac(level, constants, nodes)
+        if k == 0:
+            R_low = R
+        with np.errstate(all='ignore'):
+            move = (supply + h * (R - R_low) - (level - low)) / (1.0 - h * np.minimum(np.einsum('nss->sn', J), 0.0))
+        move = np.where(held & moving & np.isfinite(move), move, 0.0)
+        level = np.maximum(level + move, low)
+        moving = moving & (np.abs(move) > 0.1 * np.abs(level)).any(axis=0)
+        if not moving.any():
+            break
+    return level
+
+
+def _numpy_misdirects(h, program, constants, Y, Ynew, Y_tan, stages, J_chem, atol, rtol, band):
+    """Return (row, node) of a held entry whose sinks change their shares in such a step, after a 'clip' species ran out."""
+    edge, state = band
+    held = (Y_tan != Y) & ((state > 0.0) & ~np.isnan(edge)).any()
+    nodes = np.flatnonzero(held.any(axis=0))
+    if not len(nodes):
+        return None, None
+    held, J0 = held[:, nodes], J_chem[nodes]
+    w = sum(b * K[:, nodes] for b, K in zip(B_VEC, stages))
+    supply = -h * w * np.einsum('nss->sn', J0)
+    most = _monolithic_checks.CLIP_GROWTH * (atol[:, None] + rtol * np.abs(Y[:, nodes]))
+    for part in (0.5, 1.0):
+        now = np.where(held, Y_tan[:, nodes], (1.0 - part) * Y[:, nodes] + part * Ynew[:, nodes])
+        now = _numpy_supplied_level(program, constants, nodes, h, now, held, supply)
+        J = program.rhs_jac(now, constants, nodes)[1]
+        for s, i in zip(*np.nonzero(held & (np.einsum('nss->sn', J) < 0.0))):
+            # The step books J0[i, :, s] * w for the partners, with the sinks of this state it would be the other term.
+            miss = np.abs(h * w[s, i] * (J[i, :, s] * J0[i, s, s] / J[i, s, s] - J0[i, :, s]))
+            if (miss > most[:, i]).any():
+                return int(s), int(nodes[i])
+    return None, None
+
+
 def _numpy_grow_step(err, step, ms, prev_rejected):
     fac = min(5.0, max(0.2, 0.9 * max(err, 1e-16) ** (-1.0 / 3.0)))
     if prev_rejected:
@@ -1292,10 +1441,14 @@ def _numpy_eval_attempt(tr, res, solver, program, constants, nodes, step, Y, F0,
 
 def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
                 dt, t0, ms, rtol, atol, floor, res_floor, max_attempts, err_cls):
+    clip = None if len(floor) == tr.S_tot else floor[tr.S_tot:]
+    floor = floor[:tr.S_tot]
+    # Steps below round-off of the model time would not advance TIME.
+    any_step = clip is not None and dt >= _monolithic_checks.TIME_SHARE * abs(t0)
     nodes = np.arange(tr.N)
     base_active = ~tr.pinned
     active_mask = ~res.pinned_eff
-    band = _tangent_band(floor, atol)
+    band = _tangent_band(floor, atol, tr.N)
     F0, Fc0, J_chem, h, Y_tan = _numpy_initial_step(
         tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls, band)
     t, min_step, max_step_taken = 0.0, math.inf, 0.0
@@ -1305,7 +1458,7 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
     guarded = np.isfinite(floor)
     while t < dt:
         step, is_final = _numpy_next_step(dt - t, h, ms)
-        _numpy_check_limits(step, is_final, t0, t, dt, c[3], max_attempts, err_cls, last_viol)
+        _numpy_check_limits(step, is_final, t0, t, dt, c[3], max_attempts, err_cls, last_viol, any_step)
         if fresh_jac:
             F0, Fc0, J_chem, Y_tan = _numpy_refresh_jac(
                 tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls, band)
@@ -1328,6 +1481,21 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
             h = min(0.85, max(0.2, 0.9 * max(err, 1e-16) ** (-1.0 / 3.0))) * step
             continue
         viol = _numpy_violates_floor(tr, res, Ynew, guarded, floor, res_floor, base_active)
+        if viol[0] is None and clip is not None:
+            s, n = _numpy_violates_clip(step, Y, Ynew, stage_out, Fc0, J_chem, clip, program, constants)
+            if s is not None:
+                # All checked species of these nodes: the hold of one makes the steps longer for the others.
+                checked = np.isfinite(clip)
+                band[0][np.ix_(checked, Ynew[s] < clip[s])] = -_monolithic_checks.CLIP_HOLD * atol[checked, None]
+            else:
+                if Y_tan is not None:
+                    s, n = _numpy_misdirects(
+                        step, program, constants, Y, Ynew, Y_tan, stage_out, J_chem, atol, rtol, band)
+                if s is None:
+                    s, n = _numpy_holds_back_growth(
+                        step, tr, res, program, constants, Y, Ynew, atol, band, J_chem)
+            if s is not None:
+                viol = tr.names[s], n
         if viol[0] is not None:
             c[1] += 1
             c[2] += 1

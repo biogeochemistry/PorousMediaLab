@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.35.6] - 2026-12-27
+
+### Fixed
+- `coupling='monolithic'` limits the mass created when a `negative_policy='clip'` species runs out inside a step. When the check completes, the clip adds about one `atol` per node and step or less for a sink that vanishes with its reactant. Both backends reject an internal step that takes such a species below `-atol` if, at both ends of the step, the reactions would take less without the species, by more than one `atol`, and retry with half the step. Earlier versions accepted the step, gave the products the full turnover and clipped the reactant. After such a retry, the solver linearizes slightly negative entries of the reacting `'clip'` species just above zero in the nodes where one ran out. It can also halve a step if one of these species, or a `'raise'` species with positive tolerance and a sink of its own, would refill at a quarter, at the middle or at the end of it and the step does not capture that, for example because its sink ended. It can also halve a step if the sinks of such a species change their shares by enough to affect a partner. Models with a reacting `'clip'` species can also take internal steps shorter than `16 * eps * max(abs(t), dt)`, with `t` the model time, which a metal that precipitates completely needs. A column step that stopped with `underflow` before can now finish. A column step from the same state without a retry of this kind and without such a short internal step is bitwise unchanged. `positivity_rejected` includes the new retries. Compiled models with a reacting `'clip'` species recompile once.
+- If a monolithic column step of a model with a reacting `'clip'` species ends with a solver error, it is solved once more without these checks. This second solve can create mass as earlier versions did. The model gives one `RuntimeWarning`, after the first such solve that passes the check of negative concentrations and is committed. In a model that mixes `'clip'` and `'raise'` species, the smaller steps can find a negative value of a `'raise'` species that earlier versions stepped over. The run then stops with `NegativeConcentrationError`.
+
 ## [4.35.5] - 2026-12-26
 
 ### Fixed
