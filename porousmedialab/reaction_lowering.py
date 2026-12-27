@@ -618,7 +618,7 @@ def lower(program, species=None, *, include_rates=False):
     variant, entries = _variant_nodes(nodes), _jacobian_entries(graph)
     rate_entries = _rate_jacobian_entries(graph) if include_rates else None
     located = _located_roots(graph, entries, rate_entries)
-    crossings = () if include_rates else graph.crossings
+    crossings = graph.crossings
     for rate, (arg, gradient, feeds) in enumerate(crossings):
         label = f'clamp[{rate}]'
         located.append((label, arg))
@@ -665,11 +665,12 @@ def _kernel_source(graph, emitter, entries, *, rate_entries=None):
             roots = [argument for argument, _, _ in graph.crossings]
             clamp_ph = ph_root if ph_root in ir._reachable(graph.nodes, roots) else None
             arguments = emitter.kernel(roots, None, clamp_ph)
-            parts.extend((arguments.replace('_rhs(', '_rhs_clamps(', 1),
-                          emitter.kernel(graph.dcdt, entries, ph_root, graph.crossings),
-                          f'_CROSSINGS = {len(graph.crossings)}'))
-            if graph.curved:
-                parts.append(f'_CURVED = {graph.curved}')
+            parts.append(arguments.replace('_rhs(', '_rhs_clamps(', 1))
+    if graph.crossings:
+        parts.extend((emitter.kernel(graph.dcdt, entries, ph_root, graph.crossings),
+                      f'_CROSSINGS = {len(graph.crossings)}'))
+        if graph.curved and rate_entries is None:
+            parts.append(f'_CURVED = {graph.curved}')
     source = '\n\n'.join(parts) + '\n'
     if ph_root is not None:
         source += '\n' + _implicit_ph.scalar_source(graph.nodes[ph_root][2]) + '\n'

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.35.7] - 2026-12-27
+
+### Fixed
+- `coupling='monolithic'` detects a clamped rate that switches off inside a step and would run in reverse, and retries with a smaller step. The check covers the same automatic and hand-written clamps as the operator-split check, if their argument depends on a species and their rate changes one. Earlier versions could remove mineral through a precipitation-only rate. Results change for models in which the predicted reverse transfer of a step exceeds one tolerance unit. If another clamped rate starts in the same node, the step stands as long as the predicted error of the net change is at most two units. Models without such steps are bitwise unchanged. Models in which rates stop in one node after another, as at a moving front, can need many more attempts. After 24 such retries in a row, the solver accepts the step and gives one `RuntimeWarning` per model. Compiled models with such rates recompile once.
+- If a monolithic column step of a model with such rates ends with a solver error, it is solved once more without this check and without the checks of 4.35.6. The model gives one `RuntimeWarning`, as in 4.35.6.
+
 ## [4.35.6] - 2026-12-27
 
 ### Fixed

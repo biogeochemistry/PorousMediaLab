@@ -411,7 +411,7 @@ def _monolithic_tableau_digest():
 def _monolithic_dispatcher(numba, lowering, clipped=False):
     """Compile or retrieve the cached monolithic Rodas3 Numba dispatcher."""
     from porousmedialab import _monolithic_checks
-    template = _monolithic_checks.driver(clipped)
+    template = _monolithic_checks.driver(clipped, bool(lowering.crossings))
     la_digest = _mono_la_digest()
     power_digest = _power_digest()
     key = sha256(repr(('monolithic', lowering.key, _template_digest(template),

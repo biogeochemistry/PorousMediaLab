@@ -842,7 +842,7 @@ class CompiledWorkspace:
         self.nonlocal_out = np.zeros(S_tot, dtype=np.float64)
         self.rxn_amounts = np.zeros(S_tot, dtype=np.float64)
         self.rate_amounts = np.zeros(n_rates, dtype=np.float64)
-        self.counters = np.zeros(12, dtype=np.int64)
+        self.counters = np.zeros(14, dtype=np.int64)
         self.step_info = np.zeros(4, dtype=np.float64)
         self._res_cap = -1
         self.ensure_reservoir(0)
@@ -890,6 +890,7 @@ class MonolithicResult:
     rate_amounts: np.ndarray     # (n_rates,)
     stats: MonolithicSolverStats
     dz_accum: np.ndarray | None = None
+    unresolved_crossings: int = 0
 
 
 def _raise_solver_error(err_cls, reason, time_val, step_size, *, species=None, node=None):
@@ -902,10 +903,11 @@ def _raise_solver_error(err_cls, reason, time_val, step_size, *, species=None, n
 
 def integrate_compiled(run, ws, plan, tr, res, Y0, dt, t0, max_step, P_T, PG_T,
                        rate_theta, rtol, atol, floor, res_floor, max_attempts,
-                       recompiles, err_cls):
+                       recompiles, err_cls, crossing_limit=_monolithic_checks.CROSSING_LIMIT):
     """Run the compiled Rodas3 monolithic driver over [t0, t0 + dt]."""
     ws.ensure_reservoir(res.m)
     ws.zero_outputs()
+    ws.counters[12] = crossing_limit
     Y_ns = np.array(Y0.T, dtype=np.float64, order='C')  # the driver overwrites it
     ms = math.inf if max_step is None else float(max_step)
     t_wall0 = time.perf_counter()
@@ -969,6 +971,7 @@ def integrate_compiled(run, ws, plan, tr, res, Y0, dt, t0, max_step, P_T, PG_T,
         rate_amounts=ws.rate_amounts.copy(),
         stats=stats,
         dz_accum=ws.dz_accum[:res.m].copy() if res.m > 0 else None,
+        unresolved_crossings=int(c[13]),
     )
 
 
@@ -1081,14 +1084,15 @@ def _tangent_state(Y, F, band):
     return np.where(mask, state, Y) if mask.any() else None
 
 
-def _numpy_eval_jac(tr, res, program, constants, nodes, Y_sn, band):
+def _numpy_eval_jac(tr, res, program, constants, nodes, Y_sn, band, watch):
     """Evaluate (F_total, F_chem, J_chem, ok, ph_fail, Y_tan)."""
     if program is None:
         Fc = np.zeros_like(Y_sn)
         J_chem = np.zeros((tr.N, tr.S_tot, tr.S_tot), dtype=np.float64)
         ph_fail = False
     else:
-        Fc, J_chem = program.rhs_jac(Y_sn, constants, nodes)
+        source = program if watch is None else watch
+        Fc, J_chem = source.rhs_jac(Y_sn, constants, nodes)
         ph_fail = tr.ph_row >= 0 and bool(np.isnan(Fc[tr.ph_row]).any())
     if ph_fail:
         return None, Fc, J_chem, False, True, None
@@ -1104,7 +1108,10 @@ def _numpy_eval_jac(tr, res, program, constants, nodes, Y_sn, band):
         return None, Fc, J_chem, False, False, None
     Y_tan = None if program is None else _tangent_state(Y_sn, F, band)
     if Y_tan is not None:
-        Fc_tan, J_chem = program.rhs_jac(Y_tan, constants, nodes)
+        if watch is None:
+            Fc_tan, J_chem = program.rhs_jac(Y_tan, constants, nodes)
+        else:
+            Fc_tan, J_chem = watch.rhs_jac(Y_tan, constants, nodes, tangent=True)
         if (not np.isfinite(Fc_tan).all()
                 or not np.isfinite(J_chem[:, act][:, :, act]).all()):
             return None, Fc, J_chem, False, False, None
@@ -1214,10 +1221,10 @@ def _numpy_stages(tr, res, solver, program, constants, nodes, h, Y, F0, stats_c)
 
 
 def _numpy_initial_step(tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls,
-                        band):
+                        band, watch):
     c[4] += 1
     c[5] += 1
-    F0, Fc0, J_chem, ok, ph_fail, Y_tan = _numpy_eval_jac(tr, res, program, constants, nodes, Y, band)
+    F0, Fc0, J_chem, ok, ph_fail, Y_tan = _numpy_eval_jac(tr, res, program, constants, nodes, Y, band, watch)
     if not ok:
         c[8] += int(ph_fail)
         _raise_solver_error(err_cls, 'ph_root' if ph_fail else 'nonfinite', t0, dt)
@@ -1253,10 +1260,10 @@ def _numpy_check_limits(step, is_final, t0, t, dt, attempts, max_attempts, err_c
         _raise_solver_error(err_cls, 'underflow', t0 + t, step, species=sp_name, node=node_idx)
 
 
-def _numpy_refresh_jac(tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls, band):
+def _numpy_refresh_jac(tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls, band, watch):
     c[4] += 1
     c[5] += 1
-    F0, Fc0, J_chem, ok, ph_fail, Y_tan = _numpy_eval_jac(tr, res, program, constants, nodes, Y, band)
+    F0, Fc0, J_chem, ok, ph_fail, Y_tan = _numpy_eval_jac(tr, res, program, constants, nodes, Y, band, watch)
     if not ok:
         c[8] += int(ph_fail)
         _raise_solver_error(err_cls, 'ph_root' if ph_fail else 'nonfinite', t0 + t, step)
@@ -1440,7 +1447,7 @@ def _numpy_eval_attempt(tr, res, solver, program, constants, nodes, step, Y, F0,
 
 
 def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
-                dt, t0, ms, rtol, atol, floor, res_floor, max_attempts, err_cls):
+                dt, t0, ms, rtol, atol, floor, res_floor, max_attempts, err_cls, crossing_limit):
     clip = None if len(floor) == tr.S_tot else floor[tr.S_tot:]
     floor = floor[:tr.S_tot]
     # Steps below round-off of the model time would not advance TIME.
@@ -1449,8 +1456,12 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
     base_active = ~tr.pinned
     active_mask = ~res.pinned_eff
     band = _tangent_band(floor, atol, tr.N)
+    watch = None
+    if crossing_limit >= 0 and program is not None and program.crossings:
+        watch = _monolithic_checks.Watch(program, res)
+    crossed = 0
     F0, Fc0, J_chem, h, Y_tan = _numpy_initial_step(
-        tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls, band)
+        tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls, band, watch)
     t, min_step, max_step_taken = 0.0, math.inf, 0.0
     fresh_jac = prev_rejected = False
     consec_nonfinite = 0
@@ -1461,7 +1472,7 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
         _numpy_check_limits(step, is_final, t0, t, dt, c[3], max_attempts, err_cls, last_viol, any_step)
         if fresh_jac:
             F0, Fc0, J_chem, Y_tan = _numpy_refresh_jac(
-                tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls, band)
+                tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls, band, watch)
             fresh_jac = False
         stage_out, stage_rc, Ynew, err = _numpy_eval_attempt(
             tr, res, solver, program, constants, nodes, step, Y, F0, J_chem,
@@ -1480,6 +1491,7 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
             prev_rejected, last_viol = True, (None, None)
             h = min(0.85, max(0.2, 0.9 * max(err, 1e-16) ** (-1.0 / 3.0))) * step
             continue
+        edge = band[0].copy()
         viol = _numpy_violates_floor(tr, res, Ynew, guarded, floor, res_floor, base_active)
         if viol[0] is None and clip is not None:
             s, n = _numpy_violates_clip(step, Y, Ynew, stage_out, Fc0, J_chem, clip, program, constants)
@@ -1503,6 +1515,18 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
             h = 0.5 * step
             continue
         K0, K1, K2, K3, Y2, Y3, Fc2, Fc3 = stage_out
+        if watch is not None:
+            share = watch.share(step, Y, Ynew, K0, K1, J_chem, rtol, atol)
+            if share < 1.0:
+                if crossed < crossing_limit:
+                    crossed += 1
+                    c[1] += 1
+                    band[0][:] = edge   # a release by the refill check belongs to the end of this step
+                    prev_rejected, last_viol = True, (None, None)
+                    h = share * step
+                    continue
+                c[9] += 1
+            crossed = 0
         _numpy_book_step(
             tr, res, step, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
             program, constants, nodes, rate_theta, Y2, Y3, *buffers, Y_tan=Y_tan)
@@ -1517,7 +1541,8 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
 
 
 def integrate_numpy(tr, res, program, constants, rate_theta, Y0, dt, t0, max_step,
-                    rtol, atol, floor, res_floor, max_attempts, err_cls, *, backend='numpy', solver=None):
+                    rtol, atol, floor, res_floor, max_attempts, err_cls, *, backend='numpy', solver=None,
+                    crossing_limit=_monolithic_checks.CROSSING_LIMIT):
     """Run the pure-NumPy/SciPy LAPACK banded Rodas3 monolithic solver over [t0, t0 + dt]."""
     t_wall0 = time.perf_counter()
     if solver is None:
@@ -1533,12 +1558,12 @@ def integrate_numpy(tr, res, program, constants, rate_theta, Y0, dt, t0, max_ste
         np.zeros(rate_theta.shape[0], dtype=np.float64),
         dz_accum[:res.m],
     )
-    c = [0] * 9
+    c = [0] * 10
     ms = math.inf if max_step is None else float(max_step)
     with np.errstate(all='ignore'):
         Y, min_step, max_step_taken = _numpy_loop(
             tr, res, solver, program, constants, rate_theta, Y0.copy(), buffers, c,
-            dt, t0, ms, rtol, atol, floor, res_floor, max_attempts, err_cls)
+            dt, t0, ms, rtol, atol, floor, res_floor, max_attempts, err_cls, crossing_limit)
     stats = MonolithicSolverStats(
         accepted_steps=c[0], rejected_steps=c[1], positivity_rejected=c[2],
         attempts=c[3], newton_iterations=0, rhs_evals=c[4], jac_evals=c[5],
@@ -1551,4 +1576,5 @@ def integrate_numpy(tr, res, program, constants, rate_theta, Y0, dt, t0, max_ste
         bot_adv=buffers[3], nonlocal_out=buffers[4], rxn_amounts=buffers[5],
         rate_amounts=buffers[6], stats=stats,
         dz_accum=dz_accum[:res.m].copy() if res.m > 0 else None,
+        unresolved_crossings=c[9],
     )

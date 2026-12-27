@@ -155,14 +155,13 @@ def test_k1_scope_and_source_identity(monkeypatch, case, expected):
     else:
         assert names == set(expected)
         assert len(enabled.crossings) == len(expected)
-    left = reaction_lowering.lower(enabled, include_rates=bool(expected))
-    right = reaction_lowering.lower(disabled, include_rates=bool(expected))
+    for include_rates in (True, False):
+        left, right = (reaction_lowering.lower(program, include_rates=include_rates) for program in (enabled, disabled))
+        assert (left.source == right.source) is (not expected)
+        assert (left.key == right.key) is (not expected)
     if isinstance(expected, int):
-        assert _renumbered(left.source) == _renumbered(right.source)
         assert _renumbered(enabled.source) == _renumbered(disabled.source)
         return
-    assert left.source == right.source
-    assert left.key == right.key
     assert enabled.source == disabled.source
     if not expected:
         template = reaction_backend._selected_source(left)
