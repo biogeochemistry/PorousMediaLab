@@ -11,7 +11,8 @@ import pytest
 from tests.physics_helpers import assert_balance_matches_column_history
 
 from porousmedialab import Batch, Calibrator, Column, NegativeConcentrationError, desolver
-from porousmedialab.lab import ClampCount, Lab, NegativeConcentrationError as LabError
+from porousmedialab.desolver import InvalidBoundaryConditionError
+from porousmedialab.lab import ClampCount, Lab, NegativeConcentrationError as LabError, _HELD_ROUND_OFF
 from porousmedialab.richardsmodel import ColumnWaterFlow
 
 ADAPTIVE = ('scipy', 'scipy_sequential', 'batched_stiff')
@@ -572,3 +573,602 @@ def test_policy_change_between_batched_steps_takes_effect():
         col.step(0.05)
     assert caught.value.species == 'B'
 
+
+def _mineral_band(maker, method):
+    # The amount left when M runs out is solver error and differs from cell to cell.
+    # ROS3 solves each cell alone and few of them end far enough below zero.
+    amounts = np.linspace(0.02, 0.03, 201 if method == 'batched_stiff' else 21)
+    if maker is Batch:
+        model = Batch(0.3, 0.1, N=amounts.size, ode_method=method, negative_policy='raise')
+        model.add_species('Ca', 0.5)
+        model.add_species('M', amounts)
+    else:
+        model = Column((amounts.size - 1) * 0.1, 0.1, 0.3, 0.1, ode_method=method, negative_policy='raise')
+        model.add_species(1, 'Ca', 1e-2, 0.5, 0, 'flux', 0, 'flux')
+        model.add_species(1, 'M', 1e-2, amounts, 0, 'flux', 0, 'flux')
+    model.constants.update(K=0.5, Km=1e-9, k=1e8)
+    model.rates.update(uptake='Ca/(Km+Ca)', dissolution='k*M*(K-Ca)')
+    model.dcdt.update(Ca='dissolution-uptake', M='-dissolution')
+    return model
+
+
+@pytest.mark.parametrize('method', ('batched_stiff', 'scipy'))
+@pytest.mark.parametrize('maker', (Batch, Column))
+def test_t15_an_accepted_deficit_does_not_stop_a_later_step(maker, method):
+    model = _mineral_band(maker, method)
+    model.solve(verbose=False)
+    lowest = model.M.concentration.min(axis=0)
+    assert lowest[1] < -1.1e-6  # below the limit of the later steps
+    assert (lowest[2:] >= lowest[1] * (1 + 1e-9)).all()
+
+
+def _emptied_cells(method):
+    """Two cells end step 1 at -5e-4 and -1e-4, inside the limit of that step (1e-3)."""
+    model = Batch(3, 1, N=2, ode_method=method, negative_policy='raise')
+    model.add_species('A', 1.0)
+    model.add_species('First', [1.0005, 1.0001])
+    model.add_species('Later', [0.0, 1e-4])
+    model.constants.update(first=1.0, later=0.0)
+    model.rates['R'] = 'first*First + later*Later'
+    model.dcdt['A'] = '-R'
+    model.integrate_one_timestep(1)
+    assert_allclose(model.A.concentration[:, 1], [-5e-4, -1e-4], rtol=1e-6)
+    model.set_constants({'first': 0.0})
+    return model
+
+
+@pytest.mark.parametrize('method', METHODS)
+def test_t15_a_value_that_falls_further_stops_in_that_step(method):
+    model = _emptied_cells(method)
+    model.integrate_one_timestep(2)
+    model.set_constants({'later': 1.0})
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model.integrate_one_timestep(3)
+    # Cell 0 is lower, but only cell 1 falls.
+    assert (caught.value.node, caught.value.time_index, caught.value.entries) == (1, 3, 1)
+
+
+@pytest.mark.parametrize('tol,expected_entries', ((0.0, 2), (2e-4, 1)))
+def test_t15_an_explicit_tolerance_stays_a_fixed_threshold(tol, expected_entries):
+    model = _emptied_cells('batched_stiff')
+    model.negative_tol = tol
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model.integrate_one_timestep(2)
+    assert (caught.value.node, caught.value.tolerance, caught.value.entries) == (0, tol, expected_entries)
+
+
+def test_t15_a_small_reaction_drop_stops_above_held_round_off():
+    def run(k):
+        model = Batch(2, 1, ode_method='rk4', negative_policy='raise')
+        model.add_species('A', 1.0)
+        model.constants['k'] = 1.0005
+        model.dcdt['A'] = '-k'
+        model.integrate_one_timestep(1)
+        model.set_constants(k=k)
+        model.integrate_one_timestep(2)
+        return model
+
+    # 2.5e-13 is 5e-10 relative to -5e-4 (inside _HELD_ROUND_OFF = 1 + 1e-9); 1e-12 is 2e-9 relative.
+    run(2.5e-13)
+    with pytest.raises(NegativeConcentrationError) as caught:
+        run(1e-12)
+    assert (caught.value.stage, caught.value.time_index, caught.value.entries) == ('reaction', 2, 1)
+
+
+def test_t15_equilibrated_henry_pair_round_off_does_not_stop():
+    model = Column(2.0, 0.01, 0.2, 0.1, ode_method='batched_stiff', negative_policy='raise')
+    profile = np.linspace(-4e-4, -1e-4, model.N)
+    model.add_species(1.0, 'A', init_conc=1.0, mobile=False)
+    model.add_species(1.0, 'Gas', init_conc=1.0 / 3.0, mobile=False)
+    model.add_partition_equilibrium('A', 'Gas', 3.0)
+    model.pre_run_methods()
+    model.species['A']['concentration'][:, 1] = profile
+    model.species['Gas']['concentration'][:, 1] = profile / 3.0
+    model.profiles['A'] = model.species['A']['concentration'][:, 1]
+    model.profiles['Gas'] = model.species['Gas']['concentration'][:, 1]
+    model.henry_equilibrium_integrate(1)
+    assert_allclose(model.profiles['A'], profile, rtol=1e-12)
+
+
+def test_t15_round_off_of_transport_does_not_stop_an_even_deficit():
+    model = Column(1, 0.01, 0.3, 0.1, ode_method='batched_stiff', negative_policy='raise')
+    names = [f'A{D}' for D in range(5, 25)]
+    for D, name in enumerate(names, 5):
+        model.add_species(1, name, D, 1.0, 0, 'flux', 0, 'flux')
+        model.dcdt[name] = '-R'
+    model.constants['k'] = 10.005
+    model.rates['R'] = 'k'
+    model.integrate_one_timestep(1)
+    model.set_constants(k=0.0)
+    model.integrate_one_timestep(2)
+    lowest = np.array([model.species[name].concentration.min(axis=0) for name in names])
+    assert_allclose(lowest[:, 1:3], -5e-4, rtol=1e-6)
+    assert (lowest[:, 2] < lowest[:, 1]).any()
+
+
+def _emptied_column(left, D=0.02, *, water_flow=False, time_weight=1.0):
+    """Step 1 empties a column except for ``left`` ({cell: value}). Its limit is 1e-3."""
+    model = Column(2, 0.1, 1, 0.1, ode_method='batched_stiff', negative_policy='raise',
+                   time_weight=0.5 if water_flow else time_weight)
+    model.add_species(1, 'A', D, 1.0, 0, 'flux', 0, 'flux')
+    if water_flow:
+        _still_water(model)
+    k = np.full(model.N, 10.0)
+    k[list(left)] -= np.array(list(left.values())) / 0.1
+    model.constants['k'] = k
+    model.rates['R'] = 'k'
+    model.dcdt['A'] = '-R'
+    model.integrate_one_timestep(1)
+    assert_allclose(model.A.concentration[list(left), 1], list(left.values()), rtol=1e-6)
+    model.set_constants(k=0.0)
+    return model
+
+
+def _still_water(model):
+    faces = np.r_[model.x[0], (model.x[:-1] + model.x[1:]) / 2, model.x[-1]]
+    storage = np.full((model.N, model.time.size), 0.5)
+    flow = ColumnWaterFlow(model.x, faces, np.diff(faces), model.time, storage, storage,
+                           np.zeros((model.N + 1, model.time.size - 1)))
+    model.set_water_flow(flow, species='A')
+
+
+def _moving_water(model, q, *, initial_storage=0.4, theta_ratio=0.9, advection='central'):
+    faces = np.r_[model.x[0], (model.x[:-1] + model.x[1:]) / 2, model.x[-1]]
+    volume = np.diff(faces)
+    q_arr = np.broadcast_to(q, (model.N + 1, model.time.size - 1)).copy()
+    changes = np.diff(model.time) * (q_arr[:-1] - q_arr[1:]) / volume[:, None]
+    storage = np.c_[np.broadcast_to(initial_storage, volume.shape),
+                    np.asarray(initial_storage)[..., None] + np.cumsum(changes, axis=1)]
+    flow = ColumnWaterFlow(model.x.copy(), faces, volume, model.time.copy(),
+                           theta_ratio * storage, storage, q_arr)
+    model.set_water_flow(flow, species='A', advection=advection)
+
+
+@pytest.mark.parametrize('water_flow', (False, True))
+@pytest.mark.parametrize('top,left', (((0.05, 'dirichlet'), {1: -5e-4}), ((0, 'flux'), {1: -5e-4, 20: -1e-4})),
+                         ids=('healing', 'staying'))
+def test_t15_a_new_deficit_far_from_an_accepted_one_stops_in_that_step(top, left, water_flow):
+    model = _emptied_column(left, water_flow=water_flow)
+    model.change_boundary_conditions('A', 2, *top, -1e-4, 'flux')
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model.integrate_one_timestep(2)
+    assert (caught.value.stage, caught.value.node, caught.value.time_index) == ('transport', 20, 2)
+    assert caught.value.value > -5e-4  # less deep than the accepted one
+
+
+def test_t15_an_undershoot_far_from_an_accepted_deficit_stops_in_that_step():
+    # Crank-Nicolson with D * dt / dx**2 = 5 makes a peak negative.
+    model = _emptied_column({1: -5e-4, 12: 1e-3}, D=0.5, time_weight=0.5)
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model.integrate_one_timestep(2)
+    assert (caught.value.stage, caught.value.node) == ('transport', 12)
+    assert caught.value.value > -5e-4
+
+
+@pytest.mark.parametrize('water_flow', (False, True))
+def test_t15_an_accepted_deficit_may_spread_in_transport(water_flow):
+    model = _emptied_column({5: -5e-4}, water_flow=water_flow)
+    # The outflow at the other end takes less than the limit in each step.
+    model.change_boundary_conditions('A', 2, 0, 'flux', -2e-7, 'flux')
+    for i in range(2, 11):
+        model.integrate_one_timestep(i)
+    A = model.A.concentration
+    assert (A[[4, 6], 2] < -5e-5).all()  # limit of step 2: 1.5e-6
+    assert A[-1, 10] < -1.3e-6  # limit of step 10: 1.1e-6
+
+
+def test_t15_the_lowest_value_of_a_profile_stops_when_transport_lowers_it():
+    model = _emptied_column({20: -5e-4}, D=1e-6)
+    model.change_boundary_conditions('A', 2, 0, 'flux', -4e-7, 'flux')
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model.integrate_one_timestep(2)
+    assert (caught.value.stage, caught.value.node, caught.value.entries) == ('transport', 20, 1)
+
+
+def _column_with_fixed_end(end, levels, reaction, outflow, D=0.5, *, cell=None, henry=True, water_flow=False,
+                           splitting='lie', time_weight=1.0, streaming=False, negative_policy='raise'):
+    """Reactions use A up and add ``reaction`` in one cell. Only an equilibrium species keeps it at the fixed end."""
+    model = Column(0.5, 0.1, 0.5, 0.1, ode_method='batched_stiff', negative_policy=negative_policy,
+                   splitting=splitting, time_weight=0.5 if water_flow else time_weight, streaming=streaming)
+    if end == 'top':
+        init = np.linspace(0, 1, model.N)
+        bc = (levels[0], 'dirichlet', -outflow, 'flux')
+        default_cell = 0
+    else:
+        init = np.linspace(1, 0, model.N)
+        bc = (-outflow, 'flux', levels[0], 'dirichlet')
+        default_cell = model.N - 1
+    model.add_species(1, 'A', D, init, *bc)
+    if levels[0] != levels[-1]:
+        # The value changes in step 2.
+        model.set_boundary('A', **{end: ('dirichlet', ([0.0, 0.1, 0.2, 1.0], [levels[0], *levels, levels[1]]))})
+    if henry:
+        model.add_species(1, 'Gas', init_conc=0.0, mobile=False)
+        model.add_partition_equilibrium('A', 'Gas', 1e6)  # almost everything stays in A
+    if water_flow:
+        _still_water(model)
+    source = np.zeros(model.N)
+    source[default_cell if cell is None else cell] = reaction / (0.05 if splitting == 'strang' else 0.1)
+    model.constants.update(k=400.0, source=source)
+    model.rates['R'] = 'k*A'
+    model.dcdt['A'] = 'source - R'
+    return model
+
+
+def _reaction_starts_in_step_2(model):
+    """The inputs of step 2 are checked while A is still large."""
+    advance = (lambda i: model.step(0.1)) if model.streaming else model.integrate_one_timestep
+    reaction = {name: model.constants[name] for name in ('k', 'source')}
+    model.set_constants(k=0.0, source=0.0)
+    advance(1)
+    model.set_constants(reaction)
+    advance(2)
+
+
+@pytest.mark.parametrize('end,splitting,water_flow', (
+    ('top', 'lie', False), ('top', 'lie', True), ('top', 'strang', False),
+    ('bottom', 'lie', False), ('bottom', 'lie', True),
+))
+def test_t15_a_deficit_that_a_fixed_end_removes_does_not_hide_a_new_one(end, splitting, water_flow):
+    # The reaction leaves -4e-4 at the fixed end. Transport starts from 0 there, and the outflow makes a new deficit.
+    model = _column_with_fixed_end(end, (0.0,), -4e-4, 2e-5, splitting=splitting, water_flow=water_flow)
+    step = 1 if splitting == 'strang' else 2  # with 'strang', transport follows the first half reaction
+    outflow_node = model.N - 1 if end == 'top' else 0
+    with pytest.raises(NegativeConcentrationError) as caught:
+        for i in range(1, 4):
+            model.integrate_one_timestep(i)
+    assert (caught.value.stage, caught.value.node, caught.value.time_index) == ('transport', outflow_node, step)
+    assert -4e-4 < caught.value.value < -5 * caught.value.tolerance
+
+
+@pytest.mark.parametrize('end,water_flow,exchange', (
+    ('top', False, False), ('bottom', False, False),
+    ('top', True, False), ('bottom', True, False),
+    ('top', False, True),
+))
+def test_t15_a_negative_fixed_value_stops_when_the_limit_falls_below_it(end, water_flow, exchange):
+    def make(policy):
+        model = Column(0.5, 0.1, 0.5, 0.1, ode_method='batched_stiff', negative_policy=policy,
+                       time_weight=0.5 if water_flow else 1.0)
+        bc = (-5e-4, 'dirichlet', 0, 'flux') if end == 'top' else (0, 'flux', -5e-4, 'dirichlet')
+        model.add_species(1, 'A', 0.05, 1.0, *bc)
+        if water_flow:
+            _still_water(model)
+        if exchange:
+            model.add_nonlocal_exchange('A', 1.0)  # with the fixed value at the top
+        model.constants['k'] = 200.0
+        model.rates['R'] = 'k*A'
+        model.dcdt['A'] = '-R'
+        return model
+
+    model = make('raise')
+    model.integrate_one_timestep(1)  # passes while A starts at 1.0 (limit ~1e-3)
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model.integrate_one_timestep(2)
+    ref = make('allow')
+    ref.integrate_one_timestep(1)
+    ref.transport_integrate(2)
+    expected_entries = int((ref.A.concentration[:, 2] < -caught.value.tolerance).sum())
+    expected_node = 0 if end == 'top' else model.N - 1
+    assert (caught.value.stage, caught.value.node, caught.value.time_index, caught.value.entries) == (
+        'transport', expected_node, 2, expected_entries,
+    )
+    assert caught.value.value == -5e-4
+    if exchange:
+        assert caught.value.entries == model.N
+
+
+@pytest.mark.parametrize('end', ('top', 'bottom'))
+@pytest.mark.parametrize('water_flow', (False, True))
+def test_t15_a_negative_fixed_value_shallower_than_an_accepted_deficit_stops(end, water_flow):
+    model = Column(2, 0.1, 1, 0.1, ode_method='batched_stiff', negative_policy='raise',
+                   time_weight=0.5 if water_flow else 1.0)
+    bc = (-2e-4, 'dirichlet', 0, 'flux') if end == 'top' else (0, 'flux', -2e-4, 'dirichlet')
+    model.add_species(1, 'A', 0.02, 1.0, *bc)
+    if water_flow:
+        _still_water(model)
+    far = model.N - 2 if end == 'top' else 1
+    extra = np.zeros(model.N)
+    extra[far] = 5e-4 / 0.1  # leaves ~-4.5e-4 at the far interior node, deeper than the fixed -2e-4
+    model.constants.update(k=400.0, extra=extra)
+    model.rates['R'] = 'k*A + extra'
+    model.dcdt['A'] = '-R'
+    model.integrate_one_timestep(1)
+    assert model.A.concentration[far, 1] < -3e-4
+    model.set_constants(k=0.0, extra=0.0)
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model.integrate_one_timestep(2)
+    expected_node = 0 if end == 'top' else model.N - 1
+    assert (caught.value.stage, caught.value.node, caught.value.time_index) == ('transport', expected_node, 2)
+    assert caught.value.value == -2e-4
+    assert caught.value.entries >= 1
+
+
+@pytest.mark.parametrize('end', ('top', 'bottom'))
+@pytest.mark.parametrize('water_flow', (False, True))
+def test_t15_a_removed_fixed_end_deficit_does_not_lower_the_depth_floor(end, water_flow):
+    model = Column(0.5, 0.1, 0.5, 0.1, ode_method='batched_stiff', negative_policy='raise',
+                   time_weight=0.5 if water_flow else 1.0)
+    outflow = -1e-7 if water_flow else -2e-7
+    bc = (0.0, 'dirichlet', outflow, 'flux') if end == 'top' else (outflow, 'flux', 0.0, 'dirichlet')
+    model.add_species(1, 'A', 1e-6, 1.0, *bc)
+    model.add_species(1, 'Gas', init_conc=0.0, mobile=False)
+    model.add_partition_equilibrium('A', 'Gas', 1e6)
+    if water_flow:
+        _still_water(model)
+    fixed_node, far_node = (0, model.N - 1) if end == 'top' else (model.N - 1, 0)
+    extra = np.zeros(model.N)
+    extra[fixed_node] = 4e-4 / 0.1  # leaves -4e-4 at the fixed end (replaced by 0 in step 2)
+    extra[far_node] = 1e-4 / 0.1  # leaves ~-8e-5 at the far end (the true lowest accepted deficit)
+    model.constants.update(k=400.0, extra=extra)
+    model.rates['R'] = 'k*A + extra'
+    model.dcdt['A'] = '-R'
+    model.integrate_one_timestep(1)
+    assert model.A.concentration[fixed_node, 1] < -3.5e-4
+    assert -1.5e-4 < model.A.concentration[far_node, 1] < -5e-5
+    model.set_constants(k=0.0, extra=0.0)
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model.integrate_one_timestep(2)
+    assert (caught.value.stage, caught.value.node, caught.value.time_index, caught.value.entries) == (
+        'transport', far_node, 2, 1,
+    )
+
+
+@pytest.mark.parametrize('end,levels,streaming', (
+    ('top', (0.0, -4e-4), False), ('top', (-4e-4, 0.0), False), ('top', (0.0, -4e-4), True),
+    ('bottom', (0.0, -4e-4), False), ('bottom', (-4e-4, 0.0), False), ('bottom', (0.0, -4e-4), True),
+))
+def test_t15_a_changing_negative_fixed_value_stops_in_transport(end, levels, streaming):
+    options = dict(henry=False, splitting='strang', time_weight=0.5, streaming=streaming)
+    model = _column_with_fixed_end(end, levels, 0.0, 0.0, **options)
+    with pytest.raises(NegativeConcentrationError) as caught:
+        _reaction_starts_in_step_2(model)
+    if levels[1] < 0:
+        expected_node = 0 if end == 'top' else model.N - 1
+    else:
+        expected_node = 1 if end == 'top' else model.N - 2
+    assert (caught.value.stage, caught.value.node, caught.value.time_index) == ('transport', expected_node, 2)
+    assert caught.value.entries == (model.N if levels[1] < 0 else model.N - 1)
+
+
+@pytest.mark.parametrize('end', ('top', 'bottom'))
+@pytest.mark.parametrize('water_flow', (False, True))
+def test_t15_a_negative_fixed_value_within_the_limit_passes(end, water_flow):
+    model = Column(0.5, 0.1, 0.5, 0.1, ode_method='batched_stiff', negative_policy='raise',
+                   time_weight=0.5 if water_flow else 1.0)
+    bc = (-5e-7, 'dirichlet', 0, 'flux') if end == 'top' else (0, 'flux', -5e-7, 'dirichlet')
+    model.add_species(1, 'A', 0.05, 0.0, *bc)
+    if water_flow:
+        _still_water(model)
+    model.solve(verbose=False)
+    node = 0 if end == 'top' else model.N - 1
+    assert model.A.concentration[node, -1] == -5e-7
+
+
+@pytest.mark.parametrize('top', ((1e-4, 1e-4), (0.0, 1e-4)))
+def test_t15_a_positive_fixed_end_can_balance_an_outflow(top):
+    model = _column_with_fixed_end('top', top, -4.5e-4, 2e-5, cell=2, henry=False, splitting='strang')
+    with pytest.raises(NegativeConcentrationError) as caught:
+        _reaction_starts_in_step_2(model)
+    # Transport accepts its result. The second half reaction then lowers the same cell again.
+    assert (caught.value.stage, caught.value.node, caught.value.entries) == ('reaction', 2, 1)
+
+
+def test_t15_a_negative_exchange_reference_makes_a_new_deficit():
+    model = _emptied_column({1: -5e-4})
+    model.add_nonlocal_exchange('A', 1.0, c0=-2e-4)
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model.integrate_one_timestep(2)
+    assert (caught.value.stage, caught.value.entries) == ('transport', model.N)
+
+
+def test_t15_the_check_does_not_change_a_column_without_reactions():
+    # Here the right-hand side of the next step is ready before the check runs and passes.
+    runs = []
+    for policy in ('raise', 'allow'):
+        model = Column(0.5, 0.1, 1.0, 0.1, ode_method='batched_stiff', negative_policy=policy,
+                       time_weight=1.0, advection='upwind', w=-2.0)
+        init = np.array([2e-4, 1.0, 0.0, 0.0, -5e-4, -5e-4])
+        model.add_species(1, 'A', 0.01, init, 2e-4, 'dirichlet', 0, 'flux')
+        model.solve(verbose=False)
+        runs.append(model.A.concentration)
+    assert runs[0][:, 5].min() < -4e-4  # well below the step-5 limit (~5e-6), so the transport check runs
+    assert runs[0][0, -1] == 2e-4  # positive boundary stays intact in the cached RHS
+    assert_array_equal(*runs)
+
+
+@pytest.mark.parametrize('end,path', (
+    ('top', 'direct'), ('bottom', 'direct'),
+    ('top', 'direct_wf'), ('bottom', 'direct_wf'),
+    ('top', 'before_init'), ('top', 'before_init_wf'),
+    ('top', 'policy_switch'), ('top', 'flux_to_dirichlet'),
+))
+def test_t15_an_unchecked_fixed_value_stops_in_transport(end, path):
+    water_flow = path in ('direct_wf', 'before_init_wf', 'flux_to_dirichlet')
+    policy = 'clip' if path == 'policy_switch' else 'raise'
+    kind = 'flux' if path == 'flux_to_dirichlet' else 'dirichlet'
+    val = 0.0 if path in ('direct', 'direct_wf') else -0.1
+    bc = (val, kind, 0, 'flux') if end == 'top' else (0, 'flux', val, kind)
+    model = Column(0.5, 0.1, 0.5, 0.1, ode_method='batched_stiff', negative_policy=policy,
+                   time_weight=0.5 if water_flow else 1.0)
+    model.add_species(1, 'A', 0.05, 1.0, *bc)
+    if water_flow:
+        _still_water(model)
+    if path in ('before_init', 'before_init_wf'):
+        step, call = 1, lambda: model.transport_integrate(1)
+    else:
+        model.integrate_one_timestep(1)
+        if path in ('direct', 'direct_wf'):
+            model.species['A']['bc_top_value' if end == 'top' else 'bc_bot_value'] = -0.1
+        elif path == 'flux_to_dirichlet':
+            model.A.bc_top_type = 'dirichlet'
+        else:
+            model.negative_policy = 'raise'
+        step, call = 2, lambda: model.integrate_one_timestep(2)
+    with pytest.raises(NegativeConcentrationError) as caught:
+        call()
+    expected_node = 0 if end == 'top' else model.N - 1
+    assert (caught.value.stage, caught.value.node, caught.value.time_index) == ('transport', expected_node, step)
+    assert caught.value.entries >= 1
+
+
+@pytest.mark.parametrize('water_flow', (False, True))
+def test_t15_transport_integrate_step_zero_spreads_accepted_deficit(water_flow):
+    model = _emptied_column({5: -5e-4}, water_flow=water_flow)
+    model.transport_integrate(0)
+    if water_flow:
+        assert_allclose(model.A.concentration[5, 0], -5e-4, rtol=1e-6)
+    else:
+        assert (model.A.concentration[[4, 6], 0] < -5e-5).all()
+
+
+def test_t15_an_immobile_accepted_deficit_passes_transport():
+    model = Column(0.5, 0.1, 0.3, 0.1, ode_method='batched_stiff', negative_policy='raise')
+    model.add_species(1, 'A', init_conc=1.0, mobile=False)
+    model.constants['k'] = 10.005
+    model.rates['R'] = 'k'
+    model.dcdt['A'] = '-R'
+    model.integrate_one_timestep(1)
+    assert_allclose(model.A.concentration[:, 1], -5e-4, rtol=1e-6)
+    model.set_constants(k=0.0)
+    model.integrate_one_timestep(2)
+    assert_allclose(model.A.concentration[:, 2], -5e-4, rtol=1e-6)
+
+
+@pytest.mark.parametrize('policy', ('clip', 'raise', 'allow'))
+@pytest.mark.parametrize('side', ('bc_top_type', 'bc_bot_type'))
+def test_t15_invalid_water_flow_boundary_type_keeps_its_error_type(policy, side):
+    model = Column(0.5, 0.1, 0.3, 0.1, negative_policy=policy)
+    model.add_species(1.0, 'A', 0.001, 1.0, 0, 'flux', 0, 'flux')
+    _moving_water(model, 0.0)
+    model.integrate_one_timestep(1)
+    model.species['A'][side] = 'robin'
+    with pytest.raises(InvalidBoundaryConditionError):
+        model.integrate_one_timestep(2)
+    if policy == 'clip' and side == 'bc_top_type':
+        cal = Calibrator(model)
+        cal.verbose = False
+        with pytest.raises(InvalidBoundaryConditionError):
+            cal.min_function([])
+
+
+@pytest.mark.parametrize('end', ('top', 'bottom'))
+def test_t15_a_nonfinite_interior_reference_does_not_hide_a_fixed_end_violation(end):
+    bc = (-2e-4, 'dirichlet', 0.0, 'flux') if end == 'top' else (0.0, 'flux', -2e-4, 'dirichlet')
+    model = Column(0.4, 0.1, 0.3, 0.1, negative_policy='raise', time_weight=1.0)
+    model.add_species(1.0, 'A', 0.3, 1.0, *bc)
+    model.integrate_one_timestep(1)
+    model.change_concentration_profile('A', 1, np.array([0.0, -5e-4, -np.inf, 0.0, 0.0]))
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model.integrate_one_timestep(2)
+    expected_node = 0 if end == 'top' else model.N - 1
+    assert (caught.value.stage, caught.value.time_index, caught.value.node, caught.value.entries) == (
+        'transport', 2, expected_node, 1,
+    )
+    assert caught.value.value == -2e-4
+
+
+@pytest.mark.parametrize('bc_type', ('dirichlet', 'constant'))
+@pytest.mark.parametrize('end,D', (('top', 0.1), ('bottom', 0.3)))
+def test_t15_a_fixed_end_just_past_the_limit_stops_without_lu_residual(end, D, bc_type):
+    value = -1.50000000000002e-6
+    bc = (value, bc_type, 0.0, 'flux') if end == 'top' else (0.0, 'flux', value, bc_type)
+    model = Column(0.4, 0.1, 0.3, 0.1, time_weight=1.0, negative_policy='raise')
+    model.add_species(1.0, 'A', D, 1.0, *bc)
+    model.integrate_one_timestep(1)
+    model.change_concentration_profile('A', 1, np.full(model.N, -5e-4))
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model.integrate_one_timestep(2)
+    expected_node = 0 if end == 'top' else model.N - 1
+    assert (caught.value.stage, caught.value.time_index, caught.value.node, caught.value.entries) == (
+        'transport', 2, expected_node, 1,
+    )
+    assert caught.value.value == value
+
+
+def test_t15_a_negative_bottom_fixed_value_with_top_exchange_stops():
+    model = Column(0.5, 0.1, 0.3, 0.1, time_weight=1.0, negative_policy='raise')
+    model.add_species(1.0, 'A', 0.02, 1.0, 0.0, 'dirichlet', -2e-4, 'dirichlet')
+    model.add_nonlocal_exchange('A', 1.0, c0='top')
+    model.integrate_one_timestep(1)
+    model.change_concentration_profile('A', 1, np.array([0.0, -5e-4, 0.0, 0.0, 0.0, 0.0]))
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model.integrate_one_timestep(2)
+    assert (caught.value.stage, caught.value.time_index, caught.value.node, caught.value.entries) == (
+        'transport', 2, 5, 3,
+    )
+    assert caught.value.value == -2e-4
+    assert caught.value.tolerance == pytest.approx(1.5e-6)
+
+
+def test_t15_moving_water_flow_uses_current_window_and_flux():
+    model = Column(0.5, 0.1, 0.3, 0.1, negative_policy='raise')
+    model.add_species(1.0, 'A', 0.001, 1.0, 0, 'flux', 0, 'flux')
+    q = np.zeros((model.N + 1, model.time.size - 1))
+    q[:, 1] = np.linspace(0.08, 0.06, model.N + 1)
+    _moving_water(model, q, advection='upwind')
+    model.integrate_one_timestep(1)
+    model.change_concentration_profile('A', 1, np.array([0.0, 0.0, -5e-4, 0.0, 0.0, 0.0]))
+    model.integrate_one_timestep(2)
+    assert_allclose(model.profiles['A'][3], -7.605448392e-5, rtol=1e-6)
+
+
+def test_t15_check_negative_handles_nonfinite_reference_nan_spread_and_exact_floor(monkeypatch):
+    model = Column(0.4, 0.1, 0.3, 0.1, negative_policy='raise')
+    model.add_species(1.0, 'A', 0.02, 1.0, 0.0, 'flux', 0.0, 'flux')
+    values = np.array([-1e-3, 0.0, 0.0, 0.0, 0.0])
+
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model._check_negative('reaction', 1, {'A': values}, {'A': np.array([-np.inf, 0.0, 0.0, 0.0, 0.0])})
+    assert (caught.value.stage, caught.value.node, caught.value.entries, caught.value.value) == (
+        'reaction', 0, 1, -1e-3,
+    )
+
+    nan_spread = np.array([np.nan, 0.0, 0.0, 0.0, 0.0])
+    monkeypatch.setattr(model, '_spread_deficit', lambda name, held, i: (0.0, nan_spread))
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model._check_negative('transport', 1, {'A': values}, {'A': np.zeros(model.N)})
+    assert (caught.value.stage, caught.value.node, caught.value.entries, caught.value.value) == (
+        'transport', 0, 1, -1e-3,
+    )
+
+    exact = np.array([-5e-4 * _HELD_ROUND_OFF, 0.0, 0.0, 0.0, 0.0])
+    model._check_negative('reaction', 1, {'A': exact}, {'A': np.array([-5e-4, 0.0, 0.0, 0.0, 0.0])})
+
+
+@pytest.mark.parametrize('end', ('top', 'bottom'))
+def test_t15_still_water_fixed_end_does_not_absorb_neighbor_deficit(end):
+    bc = (-2e-6, 'dirichlet', 0.0, 'flux') if end == 'top' else (0.0, 'flux', -2e-6, 'dirichlet')
+    model = Column(0.4, 0.1, 0.3, 0.1, time_weight=0.5, negative_policy='raise')
+    model.add_species(1.0, 'A', 0.02, 1.0, *bc)
+    _still_water(model)
+    model.integrate_one_timestep(1)
+    profile = np.zeros(model.N)
+    fixed_node, neighbor = (0, 1) if end == 'top' else (model.N - 1, model.N - 2)
+    profile[neighbor] = -5e-4
+    model.change_concentration_profile('A', 1, profile)
+    with pytest.raises(NegativeConcentrationError) as caught:
+        model.integrate_one_timestep(2)
+    assert (caught.value.stage, caught.value.time_index, caught.value.node, caught.value.entries) == (
+        'transport', 2, fixed_node, 1,
+    )
+    assert caught.value.value == -2e-6
+    assert caught.value.tolerance == pytest.approx(1.5e-6)
+
+
+@pytest.mark.parametrize('streaming', (True, False), ids=('set_state', 'change_concentration_profile'))
+def test_t15_input_checks_still_reject_a_repeated_negative_profile(streaming):
+    model = Column(0.4, 0.1, 0.3, 0.1, negative_policy='allow', streaming=streaming)
+    model.add_species(1.0, 'A', 0.02, -5e-4, 0.0, 'flux', 0.0, 'flux')
+    if streaming:
+        model.step(0.1)
+    else:
+        model.integrate_one_timestep(1)
+    model.negative_policy = 'raise'
+    profile = np.full(model.N, -5e-4)
+    with pytest.raises(NegativeConcentrationError) as caught:
+        if streaming:
+            model.set_state({'A': profile})
+        else:
+            model.change_concentration_profile('A', 1, profile)
+    assert (caught.value.stage, caught.value.entries, caught.value.value) == ('input', model.N, -5e-4)

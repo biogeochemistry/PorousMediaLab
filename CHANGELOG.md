@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.35.8] - 2026-12-27
+
+### Fixed
+- With `negative_policy='raise'` and the default `negative_tol`, a negative value already present in the profile before a stage no longer stops the run with `NegativeConcentrationError` in a later stage. The default limit shrinks with the profile, so a run could stop after a species had run out, although its value had not fallen any further. This affected operator-split runs across all ODE methods (`batched_stiff`, `scipy`, `scipy_sequential`, `rk4` and `butcher5`). In a reaction or an equilibrium, a value that falls further below the limit still stops the run in the same stage. Transport spreads existing deficits to other nodes. There the run stops if a value falls below the lowest value of the profile before the stage (counting fixed-boundary nodes as `0`), or if the part that those deficits do not explain is itself below the limit. A negative fixed boundary value still has to stay within the current limit. Because the check uses the profile entering each stage, a negative value left by an earlier `'allow'` policy or a restored `StepState` acts as the floor in later stages too. Two things can now stay in the result: a small real deficit within the limit of its own stage, which earlier versions often reported one stage late, and small deficits that transport adds in parts within the limit, but never deeper than the lowest existing value. An explicit `negative_tol` works as before.
+
 ## [4.35.7] - 2026-12-27
 
 ### Fixed
