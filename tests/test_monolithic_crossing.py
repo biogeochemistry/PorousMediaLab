@@ -1,5 +1,6 @@
 """Clamped rates that switch off inside a monolithic column step."""
 
+import re
 from types import SimpleNamespace
 import warnings
 
@@ -159,11 +160,17 @@ def _supplied_beside_a_ramp(backend, sink, supply, limit, X=0.52):
 
 ENDS = 'where(TIME < 0.52, 1, 0) * B / (1e-7 + B)', '1e-2'
 INHIBITED = '1e4 * B / (1e-9 + B) * 1e-9 / (1e-9 + B)', '100 * (1 + TIME)'
+WITHOUT_RAISE_CHECKS = (
+    "refill and direction checks of the 'raise' species, until a 'clip' species runs out. "
+    "Such a species can lose its supply there or give it to the wrong product.")
+WITHOUT_CHECKS = (
+    "depletion, refill, direction and rate-crossing checks. Clamped rates can run in reverse there, "
+    "clipping can create mass, and a 'raise' species can lose its supply or give it to the wrong product.")
 
 
 @pytest.mark.parametrize('sink, limit, message', (
-    (ENDS, 4096, None), (ENDS, 30, "refill check of the 'raise' species"), (ENDS, 14, 'depletion, refill and rate-crossing checks'),
-    (INHIBITED, 200, "refill check of the 'raise' species"), (INHIBITED, 14, 'depletion, refill and rate-crossing checks')),
+    (ENDS, 4096, None), (ENDS, 30, WITHOUT_RAISE_CHECKS), (ENDS, 14, WITHOUT_CHECKS),
+    (INHIBITED, 200, WITHOUT_RAISE_CHECKS), (INHIBITED, 14, WITHOUT_CHECKS)),
     ids=('all checks', 'as before', 'no check', 'inhibited, as before', 'inhibited, no check'))
 def test_each_pass_of_a_step(backend, monkeypatch, sink, limit, message):
     """The first pass has all checks, the next one no test of B on its own, the last one none. Each starts from the opening state."""
@@ -172,10 +179,10 @@ def test_each_pass_of_a_step(backend, monkeypatch, sink, limit, message):
         _run(column)
         assert _error(column, dict(M=0.02 * 0.52**2, B=1e-2 * 0.48)) <= 1.0
         return
-    with pytest.warns(RuntimeWarning, match='solved again without the ' + message) as caught:
+    with pytest.warns(RuntimeWarning, match=re.escape('solved again without the ' + message)) as caught:
         report = column.step(1.0)
     assert sum('solved again' in str(w.message) for w in caught) == 1
-    failed = 1 if message.startswith('refill') else 2
+    failed = 1 if message == WITHOUT_RAISE_CHECKS else 2
     if failed == 1:
         assert _error(column, dict(M=0.02 * 0.52**2)) <= 1.0
 
@@ -207,7 +214,10 @@ def test_each_kind_of_repeat_warns_once(backend):
             column.ode_max_substeps = limit
             column.set_state(opening)
             column.step(1.0)
-    assert [str(w.message).count('refill check of') for w in caught if 'solved again' in str(w.message)] == [1, 0]
+    messages = [str(w.message) for w in caught if 'solved again' in str(w.message)]
+    assert len(messages) == 2
+    assert WITHOUT_RAISE_CHECKS in messages[0]
+    assert WITHOUT_CHECKS in messages[1]
 
 
 @pytest.mark.parametrize('top', ('fixed', 'reservoir'))

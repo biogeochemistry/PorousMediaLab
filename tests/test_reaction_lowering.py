@@ -151,6 +151,21 @@ def test_the_rate_of_one_species_is_that_of_the_whole_program(name):
     assert reacting > 10
 
 
+@pytest.mark.parametrize('expression, expected', [
+    ('A > 1', [0.0, 1.0, 1.0]),
+    ('where(A > 1, A > 2, A > 3)', [0.0, 0.0, 1.0]),
+    ('2', [2.0, 2.0, 2.0]),
+    ('k', [0.75, 0.25, 0.5]),
+])
+def test_own_rate_returns_float64(expression, expected):
+    constants = {'k': np.array([0.25, 0.5, 0.75], dtype=np.float32)}
+    y = np.array([[0.5, 2.0, 4.0]])
+    program = _program({'A': expression}, constants, y.shape[1])
+    rate = program.own_rate(0, y, constants, np.array([2, 0, 1]))
+    assert rate.dtype == np.float64
+    assert_array_equal(rate, expected)
+
+
 @pytest.mark.parametrize('expression, constants, expected', [
     ('where(A, 2.0, 1.0)', {}, [2.0, 1.0, 2.0, 2.0]),
     ('A', {}, [np.nan, -0.0, -4.0, 4.0]),
