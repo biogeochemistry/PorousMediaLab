@@ -83,6 +83,10 @@ class MonolithicSolverError(NumericalInstabilityError):
         self.step_size = step_size
 
 
+# Round-off of one transport stage lowers an even profile by up to a few 1e-10 of its value (for D * dt / dx**2 up to ~1e6).
+_HELD_ROUND_OFF = 1 + 1e-9
+
+
 class NegativeConcentrationError(ValueError):
     """A species fell below the negative tolerance of a simulation stage."""
 
@@ -2861,6 +2865,15 @@ class Lab:
             tolerance = self._negative_tolerance(values, None if refs is None else refs[name],
                                                  self._atol_of(name, species))
             bad = (values < -tolerance) & np.isfinite(values)
+            if stage != 'input' and self._negative_tol is None and bad.any():
+                # The limit shrinks with the profile. A value that an earlier stage accepted stays accepted.
+                held = np.where(np.isfinite(refs[name]), np.fmin(refs[name], 0.0), 0.0)
+                floor = held * _HELD_ROUND_OFF
+                if stage == 'transport':
+                    # Transport spreads a deficit. The part that this does not explain must stay within the limit.
+                    lowest, spread = self._spread_deficit(name, held, i)
+                    floor = np.maximum(lowest * _HELD_ROUND_OFF, spread - tolerance)
+                bad &= ~(values >= floor)
             count = int(np.count_nonzero(bad))
             if count:
                 entries += count

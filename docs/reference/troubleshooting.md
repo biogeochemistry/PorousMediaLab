@@ -13,6 +13,7 @@ Common numerical and configuration issues and how to resolve them.
 - **Fix:** Inspect the error message (which reports species, node, depth, stage, and value).
   - For transport overshoots, switch to `time_weight=1.0` and `advection='auto'`, or reduce `dt` so $D\Delta t / \Delta x^2 \le 1$.
   - For monolithic columns (`coupling='monolithic'`), avoid `negative_tol=0.0` (which flags truncation-level undershoots ahead of a sharp front); use `negative_tol=None` (default) or a positive `negative_tol`.
+  - With operator splitting and the default `negative_tol`, a deficit already in the profile before a stage (for example one accepted within the tolerance of its step) can stay in the result, also after the species has run out. Transport can then add further deficits in parts within the tolerance, down to the depth of the lowest existing value (counting fixed-boundary nodes as `0`). Set an explicit `negative_tol` to `0` or below the unwanted deficit if it must stop the run.
   - For intentionally signed species (such as background charge or temperature), pass `negative_policy='allow'`.
   - Always call `model.reset()` or `model.solve()` before restarting after an error.
 

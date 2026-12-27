@@ -2698,6 +2698,27 @@ class Column(ColumnPlottingMixin, Lab):
         for name, species in self.species.items():
             species['concentration'][:, i] = self.profiles[name]
 
+    def _spread_deficit(self, name, held, i):
+        """Return the lowest deficit that enters the transport of step i, and what this makes of the deficits alone.
+
+        All boundary inputs count as 0, so a negative fixed value must itself stay within the limit.
+        """
+        species = self.species[name]
+        water_flow = species.get('_water_flow')
+        if not species['int_transport'] or (water_flow and i < 1):
+            return held.min(), held
+        kinds = self._bc_kinds(species)
+        alone = dict(species, bc_top_value=0.0, bc_bot_value=0.0, _bc_end=None, _exchange_levels=(0.0, None),
+                     _rhs_buffer=None)
+        held, rhs = self._apply_boundary_update(alone, held, True, 0, 0.0, 0.0)
+        if water_flow:
+            return held.min(), self._solve_water_flow(species, held, kinds, (0.0, 0.0), i)[0]
+        spread = species['AL_lu'].solve(rhs)
+        for index, kind in zip((0, -1), kinds):
+            if kind is _DIRICHLET:
+                spread[index] = 0.0
+        return held.min(), spread
+
     def _transport_species(self, i):
         integrate = self.transport_integrate_one_element
         for element, species in self.species.items():
@@ -2788,18 +2809,10 @@ class Column(ColumnPlottingMixin, Lab):
             return
         if not self._water_flow_locked:
             self._lock_water_flow()
-        flow = self.water_flow
-        k = i - 1
         kinds = self._bc_kinds(species)
         values = species['bc_top_value'], species['bc_bot_value']
         try:
-            with np.errstate(over='raise', invalid='raise', divide='raise'):
-                G = desolver._water_flow_conductance(
-                    flow.theta[:, k:i + 1], species['D'], np.diff(flow.x)[:, None])
-                solved, amounts = desolver._water_flow_window(
-                    self.profiles[element], flow.volume, flow.storage[:, k], flow.storage[:, i],
-                    G[:, 0], G[:, 1], flow.q[:, k], flow.time[i] - flow.time[k],
-                    kinds, values, species['_advection'])
+            solved, amounts = self._solve_water_flow(species, self.profiles[element], kinds, values, i)
         except (np.linalg.LinAlgError, ValueError, FloatingPointError) as error:
             raise NumericalInstabilityError(
                 f"Water-flow transport failed for {element!r} at step {i}") from error
@@ -2808,6 +2821,17 @@ class Column(ColumnPlottingMixin, Lab):
         pending = species['_boundary_pending']
         for slot, amount in enumerate(amounts):
             pending[slot] += amount
+
+    def _solve_water_flow(self, species, profile, kinds, values, i):
+        flow = self.water_flow
+        k = i - 1
+        with np.errstate(over='raise', invalid='raise', divide='raise'):
+            G = desolver._water_flow_conductance(
+                flow.theta[:, k:i + 1], species['D'], np.diff(flow.x)[:, None])
+            return desolver._water_flow_window(
+                profile, flow.volume, flow.storage[:, k], flow.storage[:, i],
+                G[:, 0], G[:, 1], flow.q[:, k], flow.time[i] - flow.time[k],
+                kinds, values, species['_advection'])
 
     def _equilibrate(self, i, *, henry=True):
         """Apply Henry partitioning followed by acid-base speciation."""
