@@ -14,7 +14,7 @@ from pathlib import Path
 
 import porousmedialab.desolver as desolver
 from porousmedialab import (
-    _column_transport, _monolithic, boundary, expressions, phase as phase_rates,
+    _column_transport, _monolithic, _monolithic_checks, boundary, expressions, phase as phase_rates,
     reaction_backend, reaction_ir,
 )
 from porousmedialab._column_grid import ColumnGrid, inward_derivative_weights
@@ -2433,7 +2433,7 @@ class Column(ColumnPlottingMixin, Lab):
         return cached[1]
 
     def _monolithic_run_compiled(self, tr, res, prog, consts, rate_theta, Y0, width, t0,
-                                 atol, floor, res_floor):
+                                 atol, floor, res_floor, crossing_limit):
         clipped = len(floor) > tr.S_tot
         try:
             numba = reaction_backend._import_numba()
@@ -2450,7 +2450,7 @@ class Column(ColumnPlottingMixin, Lab):
             run, ws, plan, tr, res, Y0, width, t0, self.max_step,
             np.ascontiguousarray(P.T), np.ascontiguousarray(PG.T),
             rate_theta, float(self.rtol), atol, floor, res_floor,
-            int(self.ode_max_substeps), recomp_pre, MonolithicSolverError)
+            int(self.ode_max_substeps), recomp_pre, MonolithicSolverError, crossing_limit)
         sig_delta = max(0, len(run.signatures) - sig_before)
         self._monolithic_last_dispatcher_key = key
         if sig_delta:
@@ -2483,15 +2483,18 @@ class Column(ColumnPlottingMixin, Lab):
 
         def advance(checks):
             lower = np.concatenate((floor, clip_floor if checks else np.full(tr.S_tot, -inf))) if clip else floor
+            crossing_limit = _monolithic_checks.CROSSING_LIMIT if checks else -1
             if self.reaction_backend == 'compiled':
                 return self._monolithic_run_compiled(
-                    tr, res, prog, consts, rate_theta, Y0, width, t0, atol, lower, res_floor)
+                    tr, res, prog, consts, rate_theta, Y0, width, t0, atol, lower, res_floor,
+                    crossing_limit)
             return _monolithic.integrate_numpy(
                 tr, res, prog, consts, rate_theta, Y0, width, t0, self.max_step,
                 float(self.rtol), atol, lower, res_floor, int(self.ode_max_substeps),
-                MonolithicSolverError, backend='numpy', solver=self._monolithic_banded_solver(tr))
+                MonolithicSolverError, backend='numpy', solver=self._monolithic_banded_solver(tr),
+                crossing_limit=crossing_limit)
 
-        checked, failed = bool(clip), None
+        checked, failed = bool(clip or (prog is not None and prog.crossings)), None
         try:
             out = advance(True)
         except MonolithicSolverError as error:
@@ -2504,6 +2507,8 @@ class Column(ColumnPlottingMixin, Lab):
         self._commit_monolithic_result(tr, res, out, policies, commit_floor, commit_res_floor, ntols, rate_names)
         if failed is not None:
             self._warn_monolithic_repeat(failed)
+        if out.unresolved_crossings:
+            self._warn_monolithic_crossing(out.unresolved_crossings)
 
     def _warn_monolithic_repeat(self, error):
         if self.__dict__.get('_monolithic_repeat_warned', False):
@@ -2512,8 +2517,18 @@ class Column(ColumnPlottingMixin, Lab):
         where = '' if error.species is None else f' ({error.species} at node {error.node})'
         warnings.warn(
             f"monolithic solver: {error.reason}{where}. The step was solved again without the "
-            "'clip' depletion check. Clipping can create mass there. Set atol at or below the "
-            'smallest half-saturation constant, use a smaller dt, or refine the grid.',
+            'depletion and rate-crossing checks. Clamped rates can run in reverse and clipping can create '
+            'mass there. Set atol at or below the smallest half-saturation constant, use a smaller dt, '
+            'or refine the grid.',
+            RuntimeWarning, stacklevel=_reaction_warning_stacklevel())
+
+    def _warn_monolithic_crossing(self, count):
+        if self.__dict__.get('_monolithic_crossing_warned', False):
+            return
+        self._monolithic_crossing_warned = True
+        warnings.warn(
+            f'monolithic solver: {count} substep(s) accepted although a rate that switches off ran in '
+            'reverse by more than the tolerance. Set max_step or use a smaller dt.',
             RuntimeWarning, stacklevel=_reaction_warning_stacklevel())
 
     @staticmethod

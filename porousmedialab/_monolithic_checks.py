@@ -31,11 +31,97 @@ species as the refill test.
 Without a depletion the steps are those of the plain driver. Steps can get as small as
 time resolves: a fast precipitation that uses up its metal at the start of a column
 step needs steps far below round-off of dt.
+
+Crossing: the linear model of a step runs a clamped rate in reverse after its
+argument crosses zero. The check follows the argument through the linear state at
+h/2 and h. Two backward Euler substeps lead there and the first two stages already
+contain them: the changes are K0 and (K0 + K1) / 2. If the amount in reverse
+exceeds one tolerance unit, the step is retried up to the point where the first
+rate reaches zero. If an opposed clamp takes over, the net effect decides.
 """
+
+import numpy as np
+
 
 CLIP_TANGENT = 1e-9   # in units of atol: far below any half-saturation constant, or the partners of the species lose mass
 CLIP_HOLD = 0.1       # in units of atol: a species below this refills first, its later growth starts from there
 CLIP_GROWTH = 0.25    # in tolerance units: growth that one step may hold back, or supply that it may send to the wrong partner
+CROSSING_LIMIT = 24   # consecutive rejections, then the step is accepted
+_TAKEOVER = 2.0       # tolerance units
+_MIN_SHARE = 1e-4
+_MAX_SHARE = 0.98
+
+
+def _below(a, b):
+    """Mean of max(-x, 0) on a straight line from a to b."""
+    low, high = np.minimum(a, b), np.maximum(a, b)
+    # A ratio cannot overflow as high - low can. NaN stays NaN.
+    return np.where(low >= 0.0, 0.0, np.where(high <= 0.0, -0.5 * (a + b), 0.5 * low / (high / low - 1.0)))
+
+
+class Watch:
+    """Watched clamps of one NumPy column step: argument g, gradient G and feeds D."""
+
+    def __init__(self, program, reservoir):
+        self.program = program
+        # Feeds act on free unknowns. A reservoir unknown takes the share eps.
+        self.unit = np.where(reservoir.pinned_eff, 0.0, 1.0)
+        for k, s in enumerate(reservoir.res_idx):
+            self.unit[s, 0] = reservoir.eps[k]
+
+    def rhs_jac(self, Y, constants, nodes, *, tangent=False):
+        f, J, g, self.G, D = self.program.rhs_jac_crossings(Y, constants, nodes)
+        self.D = np.where(self.unit[:, None, :] != 0.0, D, 0.0) * self.unit[:, None, :]
+        if not tangent:
+            self.g = g
+        return f, J
+
+    def share(self, h, Y, Ynew, K0, K1, J_chem, rtol, atol):
+        """Return 1 to accept the step, or the share of it to retry."""
+        g, fed = self.g, (self.D != 0.0).any(axis=0)
+        # The compiled sum has separate products too. np.einsum can fuse them, which hides an overflow.
+        mid, end = (g + (np.where(change != 0.0, self.G, 0.0) * change).sum(axis=1)
+                    for change in (K0, 0.5 * (K0 + K1)))
+        stops = fed & (g > 0.0) & ~((mid >= 0.0) & (end >= 0.0))
+        share = 1.0
+        for n in np.flatnonzero(stops.any(axis=0)):
+            scale = atol + rtol * np.maximum(np.abs(Y[:, n]), np.abs(Ynew[:, n]))
+            off, x, m, e = stops[:, n], g[:, n], mid[:, n], end[:, n]
+            amount = 0.5 * (_below(x, m) + _below(m, e))
+            norm = np.max(h * (np.abs(self.D[:, off, n]) @ amount[off]) / scale)
+            if norm <= 1.0:
+                continue
+            roots = np.where(m >= 0.0, 0.5 + 0.5 / (1.0 - e / m), 0.5 / (1.0 - m / x))[off]
+            if np.isfinite(norm):
+                # Clamps with less than an equal share of a unit set neither the retry nor the time of a takeover.
+                own = np.max(h * np.abs(self.D[:, off, n]) * amount[off] / scale[:, None], axis=0)
+                roots = roots[own >= min(1.0 / len(own), np.max(own))]
+            on = fed[:, n] & (x <= 0.0)
+            amount = np.where(on, 0.5 * (_below(-x, -m) + _below(-m, -e)), amount)
+            on &= ~(amount <= 0.0)
+            rest = 1.0 - np.max(roots)
+            if not (np.isfinite(norm) and on.any() and self._takes_over(h, n, off, on, amount, rest, J_chem[n], scale)):
+                share = min(share, max(_MIN_SHARE, np.min(roots)), _MAX_SHARE)
+        return share
+
+    def _takes_over(self, h, n, off, on, amount, rest, J, scale):
+        """True if switching the clamps at their crossings changes little.
+
+        The change acts for the rest of the step after the latest crossing. An earlier crossing
+        acts longer, so this damps its effect too little and errs on the side of a retry.
+        """
+        both = off | on
+        D, G = self.D[:, both, n], self.G[both][..., n]
+        matrix = np.eye(len(J)) - 0.5 * h * rest * (self.unit[:, n, None] * J + (D * np.where(on[both], 1.0, -1.0)) @ G)
+        rhs = h * (D @ amount[both])
+        if not (np.isfinite(matrix).all() and np.isfinite(rhs).all()):
+            return False
+        try:
+            change = np.linalg.solve(matrix, rhs)
+        except np.linalg.LinAlgError:
+            return False
+        return bool((np.abs(change) <= _TAKEOVER * scale).all())
+
 LEVEL_ROUNDS = 5      # rounds of the iteration for the value to which the supply lifts a held species
 TIME_SHARE = 1e-6     # a column step below this share of the model time keeps the lower limit of the step size
 
@@ -293,12 +379,191 @@ _CLIP_EDITS = (
 )
 
 
-def driver(clipped):
+
+_CROSSING_SOURCE = r"""
+
+@jit
+def _path(g, slope, K0, K1):
+    mid = end = 0.0
+    for j in range(len(slope)):
+        if slope[j] != 0.0:
+            half, change = K0[j], 0.5 * (K0[j] + K1[j])
+            if half != 0.0:
+                mid += slope[j] * half
+            if change != 0.0:
+                end += slope[j] * change
+    return g + mid, g + end
+
+
+@jit
+def _below(a, b):
+    low, high = np.minimum(a, b), np.maximum(a, b)
+    if low >= 0.0:
+        return 0.0
+    return -0.5 * (a + b) if high <= 0.0 else 0.5 * low / (high / low - 1.0)
+
+
+@jit
+def _is_fed(D, unit, r):
+    for i in range(len(unit)):
+        if unit[i] != 0.0 and D[i, r] != 0.0:
+            return True
+    return False
+
+
+@jit
+def _takes_over(h, rest, J, g, G, D, unit, amount, scale, matrix, pivots, b):
+    S = len(b)
+    for i in range(S):
+        b[i] = 0.0
+        for j in range(S):
+            matrix[i, j] = unit[i] * J[i, j]
+        if unit[i] != 0.0:
+            for r in range(len(g)):
+                if amount[r] == 0.0 or D[i, r] == 0.0:
+                    continue
+                feed = unit[i] * D[i, r]
+                b[i] += h * feed * amount[r]
+                for j in range(S):
+                    matrix[i, j] += feed * G[r, j] if g[r] <= 0.0 else -feed * G[r, j]
+        for j in range(S):
+            matrix[i, j] = (1.0 if i == j else 0.0) - _GAMMA * h * rest * matrix[i, j]
+            if not np.isfinite(matrix[i, j]):
+                return False
+        if not np.isfinite(b[i]):
+            return False
+    if not _lu_inplace(matrix, pivots):
+        return False
+    _lu_solve_vec(matrix, pivots, b)
+    for i in range(S):
+        if not abs(b[i]) <= _TAKEOVER * scale[i]:
+            return False
+    return True
+
+
+@jit
+def _node_share(h, y, trial, K0, K1, J, g, G, D, unit, rtol, atol, amount, zero, own, scale, matrix, pivots, b):
+    stops = False
+    for r in range(len(g)):
+        amount[r] = own[r] = 0.0
+        if g[r] > 0.0 and _is_fed(D, unit, r):
+            mid, end = _path(g[r], G[r], K0, K1)
+            if not (mid >= 0.0 and end >= 0.0):
+                amount[r] = 0.5 * (_below(g[r], mid) + _below(mid, end))
+                first = 0.5 + 0.5 / (1.0 - end / mid) if mid >= 0.0 else 0.5 / (1.0 - mid / g[r])
+                zero[r] = first if np.isfinite(first) else 0.0
+                stops = True
+    if not stops:
+        return 1.0
+    norm = 0.0
+    for i in range(len(y)):
+        scale[i] = atol[i] + rtol * max(abs(y[i]), abs(trial[i]))
+        reverse = 0.0
+        for r in range(len(g)):
+            if amount[r] != 0.0 and unit[i] != 0.0:
+                part = abs(unit[i] * D[i, r]) * amount[r]
+                reverse += part
+                own[r] = max(own[r], h * part / scale[i])
+        reverse *= h / scale[i]
+        norm = max(norm, reverse) if np.isfinite(reverse) else np.inf
+    if norm <= 1.0:
+        return 1.0
+    # Clamps with less than an equal share of a unit set neither the retry nor the time of a takeover.
+    count = 0
+    for r in range(len(g)):
+        count += amount[r] != 0.0
+    limit = min(1.0 / count, np.max(own)) if norm < np.inf else 0.0
+    root, last = 1.0, 0.0
+    for r in range(len(g)):
+        if amount[r] != 0.0 and not own[r] < limit:
+            root, last = min(root, zero[r]), max(last, zero[r])
+    if norm < np.inf:
+        starts = False
+        for r in range(len(g)):
+            if g[r] <= 0.0 and _is_fed(D, unit, r):
+                mid, end = _path(g[r], G[r], K0, K1)
+                amount[r] = 0.5 * (_below(-g[r], -mid) + _below(-mid, -end))
+                starts |= amount[r] > 0.0
+        if starts and _takes_over(h, 1.0 - last, J, g, G, D, unit, amount, scale, matrix, pivots, b):
+            return 1.0
+    return min(max(root, _MIN_SHARE), _MAX_SHARE)
+
+
+@jit
+def _crossing_share(h, Y, Ynew, K0, K1, J_chem, watch, rtol, atol):
+    _, g, G, D, _, unit, amount, zero, own, scale, matrix, pivots, b = watch
+    share = 1.0
+    for n in range(Y.shape[0]):
+        share = min(share, _node_share(h, Y[n], Ynew[n], K0[n], K1[n], J_chem[n], g[n], G[n], D[n], unit[n],
+                                       rtol, atol, amount, zero, own, scale, matrix, pivots, b))
+    return share
+
+
+@jit
+def _new_watch(N, S, pinned_eff, res_idx, res_eps):
+    unit = np.empty((N, S))
+    for n in range(N):
+        for s in range(S):
+            unit[n, s] = 0.0 if pinned_eff[s, n] else 1.0
+    for k in range(res_idx.shape[0]):
+        unit[0, res_idx[k]] = res_eps[k]
+    R = _CROSSINGS
+    return (np.empty(S), np.empty((N, R)), np.empty((N, R, S)), np.empty((N, S, R)), np.empty(R),
+            unit, np.empty(R), np.empty(R), np.empty(R), np.empty(S), np.empty((S, S)), np.empty(S, dtype=np.int64), np.empty(S))
+"""
+
+# ``ftmp`` carries the watch arrays through the driver.
+_CROSSING_EDITS = (
+    ('    violates_reservoir_floor, add_transport_rhs,',
+     '    _lu_inplace, _lu_solve_vec, violates_reservoir_floor, add_transport_rhs,'),
+    ('def _eval_all_jac(Y, P, PG, Fc, J_chem, ph_row):\n', 'def _eval_all_jac(Y, P, PG, Fc, J_chem, ph_row, watch):\n'),
+    ('        _rhs_jac(Y[n], P[n], PG[n], Fc[n], J_chem[n])\n',
+     '        _rhs_jac_crossings(Y[n], P[n], PG[n], Fc[n], J_chem[n], watch[1][n], watch[2][n], watch[3][n])\n'),
+    ('_eval_all_jac(Y, P, PG, Fc0, J_chem, ph_row)\n', '_eval_all_jac(Y, P, PG, Fc0, J_chem, ph_row, ftmp)\n'),
+    ('def _project_tangent(Y, P, PG, ph_row, F0, band, J_chem, Y_tan, tan_flag, ftmp):\n',
+     'def _project_tangent(Y, P, PG, ph_row, F0, band, J_chem, Y_tan, tan_flag, watch):\n    ftmp = watch[0]\n'),
+    ('_rhs_jac(Y_tan[n], P[n], PG[n], ftmp, J_chem[n])\n',
+     '_rhs_jac_crossings(Y_tan[n], P[n], PG[n], ftmp, J_chem[n], watch[4], watch[2][n], watch[3][n])\n'),
+    ('    ftmp = np.empty(Y.shape[1])\n',
+     '    ftmp = _new_watch(Y.shape[0], Y.shape[1], pinned_eff, res_idx, res_eps)\n'
+     '    crossing_limit, crossed = counters[12], 0\n'),
+    ('            prev_rejected, last_vs, last_vn, h = True, vs, vn, 0.5 * step\n            continue\n',
+     '            prev_rejected, last_vs, last_vn, h = True, vs, vn, 0.5 * step\n            continue\n'
+     '        if crossing_limit >= 0:\n'
+     '            share = _crossing_share(step, Y, Ynew, K0, K1, J_chem, ftmp, rtol, atol)\n'
+     '            if share < 1.0:\n'
+     '                if crossed < crossing_limit:\n'
+     '                    crossed += 1\n'
+     '                    counters[1] += 1\n'
+     '                    prev_rejected, last_vs, last_vn, h = True, -1, -1, share * step\n'
+     '                    continue\n'
+     '                counters[13] += 1\n'
+     '            crossed = 0\n'),
+)
+
+# The refill check releases species for the end of a step. A step that the crossing check rejects has no such end.
+_RELEASE_EDITS = (
+    ('        vs, vn = _check_floors(Ynew, pinned, floor, res_idx, res_floor)\n',
+     '        before = band.copy()\n'
+     '        vs, vn = _check_floors(Ynew, pinned, floor, res_idx, res_floor)\n'),
+    ('                    crossed += 1\n', '                    crossed += 1\n                    band[:] = before\n'),
+)
+
+
+def driver(clipped, crossings):
     """Return the driver template with the checks that a model needs."""
     from porousmedialab import _monolithic_numba
     source = _monolithic_numba.MONOLITHIC_DRIVER_SOURCE
     if clipped:
         source = _edit(source, _CLIP_EDITS) + f'\n_CLIP_TANGENT = {CLIP_TANGENT!r}\n_CLIP_HOLD = {CLIP_HOLD!r}\n_CLIP_GROWTH = {CLIP_GROWTH!r}\n_LEVEL_ROUNDS = {LEVEL_ROUNDS!r}\n_TIME_SHARE = {TIME_SHARE!r}\n' + _CLIP_SOURCE
+    if crossings:
+        source = _edit(source, _CROSSING_EDITS) + f"""
+_TAKEOVER = {_TAKEOVER!r}
+_MIN_SHARE = {_MIN_SHARE!r}
+_MAX_SHARE = {_MAX_SHARE!r}
+""" + _CROSSING_SOURCE
+    if clipped and crossings:
+        source = _edit(source, _RELEASE_EDITS)
     return source
 
 

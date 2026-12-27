@@ -1,4 +1,4 @@
-"""Run a fast test shard or verify coverage across all seven shards."""
+"""Run a fast test shard or verify coverage across all eight shards."""
 
 import argparse
 from collections import Counter
@@ -31,10 +31,13 @@ HEAVY_FILES = (
     },
     {
         ("tests/test_monolithic_depletion.py", 0, 2),
-        "tests/test_relu_kink.py",
     },
     {
         ("tests/test_monolithic_depletion.py", 1, 2),
+    },
+    {
+        "tests/test_monolithic_crossing.py",
+        "tests/test_relu_kink.py",
         "tests/test_ros3_sparse.py",
     },
 )
