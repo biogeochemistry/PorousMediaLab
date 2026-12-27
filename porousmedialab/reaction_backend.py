@@ -411,7 +411,7 @@ def _monolithic_tableau_digest():
 def _monolithic_dispatcher(numba, lowering, clipped=False):
     """Compile or retrieve the cached monolithic Rodas3 Numba dispatcher."""
     from porousmedialab import _monolithic_checks
-    template = _monolithic_checks.driver(clipped, bool(lowering.crossings))
+    template = _monolithic_checks.driver(clipped, bool(lowering.crossings)) + (lowering.own_rates if clipped else '')
     la_digest = _mono_la_digest()
     power_digest = _power_digest()
     key = sha256(repr(('monolithic', lowering.key, _template_digest(template),
@@ -462,7 +462,7 @@ def prepare(model) -> None:
         lowering.params(constants, snapshot.N)
         if monolithic:
             from porousmedialab import _monolithic
-            clipped = bool(_monolithic.clip_rows(snapshot, program))
+            clipped = any(_monolithic.clip_rows(snapshot, program, kind) for kind in ('clip', 'raise'))
             _, key, _ = _monolithic_dispatcher(numba or _import_numba(), lowering, clipped)
             model._monolithic_last_dispatcher_key = key
         else:

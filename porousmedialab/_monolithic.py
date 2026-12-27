@@ -475,19 +475,20 @@ def reservoir_floor(model, tr, Y0, res, policies, ntols):
     return floor, commit
 
 
-def clip_rows(model, program):
-    """Rows of 'clip' species with a reaction term."""
+def clip_rows(model, program, kind='clip'):
+    """Rows of 'clip' (or 'raise') species with a reaction term."""
     if program is None:
         return ()
     nodes = program.ir.nodes
     return tuple(
         row for row, (policy, root) in enumerate(zip(model._negative_policies().values(), program.ir.dcdt))
-        if policy == 'clip' and not (nodes[root][0] == 'lit' and nodes[root][2][1] in ('0', '0.0')))
+        if policy == kind and not (nodes[root][0] == 'lit' and nodes[root][2][1] in ('0', '0.0')))
 
 
-def clip_floor(atol, rows):
-    """Lowest value that a reaction may leave in each checked species, or -inf for no check."""
+def clip_floor(atol, rows, raised=()):
+    """Lowest value that a reaction may leave in each checked species, -inf for no check, or NaN for the direction and refill tests alone."""
     floor = np.full(len(atol), -np.inf)
+    floor[list(raised)] = np.nan
     floor[list(rows)] = -atol[list(rows)]
     return floor
 
@@ -893,12 +894,22 @@ class MonolithicResult:
     unresolved_crossings: int = 0
 
 
-def _raise_solver_error(err_cls, reason, time_val, step_size, *, species=None, node=None):
+def _failed_work(c, wall_time, backend):
+    """Work of a solve that ended with an error. The step sizes stay empty, because none of its steps counts."""
+    return MonolithicSolverStats(
+        accepted_steps=int(c[0]), rejected_steps=int(c[1]), positivity_rejected=int(c[2]), attempts=int(c[3]),
+        rhs_evals=int(c[4]), jac_evals=int(c[5]), lu_factorizations=int(c[6]), linear_solves=int(c[7]),
+        ph_root_failures=int(c[8]), wall_time=wall_time, backend=backend)
+
+
+def _raise_solver_error(err_cls, reason, time_val, step_size, *, species=None, node=None, work=None):
     loc = '' if species is None else f", species={species!r}, node={node}"
     msg = (f"monolithic solver failed ({reason}) at t={time_val:.17g}, "
            f"h={step_size:.17g}{loc}")
-    raise err_cls(msg, reason=reason, time=float(time_val), step_size=float(step_size),
-                  species=species, node=node)
+    error = err_cls(msg, reason=reason, time=float(time_val), step_size=float(step_size),
+                    species=species, node=node)
+    error._work = work
+    raise error
 
 
 def integrate_compiled(run, ws, plan, tr, res, Y0, dt, t0, max_step, P_T, PG_T,
@@ -939,7 +950,7 @@ def integrate_compiled(run, ws, plan, tr, res, Y0, dt, t0, max_step, P_T, PG_T,
         node_idx = vn if sp_name is not None and vn >= 0 else None
         _raise_solver_error(
             err_cls, _FAILURE_REASONS[code], ws.step_info[2], ws.step_info[3],
-            species=sp_name, node=node_idx)
+            species=sp_name, node=node_idx, work=_failed_work(ws.counters, wall, 'compiled'))
     c = ws.counters
     stats = MonolithicSolverStats(
         accepted_steps=int(c[0]),
@@ -1338,40 +1349,42 @@ def _numpy_growth(h, tr, res, s, rates, sink):
     return (first + solve(first)).T * (1.0 - h * sink)
 
 
-def _numpy_holds_back_growth(h, tr, res, program, constants, Y, Ynew, atol, band, J_chem):
+def _numpy_holds_back_growth(h, tr, res, program, constants, Y, Ynew, atol, band, J_chem, low):
     """Return (row, node) of a small held entry that would refill in such a step. Release a 'clip' entry that feeds itself."""
     edge, state = band
     clip = state > 0.0
     ran_out = clip & ~np.isnan(edge)
-    if not ran_out.any():
-        return None, None
     # An entry within one atol of zero is too small for the error test. A released one below zero follows its own rate.
     small = (Y >= -atol[:, None]) & (Y < atol[:, None]) & ~res.pinned_eff
     # The tangent holds a 'raise' species in all nodes in which it has a sink of its own.
     tested = small & np.where(clip, ran_out & ((Y > 0.0) | np.isfinite(edge)), np.einsum('nss->sn', J_chem) < 0.0)
+    tested &= clip | ran_out.any() | np.isnan(low)[:, None]
     # A species that ran out in one node is small in others too, and the refill can start there.
     tested |= small & np.isnan(edge) & tested.any(axis=1)[:, None]
-    release, nodes = [], np.arange(tr.N)
+    if not tested.any():
+        return None, None
+    release, nodes = [], np.tile(np.arange(tr.N), 3)
     # An entry that starts below zero sees no sink, so the end of its step proves nothing.
     reached = np.where(Y < 0.0, 0.0, np.maximum(Ynew, 0.0))
     for part in (0.25, 0.5, 1.0):
+        now = (1.0 - part) * Y + part * Ynew
         for s in np.flatnonzero(tested.any(axis=1)):
             # Where would this species go from its start, if all others were as they are at this part of the step?
-            now = (1.0 - part) * Y + part * Ynew
-            now[s] = Y[s]
-            flat, bare = now.copy(), now.copy()
-            flat[s, small[s]], bare[s] = atol[s], 0.0
+            flat, state = np.where(small[s], atol[s], Y[s]), np.tile(now, 3)
+            state[s] = np.concatenate((Y[s], flat, np.zeros(tr.N)))
+            at_start, at_flat, bare = program.own_rate(s, state, constants, nodes).reshape(3, tr.N)
             # The end of a sink shows only at one atol. A profile at rest can grow there, but not from its own values,
             # as long as the others keep it at rest.
             rates = []
-            for profile in (now, flat):
-                Fc = program.rhs(profile, constants, nodes)
+            for start, rate in ((Y[s], at_start), (flat, at_flat)):
+                profile, Fc = now.copy(), np.zeros_like(now)
+                profile[s], Fc[s] = start, rate
                 F = Fc + _numpy_transport_rhs(tr, profile)
                 _numpy_res_add_rhs(tr, res, profile, Fc, F)
                 rates.append(F[s])
             # Its own sink is a line through zero, so it takes less where the supply does not reach.
-            slope = Fc[s] - program.rhs(bare, constants, nodes)[s]
-            sink = np.fmin(0.0, slope / np.where(flat[s] > 0.0, flat[s], np.inf))
+            slope = at_flat - bare
+            sink = np.fmin(0.0, slope / np.where(flat > 0.0, flat, np.inf))
             if part == 1.0:
                 # The start of such a growth is now inside a short step, and the tangent above zero would never let it go.
                 release.append((s, clip[s] & tested[s] & (rates[1] > 0.0) & (slope > 0.0)))
@@ -1401,10 +1414,10 @@ def _numpy_supplied_level(program, constants, nodes, h, low, held, supply):
     return level
 
 
-def _numpy_misdirects(h, program, constants, Y, Ynew, Y_tan, stages, J_chem, atol, rtol, band):
-    """Return (row, node) of a held entry whose sinks change their shares in such a step, after a 'clip' species ran out."""
+def _numpy_misdirects(h, program, constants, Y, Ynew, Y_tan, stages, J_chem, atol, rtol, band, low):
+    """Return (row, node) of a held entry whose sinks change their shares in such a step."""
     edge, state = band
-    held = (Y_tan != Y) & ((state > 0.0) & ~np.isnan(edge)).any()
+    held = (Y_tan != Y) & (((state > 0.0) & ~np.isnan(edge)).any() | np.isnan(low)[:, None])
     nodes = np.flatnonzero(held.any(axis=0))
     if not len(nodes):
         return None, None
@@ -1502,10 +1515,10 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
             else:
                 if Y_tan is not None:
                     s, n = _numpy_misdirects(
-                        step, program, constants, Y, Ynew, Y_tan, stage_out, J_chem, atol, rtol, band)
+                        step, program, constants, Y, Ynew, Y_tan, stage_out, J_chem, atol, rtol, band, clip)
                 if s is None:
                     s, n = _numpy_holds_back_growth(
-                        step, tr, res, program, constants, Y, Ynew, atol, band, J_chem)
+                        step, tr, res, program, constants, Y, Ynew, atol, band, J_chem, clip)
             if s is not None:
                 viol = tr.names[s], n
         if viol[0] is not None:
@@ -1561,9 +1574,13 @@ def integrate_numpy(tr, res, program, constants, rate_theta, Y0, dt, t0, max_ste
     c = [0] * 10
     ms = math.inf if max_step is None else float(max_step)
     with np.errstate(all='ignore'):
-        Y, min_step, max_step_taken = _numpy_loop(
-            tr, res, solver, program, constants, rate_theta, Y0.copy(), buffers, c,
-            dt, t0, ms, rtol, atol, floor, res_floor, max_attempts, err_cls, crossing_limit)
+        try:
+            Y, min_step, max_step_taken = _numpy_loop(
+                tr, res, solver, program, constants, rate_theta, Y0.copy(), buffers, c,
+                dt, t0, ms, rtol, atol, floor, res_floor, max_attempts, err_cls, crossing_limit)
+        except err_cls as error:
+            error._work = _failed_work(c, time.perf_counter() - t_wall0, backend)
+            raise
     stats = MonolithicSolverStats(
         accepted_steps=c[0], rejected_steps=c[1], positivity_rejected=c[2],
         attempts=c[3], newton_iterations=0, rhs_evals=c[4], jac_evals=c[5],

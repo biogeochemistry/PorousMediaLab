@@ -2479,11 +2479,19 @@ class Column(ColumnPlottingMixin, Lab):
         floor, commit_floor, ntols = _monolithic.positivity_floor(self, tr, Y0, policies)
         res_floor, commit_res_floor = _monolithic.reservoir_floor(self, tr, Y0, res, policies, ntols)
         clip = _monolithic.clip_rows(self, prog)
-        clip_floor = _monolithic.clip_floor(atol, clip)
+        raised = _monolithic.clip_rows(self, prog, 'raise')
+        clip_floor = _monolithic.clip_floor(atol, clip, raised)
+        crossings = prog is not None and bool(prog.crossings)
+        passes = [(clip_floor, _monolithic_checks.CROSSING_LIMIT)]
+        if raised and (clip or crossings):
+            # Without the tests that cover the 'raise' species on their own. All other checks stay.
+            passes.append((np.where(np.isnan(clip_floor), -inf, clip_floor), _monolithic_checks.CROSSING_LIMIT))
+        if clip or raised or crossings:
+            # This pass takes the steps of a solver without the checks. If it fails too, its error stands.
+            passes.append((np.full(tr.S_tot, -inf), -1))
 
-        def advance(checks):
-            lower = np.concatenate((floor, clip_floor if checks else np.full(tr.S_tot, -inf))) if clip else floor
-            crossing_limit = _monolithic_checks.CROSSING_LIMIT if checks else -1
+        def advance(checked, crossing_limit):
+            lower = np.concatenate((floor, checked)) if clip or raised else floor
             if self.reaction_backend == 'compiled':
                 return self._monolithic_run_compiled(
                     tr, res, prog, consts, rate_theta, Y0, width, t0, atol, lower, res_floor,
@@ -2494,32 +2502,36 @@ class Column(ColumnPlottingMixin, Lab):
                 MonolithicSolverError, backend='numpy', solver=self._monolithic_banded_solver(tr),
                 crossing_limit=crossing_limit)
 
-        checked, failed = bool(clip or (prog is not None and prog.crossings)), None
-        try:
-            out = advance(True)
-        except MonolithicSolverError as error:
-            if not checked:
-                raise
-            failed = error
-        if failed is not None:
-            # This pass takes the steps of a solver without the checks. If it fails too, its error stands.
-            out = advance(False)
+        failed = spent = None
+        for checked, crossing_limit in passes:
+            try:
+                out = advance(checked, crossing_limit)
+                break
+            except MonolithicSolverError as error:
+                if checked is passes[-1][0]:
+                    raise
+                failed = failed or error
+                spent = _monolithic.merge_monolithic_stats(spent, error._work)
+        out = replace(out, stats=_monolithic.merge_monolithic_stats(spent, out.stats))
         self._commit_monolithic_result(tr, res, out, policies, commit_floor, commit_res_floor, ntols, rate_names)
         if failed is not None:
-            self._warn_monolithic_repeat(failed)
+            self._warn_monolithic_repeat(failed, unchecked=crossing_limit < 0)
         if out.unresolved_crossings:
             self._warn_monolithic_crossing(out.unresolved_crossings)
 
-    def _warn_monolithic_repeat(self, error):
-        if self.__dict__.get('_monolithic_repeat_warned', False):
+    def _warn_monolithic_repeat(self, error, unchecked):
+        flag = '_monolithic_repeat_warned' if unchecked else '_monolithic_raise_repeat_warned'
+        if self.__dict__.get(flag, False):
             return
-        self._monolithic_repeat_warned = True
+        setattr(self, flag, True)
+        lost = (
+            "depletion, refill and rate-crossing checks. Clamped rates can run in reverse there, clipping can "
+            "create mass, and a 'raise' species can lose its supply." if unchecked else
+            "refill check of the 'raise' species. Such a species can lose its supply there.")
         where = '' if error.species is None else f' ({error.species} at node {error.node})'
         warnings.warn(
-            f"monolithic solver: {error.reason}{where}. The step was solved again without the "
-            'depletion and rate-crossing checks. Clamped rates can run in reverse and clipping can create '
-            'mass there. Set atol at or below the smallest half-saturation constant, use a smaller dt, '
-            'or refine the grid.',
+            f'monolithic solver: {error.reason}{where}. The step was solved again without the {lost} '
+            'Set atol at or below the smallest half-saturation constant, use a smaller dt, or refine the grid.',
             RuntimeWarning, stacklevel=_reaction_warning_stacklevel())
 
     def _warn_monolithic_crossing(self, count):
