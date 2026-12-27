@@ -1014,6 +1014,39 @@ def test_only_reacting_clip_species_are_checked():
     assert _monolithic.clip_rows(column, program) == (0,)
 
 
+@pytest.mark.parametrize('policy', ('clip', 'raise'))
+def test_boolean_rate_during_depletion(policy):
+    def build(backend):
+        column = _column(backend, dict(A=0.06, B=0.0), dict(R='k * A / (Km + A)'),
+                         dict(A='-R', B='A > 1'), dict(k=1.0, Km=1e-7))
+        column.species['B']['negative_policy'] = policy
+        return column
+
+    column = _run(build('numpy'), 2)
+    assert_array_equal(column.profiles['B'], 0.0)
+    if reaction_backend.available():
+        _assert_same(column, _run(build('compiled'), 2))
+
+
+@pytest.mark.parametrize('expression, reacting', (
+    (None, False), ('0', False), ('0.0', False), ('-0.0', False),
+    ('+0.0', False), ('-0', False), ('-(0.0)', False), ('1.0', True), ('0 * A', True),
+))
+def test_raise_driver_is_selected_only_for_reacting_species(backend, expression, reacting):
+    column = _column(backend, dict(A=1.0, B=1.0), {}, dict(A='1e17 * exp(-1e17 * TIME)'), {},
+                     solids=('A', 'B'), nodes=3, negative_policy='allow', non_negative_rates=False)
+    column.species['B']['negative_policy'] = 'raise'
+    if expression is not None:
+        column.dcdt['B'] = expression
+
+    if reacting:
+        _run(column)
+        assert column.monolithic_solver_stats.min_step < 16 * np.finfo(float).eps * column.dt
+    else:
+        with pytest.raises(MonolithicSolverError, match='underflow'):
+            _run(column)
+
+
 def test_a_failed_step_is_repeated_without_the_check(backend, monkeypatch):
     def build():
         return _mineral(backend, ode_max_substeps=20)
@@ -1059,7 +1092,7 @@ def test_a_repeat_without_the_test_of_raise_species_keeps_the_check(backend, cla
         return column
     assert 45 < _work(_run(build(4096)))[0] < 90
     column = build(45)
-    with pytest.warns(RuntimeWarning, match="solved again without the refill check of the 'raise' species"):
+    with pytest.warns(RuntimeWarning, match="solved again without the refill and direction checks of the 'raise' species"):
         _run(column)
     assert 45 < _work(column)[0] < 90
     assert np.sum(np.abs(column.mass_balance()['M'].clamp)) < 1e-6

@@ -2525,9 +2525,11 @@ class Column(ColumnPlottingMixin, Lab):
             return
         setattr(self, flag, True)
         lost = (
-            "depletion, refill and rate-crossing checks. Clamped rates can run in reverse there, clipping can "
-            "create mass, and a 'raise' species can lose its supply." if unchecked else
-            "refill check of the 'raise' species. Such a species can lose its supply there.")
+            "depletion, refill, direction and rate-crossing checks. Clamped rates can run in reverse there, "
+            "clipping can create mass, and a 'raise' species can lose its supply or give it to the wrong product."
+            if unchecked else
+            "refill and direction checks of the 'raise' species, until a 'clip' species runs out. "
+            "Such a species can lose its supply there or give it to the wrong product.")
         where = '' if error.species is None else f' ({error.species} at node {error.node})'
         warnings.warn(
             f'monolithic solver: {error.reason}{where}. The step was solved again without the {lost} '

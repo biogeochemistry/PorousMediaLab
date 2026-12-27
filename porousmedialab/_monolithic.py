@@ -480,9 +480,17 @@ def clip_rows(model, program, kind='clip'):
     if program is None:
         return ()
     nodes = program.ir.nodes
+
+    def has_reaction(root):
+        op, args, literal = nodes[root]
+        if kind == 'raise':
+            while op in ('neg', 'pos'):
+                op, args, literal = nodes[args[0]]
+        return op != 'lit' or literal[1] not in ('0', '0.0')
+
     return tuple(
         row for row, (policy, root) in enumerate(zip(model._negative_policies().values(), program.ir.dcdt))
-        if policy == kind and not (nodes[root][0] == 'lit' and nodes[root][2][1] in ('0', '0.0')))
+        if policy == kind and has_reaction(root))
 
 
 def clip_floor(atol, rows, raised=()):

@@ -1268,7 +1268,8 @@ class ReactionProgram:
 
     def own_rate(self, row, Y, C, nodes):
         """Return the rate of one species, without the rest of the network."""
-        return np.broadcast_to(self._evaluate(self._own_rate(row), Y, C, nodes), (Y.shape[1],))
+        rate = np.asarray(self._evaluate(self._own_rate(row), Y, C, nodes), dtype=np.float64)
+        return np.broadcast_to(rate, (Y.shape[1],))
 
     def rhs(self, Y, C, nodes):
         return self._evaluate(self._rhs, Y, C, nodes)
