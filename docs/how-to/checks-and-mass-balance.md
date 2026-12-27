@@ -93,7 +93,7 @@ With `negative_policy='clip'`, a species that runs out inside a reaction step ca
 - `model.mass_balance()['O2'].clamp` is the amount that clipping added. Compare it with `.reaction`.
 - A balance can still satisfy `closes()` because clipping is a term in the balance.
 - `model.clamp_count.beyond_tolerance` above zero means that at least one clip was larger than the tolerance. `max_correction` is the largest one.
-- For `rk4` and `butcher5`, `solve()` checks the initial state for `ReactionStepWarning`. A warning can signal inaccurate product amounts. Check the balance and the products for depletion that develops later in the run.
+- For `rk4` and `butcher5`, `solve()` checks the initial state for `ReactionStepWarning`, and both solvers emit `ReactionStepWarning` once per model on the first reaction step in which the reactions take a `'clip'` species below zero by more than its tolerance. If a species was already negative after transport, only the further fall counts. A run without this run-out warning can still have inaccurate products (for example when the step is unstable without such a fall; see the initial check). Compare products with `batched_stiff` or check the balance when depletion can occur.
 - The concentration of the species itself can look right. Check its products.
 
 **What to do**

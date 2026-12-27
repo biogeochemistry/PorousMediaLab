@@ -9,7 +9,7 @@ PorousMediaLab exposes several solver, grid, and compilation choices that determ
 | `'scipy'` (default) | Small to medium networks, fine grids with few species | Vectorized `scipy.integrate.solve_ivp` with block-diagonal Jacobian sparsity (`LSODA`, `BDF`, `Radau`, `RK45`, `RK23`, `DOP853`). |
 | `'batched_stiff'` | Stiff multi-species networks across many nodes or multi-cell `Batch(N=...)` | Adaptive 3rd-order Rosenbrock (ROS3) with an analytical Jacobian; supports `reaction_backend='compiled'` and `ph_coupling='implicit'`. |
 | `'scipy_sequential'` | Legacy per-node LSODA when independent node step control is needed without ROS3 | Supports `'LSODA'` only; slower than `'scipy'` or `'batched_stiff'` on large grids. |
-| `'rk4'`, `'butcher5'` | Non-stiff kinetics with small fixed `dt` | Fixed-step numexpr evaluators; control threads with `numexpr_threads`. |
+| `'rk4'`, `'butcher5'` | Non-stiff kinetics with small fixed `dt` in which no species runs out | Fixed-step numexpr evaluators; control threads with `numexpr_threads`. Otherwise use `'batched_stiff'`. |
 
 ## Compiled reaction backend (`[fast]`)
 

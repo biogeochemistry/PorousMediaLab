@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.35.9] - 2026-12-27
+
+### Fixed
+- `rk4` and `butcher5` now emit a `ReactionStepWarning` once per model on the first reaction step in which the reactions take a `negative_policy='clip'` species below zero by more than its tolerance. If a species was already negative after transport, only the further fall during the reaction step counts. Earlier versions clipped the species silently when depletion developed after the initial state, leaving excess turnover in its products. The warning names the species with the largest reaction fall relative to its tolerance, the cell or node (and position for `Column`), the step end time, and the reaction fall amount, and recommends `ode_method='batched_stiff'`. All numerical results, rates, clamp counts, and mass balances are unchanged. Programs that turn `ReactionStepWarning` (or all warnings) into errors can now stop on runs where reactions take a `'clip'` species below zero beyond tolerance.
+
 ## [4.35.8] - 2026-12-27
 
 ### Fixed
