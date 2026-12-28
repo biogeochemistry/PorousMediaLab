@@ -36,7 +36,7 @@ column.solve(verbose=False)
 
 ## Sparse LU with automatic dense fallback
 
-For supported reaction topologies, the compiled ROS3 backend solves the stage linear systems using a static sparse LU factorization. Every sparse solve is checked; if a check fails, that attempt is recomputed at the same step size with dense partial-pivoting LU.
+For supported reaction topologies, the compiled ROS3 backend solves the stage linear systems using a static sparse LU factorization. Every one of these solves is checked; if a check fails, that attempt is recomputed at the same step size with dense partial-pivoting LU. The curvature test of ROS3 (see [solvers](../science/solvers.md)) can need one more solve with the same factors. This solve has no such check, because its result only decides whether the step is retried with a smaller size. If its result is not finite, the test does not reject the step.
 
 In `model.reaction_solver_stats`:
 
