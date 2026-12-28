@@ -2482,8 +2482,12 @@ class Column(ColumnPlottingMixin, Lab):
                 if checked is passes[-1][0]:
                     raise
                 failed = failed or error
-                spent = _monolithic.merge_monolithic_stats(spent, error._work)
-        out = replace(out, stats=_monolithic.merge_monolithic_stats(spent, out.stats))
+                work = error._work
+                spent = _monolithic.merge_monolithic_stats(spent, replace(
+                    work, failed_solves=1, failed_attempts=work.attempts,
+                    failed_accepted_steps=work.accepted_steps))
+        kept = replace(out.stats, unresolved_crossings=out.unresolved_crossings)
+        out = replace(out, stats=_monolithic.merge_monolithic_stats(spent, kept))
         return out, failed, crossing_limit
 
     def _monolithic_step(self, width):

@@ -47,6 +47,29 @@ Public classes, functions, exceptions, and submodules of PorousMediaLab.
    MonolithicSolverStats
 ```
 
+### Repeated solves
+
+| Statistics field | Meaning |
+| --- | --- |
+| `MonolithicSolverStats.failed_solves` | Number of failed solves before the solve whose result was kept. A positive count means the step was solved again with fewer checks. |
+| `MonolithicSolverStats.failed_attempts` | Internal attempts spent in those failed solves. Subtract this from `attempts` for the kept solve's attempts. |
+| `MonolithicSolverStats.failed_accepted_steps` | Internal steps accepted in those failed solves. Subtract this from `accepted_steps` for the kept solve's accepted steps. |
+| `MonolithicSolverStats.unresolved_crossings` | Internal steps in the kept solve accepted even though a rate that switches off ran in reverse beyond tolerance. |
+| `ReactionSolverStats.node_repeated` | Number of cell restarts with a check disabled in batched ROS3, including in discarded passes. A whole-call repeat adds one per cell. |
+
+A cell can restart more than once. Both ROS3 backends count actual restarts
+across all passes, so the count can be positive even when SciPy delivers
+the kept result.
+For example, a singular Jacobian can send NumPy straight to SciPy while the
+compiled backend first repeats the call without the clip floor, counting every cell.
+
+A `StepReport` contains only the current step's counters, including all
+reaction calls within that step. The model's counters accumulate across
+successful streaming steps, reset with `reset()`, and are carried by
+`get_state()` and `set_state()`. An exception during `step()` rolls back
+that step and its counters. Checkpoints from before these fields were added
+read zero for the new counters.
+
 ## Calibration
 
 ```{eval-rst}

@@ -5,6 +5,15 @@ All notable changes to PorousMediaLab will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.36.0] - 2026-12-28
+
+### Added
+- `MonolithicSolverStats` has four new counters. `failed_solves`, `failed_attempts` and `failed_accepted_steps` give the work of failed solves in a step that was solved again with fewer checks. `unresolved_crossings` counts the internal steps of the kept solve that were accepted although a rate that switches off ran in reverse beyond the tolerance.
+- `ReactionSolverStats.node_repeated` counts how often a cell in operator-split `batched_stiff` was started again with a check disabled. Restarts in a pass whose result is discarded count too, and a repeat of the whole call adds one per cell.
+
+### Changed
+- Compiled operator-split `batched_stiff` models recompile once for the new counter.
+
 ## [4.35.11] - 2026-12-28
 
 ### Fixed

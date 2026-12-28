@@ -353,6 +353,7 @@ def _node(y, p, pg, dt, rtol, atol, lower, limit, counters, failure, clock):
         if not reason and fresh:
             reason, phase = _refresh(y, p, pg, f, jacobian, counters, failure), 1
         if reason and _start_over(y, first, retries):
+            counters[8] += 1
             t, h, spent, tries, fresh = 0.0, dt, spent + tries, 0, True
             continue
         if reason:

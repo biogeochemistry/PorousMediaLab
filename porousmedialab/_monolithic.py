@@ -73,6 +73,10 @@ class MonolithicSolverStats:
     clamp_count: int = 0
     negative_policy_events: int = 0
     backend: str = 'numpy'
+    failed_solves: int = 0
+    failed_attempts: int = 0
+    failed_accepted_steps: int = 0
+    unresolved_crossings: int = 0
 
 
 def merge_monolithic_stats(previous, step):
@@ -97,6 +101,10 @@ def merge_monolithic_stats(previous, step):
         clamp_count=previous.clamp_count + step.clamp_count,
         negative_policy_events=previous.negative_policy_events + step.negative_policy_events,
         backend=step.backend,
+        failed_solves=previous.failed_solves + step.failed_solves,
+        failed_attempts=previous.failed_attempts + step.failed_attempts,
+        failed_accepted_steps=previous.failed_accepted_steps + step.failed_accepted_steps,
+        unresolved_crossings=previous.unresolved_crossings + step.unresolved_crossings,
     )
 
 
