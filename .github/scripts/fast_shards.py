@@ -6,39 +6,48 @@ import json
 from pathlib import Path
 
 
-# Balance shards near 25 min each (splitting the heaviest files by test function), with headroom in the catch-all shard.
+# Split the heaviest files by test function. Unassigned tests, including the
+# first monolithic depletion group, go to shard 8.
 HEAVY_FILES = (
     {
-        ("tests/test_reaction_backend.py", 0, 2),
-        "tests/test_monolithic_solver.py",
-        "tests/test_monolithic_api.py",
+        ("tests/test_ros3_crossing.py", 1, 2),
+        "tests/test_argument_floor.py",
+        "tests/test_streaming_step.py",
     },
     {
+        ("tests/test_monolithic_depletion.py", 2, 3),
         ("tests/test_reaction_backend.py", 1, 2),
-        "tests/test_nonuniform_column.py",
-        "tests/test_implicit_ph.py",
-        "tests/test_monolithic_reservoir.py",
+    },
+    {
+        "tests/test_monolithic_solver.py",
+        "tests/test_negative_policy.py",
+        "tests/test_zero_reads.py",
+        "tests/test_clip_depletion.py",
+        "tests/test_ros3_sparse.py",
+    },
+    {
+        ("tests/test_reaction_backend.py", 0, 2),
+        "tests/test_batched_stiff.py",
+        "tests/test_monolithic_ledger.py",
+        "tests/test_monolithic_api.py",
+        "tests/test_clip_call_repeat.py",
     },
     {
         ("tests/test_ros3_crossing.py", 0, 2),
-        "tests/test_argument_floor.py",
+        "tests/test_curved_clamp.py",
+        "tests/test_implicit_ph.py",
+        "tests/test_species_atol.py",
     },
     {
-        ("tests/test_ros3_crossing.py", 1, 2),
-        "tests/test_zero_reads.py",
-        "tests/test_batched_stiff.py",
-        "tests/test_monolithic_ledger.py",
-    },
-    {
-        ("tests/test_monolithic_depletion.py", 0, 2),
-    },
-    {
-        ("tests/test_monolithic_depletion.py", 1, 2),
-        "tests/test_monolithic_crossing.py",
-    },
-    {
+        "tests/test_nonuniform_column.py",
         "tests/test_relu_kink.py",
-        "tests/test_ros3_sparse.py",
+        "tests/test_ros3_lost_supply.py",
+        "tests/test_unused_branch.py",
+    },
+    {
+        ("tests/test_monolithic_depletion.py", 1, 3),
+        "tests/test_monolithic_reservoir.py",
+        "tests/test_monolithic_crossing.py",
     },
 )
 SHARDS = range(1, len(HEAVY_FILES) + 2)
