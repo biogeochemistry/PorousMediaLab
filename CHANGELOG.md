@@ -5,6 +5,12 @@ All notable changes to PorousMediaLab will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.36.1] - 2026-12-29
+
+### Changed
+- The monolithic solver vectorizes dense LU elimination and reuses the generated driver text across steps. In the first 60 days of the Vansjo stress model, median CPU time per compiled solver attempt fell 4.1% to 7.6% across two fresh builds, using `'clip'` and `'raise'` with fixed and reservoir tops.
+- Compiled monolithic models recompile once for the updated solver.
+
 ## [4.36.0] - 2026-12-28
 
 ### Added

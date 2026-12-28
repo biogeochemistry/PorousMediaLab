@@ -1082,6 +1082,48 @@ def test_lu_inplace_rejects_upper_nonfinite(bad_val):
     assert not _monolithic_numba._lu_inplace(mat, piv)
 
 
+def _plain_lu(a, piv):
+    """The elimination of _lu_inplace in plain Python. Returns False if singular."""
+    size = len(a)
+    for k in range(size):
+        piv[k] = p = max(range(k, size), key=lambda i: abs(a[i][k]))
+        if a[p][k] == 0.0:
+            return False
+        a[k], a[p] = a[p], a[k]
+        inv = 1.0 / a[k][k]
+        for i in range(k + 1, size):
+            a[i][k] = mult = a[i][k] * inv
+            for j in range(k + 1, size) if mult != 0.0 else ():
+                a[i][j] -= mult * a[k][j]
+    return True
+
+
+@pytest.mark.skipif(not _HAS_NUMBA, reason='Numba not installed')
+@pytest.mark.parametrize('kind', ['full', 'zeros', 'singular'])
+def test_lu_inplace_gives_the_bits_of_a_plain_elimination(kind):
+    from porousmedialab import _monolithic_numba
+    rng = np.random.default_rng(30)
+    swaps = zeros = 0
+    for size in range(1, 13):
+        for _ in range(5):
+            mat = rng.normal(size=(size, size)) * 10.0 ** rng.integers(-6, 7, (size, size))
+            if kind == 'zeros':
+                mat[rng.random((size, size)) < 0.4] = 0.0
+                mat[np.arange(size), np.arange(size)] = 1.0 + rng.random(size)
+            elif kind == 'singular':
+                mat[:, rng.integers(size)] = 0.0
+            plain, plain_piv = mat.tolist(), [-1] * size
+            piv = np.full(size, -1, dtype=np.int64)
+            regular = _plain_lu(plain, plain_piv)
+            assert _monolithic_numba._lu_inplace(mat, piv) == regular == (kind != 'singular')
+            assert mat.tobytes() == np.array(plain).tobytes()
+            assert piv.tolist() == plain_piv
+            swaps += sum(p > k for k, p in enumerate(plain_piv))
+            zeros += np.count_nonzero(np.tril(mat, -1) == 0.0) - size * (size + 1) // 2
+    assert swaps > 0
+    assert kind != 'zeros' or zeros > 0
+
+
 @pytest.mark.parametrize('backend', _BACKENDS)
 def test_factor_bordered_rejects_upper_nonfinite_dz(backend):
     """R4-L3a: factor_bordered with zero C and upper-triangular NaN in Dz returns False on both backends."""
