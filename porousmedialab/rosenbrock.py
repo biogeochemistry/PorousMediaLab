@@ -69,6 +69,7 @@ class ReactionSolverStats:
     last_backend: str | None = None
     last_backend_fallback: str | None = None
     node_crossing_unresolved: int = 0
+    node_repeated: int = 0
 
 
 class SingularTangent(RuntimeError):
@@ -94,6 +95,7 @@ class _Work:
     last_backend: str | None = None
     last_backend_fallback: str | None = None
     node_crossing_unresolved: int = 0
+    node_repeated: int = 0
     repeated: dict[int, str] = field(default_factory=dict)
     clip_pass_rejected: bool = False
 
@@ -258,6 +260,7 @@ class _Integration:
             self.prior_tries = np.zeros(size, dtype=int)
 
     def _restart(self, nodes, exhausted):
+        self.work.node_repeated += nodes.size
         self.work.repeated.update(
             (int(node), 'attempt_limit' if limit else 'step_underflow')
             for node, limit in zip(nodes, exhausted))
@@ -280,6 +283,7 @@ class _Integration:
         curved = self.curvature_rejects[failed] > 0
         lost = (self.crossing_rejects[2, failed] > 0) & (self.crossing_rejects[2, failed] <= _CROSSING_LIMIT)
         again = failed[curved | lost]
+        self.work.node_repeated += again.size
         self.supply_tries[again] += self.tries[again]
         self._rewind(again)
         self.curvature_rejects[again] = -1

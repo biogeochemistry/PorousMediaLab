@@ -1,5 +1,6 @@
 """A reaction call that fails after a depletion retry is solved again as a whole, as in 4.34.0."""
 
+from dataclasses import replace
 import warnings
 
 import numpy as np
@@ -74,19 +75,20 @@ def _old_and_new(build, monkeypatch):
     return old, old_run, new, _run(new)
 
 
-@pytest.mark.parametrize('build, route', [
-    (_competing_nodes, 'scipy/RK45'),
-    (lambda s: _window(s, OVERFLOW), 'ros3'),
-    (lambda s: _window(s, SINGULAR), 'ros3'),
-    (lambda s: _window(s, OVERFLOW, ph=True), 'ros3'),
-    (lambda s: _window(s, SINGULAR, ph=True), 'ros3'),
+@pytest.mark.parametrize('build, route, discarded_restarts', [
+    (_competing_nodes, 'scipy/RK45', 1),
+    (lambda s: _window(s, OVERFLOW), 'ros3', 0),
+    (lambda s: _window(s, SINGULAR), 'ros3', 0),
+    (lambda s: _window(s, OVERFLOW, ph=True), 'ros3', 0),
+    (lambda s: _window(s, SINGULAR, ph=True), 'ros3', 0),
 ], ids=['competing-nodes', 'overflow', 'singular', 'overflow-implicit-ph', 'singular-implicit-ph'])
-def test_c13_a_failed_call_is_solved_again_as_before(setting, build, route, monkeypatch):
+def test_c13_a_failed_call_is_solved_again_as_before(setting, build, route, discarded_restarts, monkeypatch):
     old, (old_error, none, old_texts), new, (error, repeat, texts) = _old_and_new(lambda: build(setting), monkeypatch)
     assert old_error is None and error is None and not none
     assert len(repeat) == 1 and f'{new.N} node(s) solved again' in repeat[0]
     assert texts == old_texts  # no extra fallback or backend warning from the failed pass
-    assert new.reaction_solver_stats == old.reaction_solver_stats
+    expected_restarts = old.reaction_solver_stats.node_repeated + new.N + discarded_restarts
+    assert new.reaction_solver_stats == replace(old.reaction_solver_stats, node_repeated=expected_restarts)
     assert new.reaction_solver_stats.last_route == route
     if route == 'ros3':
         assert new.reaction_solver_stats.last_backend == setting['reaction_backend']
@@ -112,7 +114,7 @@ def test_c13_a_positivity_rejection_in_a_healthy_node_can_trigger_the_call_repea
     else:
         assert not repeat
     assert other == old_warnings
-    assert new.reaction_solver_stats == old.reaction_solver_stats
+    assert new.reaction_solver_stats == replace(old.reaction_solver_stats, node_repeated=new.N if repeat else 0)
     for name in 'AB':
         assert_array_equal(new.species[name]['concentration'], old.species[name]['concentration'])
 

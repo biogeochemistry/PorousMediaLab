@@ -31,6 +31,21 @@ column = Column.from_grid(
 - **Ledgers and statistics:** Each `StepReport` populates exact discrete boundary fluxes, `nonlocal_`, `reaction_amounts`, `clamp_amounts`, per-reaction bulk amounts `rate_amounts` (weighted by carrier capacity), and per-step `monolithic_solver_stats` (`MonolithicSolverStats`). Cumulative stats live on `column.monolithic_solver_stats` and are stored in `StepState` checkpoints (which carry a `'monolithic'` schema marker).
 - **Zero recompilation:** Call `reaction_backend.prepare(column)` once before stepping. Updating diffusion, constants, or boundary values between steps triggers zero Numba recompilations.
 
+### Fail on a repeated step
+
+Check the report after each step if your application requires all solver
+checks to pass, even when the model has already warned about an earlier
+repeat or unresolved crossing.
+
+```python
+stats = column.step(dt).monolithic_solver_stats
+if stats.failed_solves or stats.unresolved_crossings:
+    raise RuntimeError("The monolithic step repeated a solve or accepted an unresolved crossing")
+```
+
+The check runs after the step commits. To discard that step, save a checkpoint
+before calling `step()` and restore it with `set_state()` before raising.
+
 ## Finite well-mixed top reservoir (`Reservoir`)
 
 Under `coupling='monolithic'`, aqueous transported species can couple their top boundary to a finite well-mixed overlying water box of effective height $H = V_{\text{contact}} / A_{\text{sed}}$ (in model length units) and optional constant external source $S$ (amount per bulk area per model time; negative values allowed):

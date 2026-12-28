@@ -3399,8 +3399,9 @@ class Lab:
             if isinstance(exc, rosenbrock.SingularTangent):
                 cause = f'singular_analytical_jacobian at {cause}'
 
-        # Replay the original call from its initial state and publish only that pass's work.
-        done = self._solve_reaction_call(initial, key, program, classification, rosenbrock._Work(), clip=False)
+        # Carry forward the failed call's restarts and count the restart of every cell.
+        replacement = rosenbrock._Work(node_repeated=work.node_repeated + self.N)
+        done = self._solve_reaction_call(initial, key, program, classification, replacement, clip=False)
         return (*done, (cause, self.N))
 
     def _solve_reaction_call(self, initial, key, program, classification, work, *, clip):

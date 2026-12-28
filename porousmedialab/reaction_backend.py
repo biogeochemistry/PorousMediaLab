@@ -496,8 +496,8 @@ def _raise_failure(failures, clocks, dt):
         f'batched_stiff: {_FAILURES[code]} at node {node}, t={t:.17g}, h={step:.17g}, dt={dt:.17g}{hint}')
 
 
-def _accumulate(work, counts):
-    rhs, jac, lu, tries, accepted, rejected, positivity, unresolved = map(int, counts.sum(axis=0))
+def _accumulate(work, totals, max_node_attempts):
+    rhs, jac, lu, tries, accepted, rejected, positivity, unresolved = map(int, totals)
     work.rhs_calls += rhs
     work.rhs_node_evals += rhs
     work.jac_calls += jac
@@ -508,7 +508,7 @@ def _accumulate(work, counts):
     work.node_rejected += rejected
     work.node_positivity_rejected += positivity
     work.node_crossing_unresolved += unresolved
-    work.max_node_attempts = int(counts[:, 3].max(initial=0))
+    work.max_node_attempts = max_node_attempts
 
 
 def _same_value(value, stored):
@@ -574,7 +574,7 @@ def integrate(model, program, Y0, constants, counts, clip=True):
     threads = model.reaction_threads
     run = _dispatcher(numba, lowering, threads > 1)
     lower = model._positivity_floor(Y, clip=clip)
-    work = np.zeros((size, 8), dtype=np.int64)
+    work = np.zeros((size, 9), dtype=np.int64)
     failures = np.zeros((size, 5), dtype=np.int64)
     clocks = np.zeros((size, 2))
     rtol, atol = float(model.rtol), model._reaction_atol()
@@ -599,6 +599,7 @@ def integrate(model, program, Y0, constants, counts, clip=True):
             retry_work = np.zeros_like(work[stopped])
             retry_failures = np.zeros_like(failures[stopped])
             retry_clocks = np.zeros_like(clocks[stopped])
+            retry_work[:, 8] = 1
             advance(states, np.ascontiguousarray(params[:, stopped]),
                     np.ascontiguousarray(guards[:, stopped]), repeat_lower,
                     retry_work, retry_failures, retry_clocks)
@@ -607,7 +608,10 @@ def integrate(model, program, Y0, constants, counts, clip=True):
             work[stopped] += retry_work
             failures[stopped] = retry_failures
             clocks[stopped] = retry_clocks
+    totals = work.sum(axis=0)
+    # Restarts count even when another backend supplies the result.
+    counts.node_repeated += int(totals[-1])
     _raise_failure(failures, clocks, dt)
     counts.repeated.update(repeated)
-    _accumulate(counts, work)
+    _accumulate(counts, totals[:-1], int(work[:, 3].max(initial=0)))
     return Y, counts

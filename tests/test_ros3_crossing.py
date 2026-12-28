@@ -797,7 +797,7 @@ def test_k16_old_stats_pickle_can_continue(backend):
 
 def test_k17_compiled_template_and_constants():
     for source, expected in {
-        'SOURCE': 'ebbe08e2c96e54a181574e61158e6bc04f185a1f32987c08c664ff72ffe810ab',
+        'SOURCE': '71c7795403d940841a955e19b36817c62e5fad198cc8363765baead7d5808655',
         'SPARSE_SOURCE': 'd7cfc6d096da202a358af2bd4b04f163f669ac2bcf57d63d1dbb326c38f2a56d',
         'DENSE_ROUTE_SOURCE': 'c70c3cf7b04aa18f513c2d07920b4fae10a3e39cf657e9896fd282b5bc19b41b',
     }.items():
