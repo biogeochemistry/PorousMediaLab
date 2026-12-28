@@ -12,7 +12,6 @@ HEAVY_FILES = (
         ("tests/test_reaction_backend.py", 0, 2),
         "tests/test_monolithic_solver.py",
         "tests/test_monolithic_api.py",
-        "tests/test_monolithic_crossing.py",
     },
     {
         ("tests/test_reaction_backend.py", 1, 2),
@@ -35,6 +34,7 @@ HEAVY_FILES = (
     },
     {
         ("tests/test_monolithic_depletion.py", 1, 2),
+        "tests/test_monolithic_crossing.py",
     },
     {
         "tests/test_relu_kink.py",
