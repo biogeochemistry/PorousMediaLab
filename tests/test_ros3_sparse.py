@@ -137,6 +137,9 @@ def test_t2_forced_dense_matches_legacy_stage_entry(native, monkeypatch):
     legacy = legacy.replace(
         '_attempt(y, p, pg, step, f, jacobian, original, sparse_lu, b,\n                         matrix, pivots, stages, counters)',
         '_stages(y, p, pg, step, f, jacobian, matrix, pivots, stages, counters)')
+    # The curvature test is newer. Without the sparse scratch it solves with the dense factors.
+    legacy = legacy.replace('stages, sparse_lu, matrix', 'stages, matrix, matrix')
+    legacy += _ros3_numba.DENSE_ROUTE_SOURCE[_ros3_numba.DENSE_ROUTE_SOURCE.index('@jit\ndef _curvature_solve('):]
     monkeypatch.setattr(backend, '_selected_source', lambda lowering: legacy)
     expected, ref_ph, ref_report = next(_vansjo(1))
     _assert_bytes(state, expected)

@@ -6,6 +6,7 @@ from porousmedialab._ros3_power import _npow
 
 # Same values as in rosenbrock.
 _POSITIVITY_NORM = 8.0
+_CURVATURE_LIMIT = 3.3
 _CROSSING_LIMIT = 24
 _CROSSING_MIN_FACTOR = 1e-4
 _LOST_SUPPLY_TRACE = 100.0
@@ -294,14 +295,39 @@ def _step_norm(valid, y, f, stages, lower, rtol, atol, counters):
 
 
 @jit
-def _start_over(y, first, retries, spent):
+def _start_over(y, first, retries):
     # The same decision as _start_over in rosenbrock.
-    if spent or not retries[2]:
+    curved, lost = retries[3] > 0, 0 < retries[2] <= _CROSSING_LIMIT
+    if not (curved or lost):
         return False
     y[:] = first
     retries[:] = 0
-    retries[2] = _CROSSING_LIMIT
+    retries[3] = -1
+    if not curved:
+        retries[2] = _CROSSING_LIMIT + 1
     return True
+
+
+@jit
+def _curvature_norm(norm, y, stages, lu, matrix, pivots, rtol, atol, retries):
+    # The same decision as _control_curvature in rosenbrock. Stages 2 and 3 are free after the error test.
+    if not norm <= 1.0 or retries[3] < 0:
+        return norm
+    k1, curvature, solved, hq2, trial = stages
+    size = 0.0
+    for i in range(len(y)):
+        curvature[i] = hq2[i] - k1[i] / _GAMMA
+        size = max(size, abs(curvature[i]) / (atol[i] + rtol * max(abs(y[i]), abs(trial[i]))))
+    if not size > 0.5 * _CURVATURE_LIMIT or not _curvature_solve(curvature, solved, lu, matrix, pivots):
+        return norm
+    size = 0.0
+    for i in range(len(y)):
+        size = max(size, abs(solved[i]) / (atol[i] + rtol * max(abs(y[i]), abs(trial[i]))))
+    size /= _CURVATURE_LIMIT
+    if not size > 1.0:
+        return norm
+    retries[3] += 1
+    return size
 
 
 @jit
@@ -318,7 +344,7 @@ def _node(y, p, pg, dt, rtol, atol, lower, limit, counters, failure, clock):
     original = np.empty(_SPARSE_ORIGINAL)
     sparse_lu = np.empty(_SPARSE_FACTORS)
     b = np.empty(size)
-    retries = np.zeros(3, dtype=np.int64)  # stops, late starts and lost supplies
+    retries = np.zeros(4, dtype=np.int64)  # stops, late starts, lost supplies, curvature (-1: test off)
     first, spent = y.copy(), 0
     t, h, tries, fresh = 0.0, dt, 0, True
     while t < dt:
@@ -326,15 +352,17 @@ def _node(y, p, pg, dt, rtol, atol, lower, limit, counters, failure, clock):
         reason, phase = _step_failure(tries, limit, t, step), 0
         if not reason and fresh:
             reason, phase = _refresh(y, p, pg, f, jacobian, counters, failure), 1
-        if reason and _start_over(y, first, retries, spent):
-            t, h, spent, tries, fresh = 0.0, dt, tries, 0, True
+        if reason and _start_over(y, first, retries):
+            t, h, spent, tries, fresh = 0.0, dt, spent + tries, 0, True
             continue
         if reason:
             _record_failure(failure, clock, reason, spent + tries, phase, t, step)
             break
+        pivots[0] = -1
         valid = _attempt(y, p, pg, step, f, jacobian, original, sparse_lu, b,
                          matrix, pivots, stages, counters)
         norm = _step_norm(valid, y, f, stages, lower, rtol, atol, counters)
+        norm = _curvature_norm(norm, y, stages, sparse_lu, matrix, pivots, rtol, atol, retries)
         factor = _clip(0.9 * max(norm, 1e-16) ** (-1.0 / 3), 0.2, 5.0)
         if norm <= 1.0:
             kind, shrink = 2, _lost_supply(y, p, pg, step, stages, rtol, atol, counters)
@@ -405,6 +433,16 @@ def _attempt(y, p, pg, step, f, jacobian, original, lu, b, matrix, pivots, stage
         return True
     return _stages(y, p, pg, step, f, jacobian, matrix, pivots, stages, counters)
 
+
+@jit
+def _curvature_solve(curvature, solved, lu, matrix, pivots):
+    # The marker shows that the stages used the sparse factors. These have just passed the checks of three solves.
+    if pivots[0] < 0:
+        _sparse_substitute(lu, curvature, solved)
+        return _first_nonfinite(solved) == -1
+    solved[:] = curvature
+    return _solve(matrix, pivots, solved)
+
 """
 
 
@@ -417,6 +455,12 @@ _SPARSE_FACTORS = 1
 @jit
 def _attempt(y, p, pg, step, f, jacobian, original, lu, b, matrix, pivots, stages, counters):
     return _stages(y, p, pg, step, f, jacobian, matrix, pivots, stages, counters)
+
+
+@jit
+def _curvature_solve(curvature, solved, lu, matrix, pivots):
+    solved[:] = curvature
+    return _solve(matrix, pivots, solved)
 """
 
 # These helpers and the checked driver edits are used only for crossing models.
@@ -750,7 +794,6 @@ _CROSSING_EDITS = (
      '    late, rates = np.empty(size), np.empty(_CROSSINGS)\n'
      '    watch = np.empty(_CROSSINGS), np.empty((_CROSSINGS, size)), np.empty((size, _CROSSINGS))\n'
      '    t, h, tries, fresh = 0.0, dt, 0, True\n'),
-    ('        valid = _attempt(', '        pivots[0] = -1\n        valid = _attempt('),
     ('            kind, shrink = 2, _lost_supply(y, p, pg, step, stages, rtol, atol, counters)\n',
      '            kind, shrink = _crossing_retry(y, p, pg, step, stages, jacobian, original, sparse_lu, b, matrix,\n'
      '                                           pivots, late, rates, watch, rtol, atol, counters)\n'),

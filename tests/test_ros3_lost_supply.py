@@ -362,10 +362,10 @@ def test_s22_supply_is_checked_at_the_end_of_the_halves(monkeypatch, backend, li
 
 
 @pytest.mark.parametrize('rate, atol', [
-    (CAPPED, 1e-5), (MONOD, UNIT),
-    pytest.param(CAPPED, UNIT, marks=_known_limit('the start is above 100 atol, so the step is not checked'))])
+    (CAPPED, 1e-5), (MONOD, UNIT), (CAPPED, UNIT),
+    pytest.param(CAPPED, 1.8e-6, marks=_known_limit('the start is above 100 atol, so the step is not checked'))])
 def test_s23_piecewise_uptake_needs_a_start_below_100_atol(backend, rate, atol):
-    # The start is 19 atol in the first case and 190 atol in the others, always just below K.
+    # The start is 19, 190, 190 and 106 atol, always just below K. The curvature test finds the third case.
     model = _batch(backend, {'A': 1.9e-4}, {'R': rate}, {'A': 'F - R'}, dict(F=101.0, V=100.0, K=2e-4), atol=atol)
     _solve(model)
     assert _end(model) == pytest.approx(_exact(rate, 101.0, 2e-4, 1.9e-4, 100.0), abs=5 * atol)
