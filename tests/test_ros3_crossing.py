@@ -797,9 +797,9 @@ def test_k16_old_stats_pickle_can_continue(backend):
 
 def test_k17_compiled_template_and_constants():
     for source, expected in {
-        'SOURCE': '659084aaa7328a93460d417bba7e9b76f2b785968174c169b39e382fd3d3e38b',
-        'SPARSE_SOURCE': 'f78d44de5f7925d99aaccb447127f4aa351e4db0a85345ca6e836fddf77c3838',
-        'DENSE_ROUTE_SOURCE': 'c36471003d091fecbd0e71ca5fb7c630b83cdfc8275abff1714eb4985b9fb47e',
+        'SOURCE': 'ebbe08e2c96e54a181574e61158e6bc04f185a1f32987c08c664ff72ffe810ab',
+        'SPARSE_SOURCE': 'd7cfc6d096da202a358af2bd4b04f163f669ac2bcf57d63d1dbb326c38f2a56d',
+        'DENSE_ROUTE_SOURCE': 'c70c3cf7b04aa18f513c2d07920b4fae10a3e39cf657e9896fd282b5bc19b41b',
     }.items():
         assert sha256(getattr(_ros3_numba, source).encode()).hexdigest() == expected
     compile(_ros3_numba.crossing_driver(), '<crossing-driver>', 'exec')
@@ -808,8 +808,8 @@ def test_k17_compiled_template_and_constants():
     constants.body = [node for node in constants.body if isinstance(node, ast.Assign)]
     scope = {'_GAMMA': rosenbrock._GAMMA}
     exec(compile(constants, '<crossing-constants>', 'exec'), scope)
-    for constant in ('_CROSSING_LIMIT', '_CROSSING_MIN_FACTOR', '_CROSSING_MAX_FACTOR', '_CROSSING_TAKEOVER',
-                     '_CROSSING_END', '_LATE_START_MIN_FACTOR', '_LATE_START_MAX_FACTOR',
+    for constant in ('_CURVATURE_LIMIT', '_CROSSING_LIMIT', '_CROSSING_MIN_FACTOR', '_CROSSING_MAX_FACTOR',
+                     '_CROSSING_TAKEOVER', '_CROSSING_END', '_LATE_START_MIN_FACTOR', '_LATE_START_MAX_FACTOR',
                      '_LATE_START_SEEN', '_LOST_SUPPLY_TRACE', '_LOST_SUPPLY_JOINT',
                      '_LOST_SUPPLY_SINGLE', '_LOST_SUPPLY_FACTOR'):
         assert scope[constant] == getattr(rosenbrock, constant)

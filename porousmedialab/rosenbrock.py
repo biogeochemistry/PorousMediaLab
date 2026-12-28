@@ -24,6 +24,7 @@ _E3 = 0.22354069897811569627360909276199
 _POSITIVITY_NORM = 8.0
 _POSITIVITY_REJECTION = True  # private: tests and emergency escape only
 
+_CURVATURE_LIMIT = 3.3  # tolerance units
 _CROSSING_LIMIT = 24
 _CROSSING_MIN_FACTOR = 1e-4
 _CROSSING_MAX_FACTOR = 0.2
@@ -248,7 +249,8 @@ class _Integration:
         self.work = _Work()
         self.crossings = None
         self.crossing_rejects = np.zeros((3, size), dtype=int)  # stops, late starts and lost supplies
-        self.supply_tries = np.zeros(size, dtype=int)  # attempts before a start without lost-supply retries
+        self.curvature_rejects = np.zeros(size, dtype=int)  # -1: test off
+        self.supply_tries = np.zeros(size, dtype=int)  # attempts before the node started over
         self.initial = np.asarray(Y, dtype=np.float64)
         self.repeat_lower = repeat_lower
         if repeat_lower is not None:
@@ -269,15 +271,19 @@ class _Integration:
         self.tries[nodes] = 0
         self.fresh[nodes] = True  # Recompute the RHS, Jacobian and crossing data.
         self.crossing_rejects[:, nodes] = 0
+        self.curvature_rejects[nodes] = 0
 
     def _start_over(self, failed):
-        # Smaller steps after a lost supply can make a node fail. It repeats the call with a used-up budget,
+        # Smaller steps after a large curvature or a lost supply can make a node fail. It repeats the call without
+        # the curvature test. If this test rejected nothing, the budget for lost supplies is also used up,
         # so that lost steps are only counted.
-        retried = self.crossing_rejects[2, failed]
-        again = failed[(retried > 0) & (retried <= _CROSSING_LIMIT)]
+        curved = self.curvature_rejects[failed] > 0
+        lost = (self.crossing_rejects[2, failed] > 0) & (self.crossing_rejects[2, failed] <= _CROSSING_LIMIT)
+        again = failed[curved | lost]
         self.supply_tries[again] += self.tries[again]
         self._rewind(again)
-        self.crossing_rejects[2, again] = _CROSSING_LIMIT + 1
+        self.curvature_rejects[again] = -1
+        self.crossing_rejects[2, failed[lost & ~curved]] = _CROSSING_LIMIT + 1
         return again
 
     def _fail(self, reason, node, step):
@@ -369,6 +375,26 @@ class _Integration:
             accept[k], factor[k] = False, shrink
         else:
             unresolved[k] = True
+
+    def _control_curvature(self, nodes, y, trial, k1, factors, hq2, rtol, atol, factor, accept):
+        """Reject steps whose second stage is too far from its linear prediction.
+
+        The error estimate adds a linear part and a part from this curvature. If they cancel, it is small although
+        the step is far off. For smooth rates, both parts are of third order in the step size.
+        """
+        curvature = hq2 - k1 / _GAMMA  # k1 / gamma is the linear prediction of hq2
+        scale = atol + rtol * np.maximum(np.abs(y), np.abs(trial))
+        # The solve rarely enlarges the curvature much. It is skipped if the curvature is below half of the limit.
+        picks = (accept & (self.curvature_rejects[nodes] >= 0)
+                 & (np.max(np.abs(curvature) / scale, axis=0) > 0.5 * _CURVATURE_LIMIT))
+        if not picks.any():
+            return
+        solved = _solve_stage(factors, curvature, picks)
+        norm = np.max(np.abs(solved) / scale, axis=0) / _CURVATURE_LIMIT
+        reject = picks & (norm > 1.0)
+        accept[reject] = False
+        factor[reject] = np.clip(0.9 * norm[reject] ** (-1.0 / 3), 0.2, 0.85)
+        self.curvature_rejects[nodes[reject]] += 1
 
     def _control_crossings(self, nodes, step, y, trial, k1, factors, rtol, atol, factor, accept, unresolved):
         g, G, D = (values[..., nodes] for values in self.crossings)
@@ -565,6 +591,7 @@ class _Integration:
                 y, trial, error, valid, rtol, atol, floors, f)
             if self.repeat_lower is not None:
                 self.positivity_rejected[nodes] |= positivity
+            self._control_curvature(nodes, y, trial, k1, factors, hq2, rtol, atol, factor, accept)
             unresolved, hidden = np.zeros((2, len(nodes)), dtype=bool)
             if rates:
                 self._control_crossings(nodes, step, y, trial, k1, factors, rtol, atol, factor, accept, unresolved)

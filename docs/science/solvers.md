@@ -20,6 +20,16 @@ Each node integrates independently with an adaptive 3rd-order Rosenbrock method 
 
 $$e_s = \frac{|\hat{y}_s - y_s|}{\text{atol}_s + \text{rtol} \cdot \max(|y_{0,s}|, |y_{1,s}|)}, \qquad \max_s e_s \le 1$$
 
+The estimate $\hat{y} - y$ is the sum of a linear part and of a part from the curvature of the rates. In fast nonlinear reactions the two can cancel, although the step is far off. So ROS3 also tests the curvature alone in a step that passed this test and the test for negative concentrations. With $\mathbf{k}_1$ from $(\mathbf{I} - \gamma h \mathbf{J})\,\mathbf{k}_1 = \gamma h\,\mathbf{f}(\mathbf{y}_0)$, the second stage differs from its linear prediction by
+
+$$\mathbf{n} = h\,\mathbf{f}(\mathbf{y}_0 + \mathbf{k}_1) - \mathbf{k}_1 / \gamma$$
+
+If $\mathbf{n}$ exceeds 1.65 tolerance units in any species, ROS3 solves $(\mathbf{I} - \gamma h \mathbf{J})\,\mathbf{d} = \mathbf{n}$ and rejects the step if
+
+$$\max_s \frac{|d_s|}{\text{atol}_s + \text{rtol} \cdot \max(|y_{0,s}|, |y_{1,s}|)} > 3.3$$
+
+For rates that are linear in the concentrations, $\mathbf{n}$ is zero up to rounding. For smooth rates it falls with $h^3$ when $h$ becomes small. The test needs no additional evaluation of the rates. It sees only what the first two stages meet, so it does not find a rate that switches at a threshold later in the step. A cell that fails after such a rejection repeats the call without this test (see `ode_max_substeps` in [species and reactions](../how-to/species-and-reactions.md)).
+
 Two execution backends share identical mathematical definitions:
 
 - `reaction_backend='numpy'` (default): vectorized NumPy ROS3 over active nodes.

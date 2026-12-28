@@ -147,15 +147,24 @@ def _underflow_source(plan, packed):
     return lines
 
 
-def _solve_source(plan, packed, slots):
-    lines = ['def _sparse_solve(lu, original, b, stage, tiny):']
-    lines.extend(f'    x{i} = b[{i}]' for i in range(plan.size))
+def _substitution(plan, slots):
+    lines = [f'    x{i} = b[{i}]' for i in range(plan.size)]
     panels = [_solve_panel(k, rows, columns, slots)
               for k, (rows, columns) in zip(plan.order, plan.panels)]
     for forward, _ in panels:
         lines.extend(forward)
     for _, backward in reversed(panels):
         lines.extend(backward)
+    return lines
+
+
+def _substitute_source(plan, slots):
+    return ['def _sparse_substitute(lu, b, stage):', *_substitution(plan, slots),
+            *(f'    stage[{i}] = x{i}' for i in range(plan.size))]
+
+
+def _solve_source(plan, packed, slots):
+    lines = ['def _sparse_solve(lu, original, b, stage, tiny):', *_substitution(plan, slots)]
     lines.append('    xmin = np.inf')
     lines.extend(f'    xmin = _min_nonzero(xmin, abs(x{i}))' for i in range(plan.size))
     return [*lines, *_residual_source(plan, packed)]
@@ -178,5 +187,5 @@ def source(plan):
     underflow = _underflow_source(plan, packed)
     solve = _solve_source(plan, packed, slots)
     header = f'_SPARSE_ORIGINAL = {len(packed)}\n_SPARSE_FACTORS = {len(slots)}'
-    kernels = (min_nonzero, form, factor, underflow, solve)
+    kernels = (min_nonzero, form, factor, underflow, solve, _substitute_source(plan, slots))
     return header + ''.join('\n\n@jit\n' + '\n'.join(lines) for lines in kernels) + '\n'
