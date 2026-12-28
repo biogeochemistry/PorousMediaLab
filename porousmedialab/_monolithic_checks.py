@@ -41,6 +41,8 @@ rate reaches zero. If another watched clamp starts in the same node, the net eff
 decides.
 """
 
+from functools import cache
+
 import numpy as np
 
 
@@ -545,8 +547,13 @@ _RELEASE_EDITS = (
 )
 
 
+@cache
 def driver(clipped, crossings):
-    """Return the driver template with the checks that a model needs."""
+    """Return the driver template with the checks that a model needs.
+
+    The text is kept for the life of the process. A test that patches a constant or a source string that goes into it
+    has to call ``driver.cache_clear()`` before and after.
+    """
     from porousmedialab import _monolithic_numba
     source = _monolithic_numba.MONOLITHIC_DRIVER_SOURCE
     if clipped:

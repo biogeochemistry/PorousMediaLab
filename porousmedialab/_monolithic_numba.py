@@ -81,7 +81,8 @@ def _lu_inplace(a, piv):
             mult = a[i, k] * inv
             a[i, k] = mult
             if mult != 0.0:
-                for j in range(k + 1, size):
+                # Unsigned columns skip the test for negative indices, so the loop vectorizes.
+                for j in range(np.uint64(k + 1), np.uint64(size)):
                     a[i, j] -= mult * a[k, j]
     return True
 
