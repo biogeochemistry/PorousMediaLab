@@ -6,6 +6,7 @@ import pytest
 from scipy.integrate import solve_ivp
 
 from porousmedialab import Batch, Column, _ros3_numba, _ros3_sparse, reaction_backend, rosenbrock
+from porousmedialab.desolver import ODESolverError, ReactionFallbackWarning
 
 T, RTOL, ATOL = 0.1, 1e-3, 1e-6
 # X + Z <-> Y with a supply of each species. One step of T returned X = 0.221 instead of 0.500.
@@ -133,6 +134,52 @@ def test_c6_a_node_can_need_several_passes(backend, limit, constants, runs_out, 
     assert stats.max_node_attempts == attempts
 
 
+@pytest.mark.parametrize('limit', [1, 2, 3])
+def test_c18_each_cell_repeats_for_its_own_reason(backend, limit):
+    # Cell 0 needs one attempt. Cell 1 fails after a retry for lost supply only, cell 2 after a large curvature.
+    constants = {name: np.array([MILD[name], MILD[name], FAR_OFF[name]]) for name in FAR_OFF}
+    constants['F'] = np.array([0.0, 2.0, 0.0])
+
+    def solve(cells, threads=1):
+        own = dict(V=1.0, K=1e-7) | {name: value[cells] for name, value in constants.items()}
+        return _solve(_batch(backend, own, START | dict(A=1e-14), RATES | dict(R=UPTAKE), DCDT | dict(A='F - R'),
+                             N=len(cells), ode_max_substeps=limit, reaction_threads=threads))
+
+    single = [solve([cell]) for cell in range(3)]
+    assert [stats.node_attempts for _, stats in single] == [1, limit + 1, limit + 1]
+    assert [stats.node_crossing_unresolved for _, stats in single] == [0, 1, 0]
+    for threads in [1, 2] if backend == 'compiled' else [1]:
+        values, stats = solve([0, 1, 2], threads)
+        np.testing.assert_array_equal(values, np.concatenate([value for value, _ in single], axis=1))
+        assert (stats.node_attempts, stats.max_node_attempts) == (2 * limit + 3, limit + 1)
+        assert stats.node_accepted == sum(own.node_accepted for _, own in single)
+        assert stats.node_crossing_unresolved == 1
+
+
+@pytest.mark.parametrize('limit', [3, 24])
+def test_c19_the_first_failure_decides_how_the_call_ends(backend, limit):
+    # After TIME = 0.09, the Jacobian is singular, which leads to SciPy. With 3 attempts, cell 1 fails at its small
+    # steps for Q while cell 0 repeats the call after a large curvature.
+    start = START | dict(Q=np.array([0.155, 0.001]), U=1.0)
+    dcdt = DCDT | dict(Q='TIME * TIME', U='where(TIME > 0.09, sqrt(U - 1), 0.0)')
+    model = _batch(backend, FAR_OFF, start, dcdt=dcdt, dt=0.5, N=2, ode_max_substeps=limit, negative_policy='allow',
+                   scipy_method='RK45')
+    if limit == 3:
+        with warnings.catch_warnings(), pytest.raises(ODESolverError, match='attempt_limit at node 1'):
+            warnings.simplefilter('error')
+            model.solve(verbose=False)
+        for name, value in start.items():
+            np.testing.assert_array_equal(model.profiles[name], value)
+        return
+    with pytest.warns(ReactionFallbackWarning):
+        model.solve(verbose=False)
+    stats = model.reaction_solver_stats
+    assert stats.last_route == 'scipy/RK45'
+    assert stats.last_fallback_reason == "singular_analytical_jacobian at dcdt['U']"
+    values = np.array([model.species[name].concentration[:, -1] for name in START])
+    assert _units(values, _exact(FAR_OFF, dt=0.5)[:, None]) < 4
+
+
 def _kernels(plan=None):
     """The compiled functions as plain Python, with the sparse route if there is a plan."""
     scope = dict(np=np, jit=lambda f: f, parallel_jit=lambda f: f, prange=range)
@@ -151,18 +198,18 @@ def _state(random, size):
     return y, trial, k1, J, k1 / rosenbrock._GAMMA + curvature
 
 
-def _decide(y, trial, k1, J, hq2, h, off=0):
+def _decide(y, trial, k1, J, hq2, h, off=0, atol=ATOL):
     """The decision of the NumPy driver: accepted, factor and rejections."""
     size = len(y)
     run = rosenbrock._Integration(y, T, None)
     run.curvature_rejects[0] = off
     factors, _ = rosenbrock._factor_blocks(np.eye(size) - rosenbrock._GAMMA * h * J, run.work)
     factor, accept = np.full(1, 5.0), np.ones(1, dtype=bool)
-    run._control_curvature(np.array([0]), y, trial, k1, factors, hq2, RTOL, ATOL, factor, accept)
+    run._control_curvature(np.array([0]), y, trial, k1, factors, hq2, RTOL, atol, factor, accept)
     return accept[0], factor[0], run.curvature_rejects[0]
 
 
-def _decide_compiled(kernels, y, trial, k1, J, hq2, h, off=0):
+def _decide_compiled(kernels, y, trial, k1, J, hq2, h, off=0, atol=ATOL):
     size, retries, pivots = len(y), np.array([0, 0, 0, off]), np.full(len(y), -1)
     matrix, lu, gh = np.empty((size, size)), None, rosenbrock._GAMMA * h
     if '_sparse_factor' in kernels:
@@ -171,7 +218,8 @@ def _decide_compiled(kernels, y, trial, k1, J, hq2, h, off=0):
     else:
         assert kernels['_form_matrix'](matrix, J[0], gh) and kernels['_lu'](matrix, pivots)
     stages = np.array([k1[:, 0], k1[:, 0], k1[:, 0], hq2[:, 0], trial[:, 0]])
-    norm = kernels['_curvature_norm'](0.5, y[:, 0], stages, lu, matrix, pivots, RTOL, np.full(size, ATOL), retries)
+    atol = np.broadcast_to(atol, (size, 1))[:, 0]
+    norm = kernels['_curvature_norm'](0.5, y[:, 0], stages, lu, matrix, pivots, RTOL, atol, retries)
     return norm, retries[3]
 
 
@@ -221,6 +269,34 @@ def test_c14_the_solve_needs_half_of_the_limit(units, rejected, plan):
     assert _decide_compiled(_kernels(plan), *state, T)[1] == rejected
 
 
+def _two_species(units):
+    """Two species without a reaction at zero, with a curvature in units of ATOL."""
+    y, k1 = np.zeros((2, 1)), np.full((2, 1), 0.3)
+    return y, y, k1, np.zeros((1, 2, 2)), k1 / rosenbrock._GAMMA + ATOL * np.array(units)[:, None]
+
+
+ROUTES_2 = pytest.mark.parametrize('plan', [None, _ros3_sparse.symbolic(2, [(0, 0), (1, 1)])], ids=['dense', 'sparse'])
+
+
+@ROUTES_2
+@pytest.mark.parametrize('units, atol, rejected', [
+    ((5.0, 0.0), (ATOL, 1.0), 1), ((5.0, 0.0), (1.0, ATOL), 0),
+    ((0.0, 5.0), (ATOL, 1.0), 0), ((0.0, 5.0), (1.0, ATOL), 1)])
+def test_c16_each_species_has_its_own_atol(units, atol, rejected, plan):
+    state, atol = _two_species(units), np.array(atol)[:, None]
+    assert _decide(*state, T, atol=atol)[2] == rejected
+    assert _decide_compiled(_kernels(plan), *state, T, atol=atol)[1] == rejected
+
+
+@ROUTES_2
+@pytest.mark.parametrize('units', [(np.nan, 33.0), (33.0, np.nan)])
+def test_c17_a_curvature_that_is_not_finite_rejects_nothing(units, plan):
+    # The other species alone would reject the step.
+    state = _two_species(units)
+    assert _decide(*state, T) == (True, 5.0, 0)
+    assert _decide_compiled(_kernels(plan), *state, T) == (0.5, 0)
+
+
 def test_c9_sparse_and_dense_factors_give_the_same_norm():
     ring = [(i, (i + k) % 5) for i in range(5) for k in (0, 1)]
     sparse, dense, random = _kernels(_ros3_sparse.symbolic(5, ring)), _kernels(), np.random.default_rng(9)
@@ -252,7 +328,7 @@ def test_c10_a_dense_step_between_sparse_steps_leaves_no_old_factors(monkeypatch
         assert stats.lu_node_factors == stats.node_attempts
 
 
-def test_c11_threads_do_not_change_the_bits(monkeypatch):
+def test_c11_threads_do_not_change_the_bits():
     pytest.importorskip('numba')
     names = np.linspace(0, 1, 8)
     constants = {name: FAR_OFF[name] * (1 - names) + MILD[name] * names for name in FAR_OFF}
@@ -292,7 +368,7 @@ def test_c13_column_with_operator_splitting(backend, splitting, constants):
 
 @pytest.mark.parametrize('clamp', ['X - K', 'X * Z / K - 1'], ids=['clamp', 'clamp with a product'])
 def test_c15_a_model_with_a_clamped_rate(backend, clamp):
-    # The clamped sink of X takes less than 0.1 units. The solver uses other code for models with such rates.
+    # The clamped sink of X takes less than 0.2 units. The solver uses other code for models with such rates.
     rates, dcdt = RATES | dict(P=f'kp * where({clamp} > 0, {clamp}, 0)'), DCDT | dict(X='u - r - P')
     value, stats = _solve(_batch(backend, FAR_OFF | dict(kp=1e-3, K=0.1), rates=rates, dcdt=dcdt))
     assert _units(value[:, 0], _exact(FAR_OFF)) < 4

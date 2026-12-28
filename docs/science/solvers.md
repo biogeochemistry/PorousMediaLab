@@ -28,14 +28,14 @@ If $\mathbf{n}$ exceeds 1.65 tolerance units in any species, ROS3 solves $(\math
 
 $$\max_s \frac{|d_s|}{\text{atol}_s + \text{rtol} \cdot \max(|y_{0,s}|, |y_{1,s}|)} > 3.3$$
 
-For rates that are linear in the concentrations, $\mathbf{n}$ is zero up to rounding. For smooth rates it falls with $h^3$ when $h$ becomes small. The test needs no additional evaluation of the rates. It sees only what the first two stages meet, so it does not find a rate that switches at a threshold later in the step. A cell that fails after such a rejection repeats the call without this test (see `ode_max_substeps` in [species and reactions](../how-to/species-and-reactions.md)).
+If $\mathbf{f}$ is a linear function of the concentrations plus a constant, and $\mathbf{J}$ contains its slopes in both stages, $\mathbf{n}$ is zero up to rounding. A cut at zero breaks this: for a `'clip'` species that starts the step at zero, and for a rate that `non_negative_rates` cuts, $\mathbf{J}$ contains a slope of zero. So the test can also reject a step of a linear model. For smooth rates without such a cut, $\mathbf{n}$ falls with $h^3$ when $h$ becomes small. The test needs no additional evaluation of the rates. It sees only what the first two stages meet, so it does not find a rate that switches at a threshold later in the step. A cell that fails after such a rejection repeats the call without this test, unless another cell ends the call first (see `ode_max_substeps` in [species and reactions](../how-to/species-and-reactions.md)).
 
 Two execution backends share identical mathematical definitions:
 
 - `reaction_backend='numpy'` (default): vectorized NumPy ROS3 over active nodes.
-- `reaction_backend='compiled'` (`porousmedialab[fast]`): Numba-compiled ROS3 with static sparse LU factorization and automatic dense partial-pivoting fallback if any sparse check fails, optionally parallelized across nodes via `reaction_threads > 1`.
+- `reaction_backend='compiled'` (`porousmedialab[fast]`): Numba-compiled ROS3 with static sparse LU factorization and automatic dense partial-pivoting fallback if a check of a sparse stage solve fails, optionally parallelized across nodes via `reaction_threads > 1`.
 
-In operator-split mode, unsupported expressions or non-finite Jacobians emit `ReactionFallbackWarning` (or `ReactionBackendWarning` on backend bypass) and fall back to the configured `scipy_method`.
+In operator-split mode, unsupported expressions or non-finite Jacobians emit `ReactionFallbackWarning` (or `ReactionBackendWarning` on backend bypass) and fall back to the configured `scipy_method`. If several nodes of a call fail, the first failure decides how the call ends. So the error of another node, for example `attempt_limit`, can end the call before this fallback. The repeat of a node after a large curvature can change which node fails first. After `attempt_limit`, a larger `ode_max_substeps` can help.
 
 ### `'rk4'` and `'butcher5'`
 
