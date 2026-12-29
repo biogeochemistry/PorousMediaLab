@@ -344,19 +344,22 @@ def _compiled(column):
     return run.py_func.__globals__
 
 
-def _share(backend, g, G, D, K0, K1, J=0.0, trial=0.0, atol=1.0):
+def _share(backend, g, G, D, K0, K1, J=0.0, trial=0.0, atol=1.0, established=()):
     """The share that a step of size 1 from zero may keep. One node, one species."""
     g, G, D = np.array(g, float), np.array(G, float)[:, None], np.array(D, float)[None, :]
     y, trial, K0, K1, atol, unit = (np.array([v], float) for v in (0.0, trial, K0, K1, atol, 1.0))
     J, rtol, size = np.array([[J]], float), 1e-3, len(g)
     if backend == 'numpy':
-        watch = _monolithic_checks.Watch.__new__(_monolithic_checks.Watch)
-        watch.g, watch.G, watch.D, watch.unit = g[:, None], G[..., None], D[..., None], unit[:, None]
+        program = SimpleNamespace(ir=SimpleNamespace(established_crossings=established))
+        reservoir = SimpleNamespace(pinned_eff=np.zeros((1, 1), bool), res_idx=(), eps=())
+        watch = _monolithic_checks.Watch(program, reservoir)
+        watch.g, watch.G, watch.D = g[:, None], G[..., None], D[..., None]
         with np.errstate(all='ignore'):
             return watch.share(1.0, y[:, None], trial[:, None], K0[:, None], K1[:, None], J[None], rtol, atol)
-    return _compiled(_run(_late('compiled')))['_node_share'](
-        1.0, y, trial, K0, K1, J, g, G, D, unit, rtol, atol, *np.empty((3, size)), np.empty(1), np.empty((1, 1)),
-        np.empty(1, np.int64), np.empty(1))
+    names = _compiled(_run(_late('compiled')))
+    watch = (np.empty(1), g[None], G[None], D[None], np.empty(size), unit[None], *np.empty((3, size)),
+             np.empty(1), np.empty((1, 1)), np.empty(1, np.int64), np.empty(1), np.asarray(established, dtype=np.int8))
+    return names['_crossing_share'](1.0, y[None], trial[None], K0[None], K1[None], J[None], watch, rtol, atol)
 
 
 def test_the_limits_of_one_node(backend):
@@ -372,6 +375,16 @@ def test_the_limits_of_one_node(backend):
     # The retry keeps between 1e-4 and 0.98 of the step.
     assert _share(backend, [1], [1], [1], -1e5, -3e5) == 1e-4
     assert _share(backend, [1], [1], [1e5], 0, -2.02) == 0.98
+
+
+@pytest.mark.parametrize('established, expected', (
+    pytest.param((2, 0), 0.5, id='new-opening'),
+    pytest.param((0, 0), 1.0, id='both-new'),
+    pytest.param((2, 2), 1.0, id='both-established'),
+    pytest.param((2, 1), 0.5, id='extended-opening'),
+))
+def test_new_openings_cannot_override_an_established_retry(backend, established, expected):
+    assert _share(backend, [1, -1], [1, -1], [16, -8.4], -1, -3, J=7.6, established=established) == expected
 
 
 STEEP = (dict(A=32768.0, B=32768.0, X=32768.0, P=1.0), dict(R='a * (B - A) + c - d * (X - x)'),
@@ -438,6 +451,76 @@ def test_a_takeover_by_the_opposed_clamp_is_not_rejected(backend, monkeypatch):
     monkeypatch.setattr(Column, '_monolithic_repeat_levels', staticmethod(lambda *args: ()))
     new, old = _run(_pair(backend), 10), _without_check(monkeypatch, lambda: _pair(backend), 10)
     assert _work(new)[0] <= 1.05 * _work(old)[0]
+
+
+_OPENING = 'k * K * where(Ca < K, 1 - Ca / K, 0)'
+
+
+@pytest.mark.parametrize('rates, extra, auto', (
+    pytest.param(dict(B='P - 0.75'), 'B + where(Ca > 2, Ca / 2 - 1, 0)', True, id='nested-at-zero'),
+    pytest.param({}, f'where(Ca > K, {_OPENING}, 0)', True, id='guarded-opening'),
+    pytest.param(dict(Q=f'{_OPENING} * exp(-100 * (X - 16384)**2)'), 'Q', True, id='decayed-factor'),
+    pytest.param(dict(Q='q * where(Ca > K, Ca / K - 1, 0)'), 'Q', False, id='negative-factor'),
+))
+def test_legacy_retries_are_preserved_with_additional_clamps(backend, rates, extra, auto):
+    k = 67108864.0
+    closing = 'k * (Ca - K)' if auto else '(k / 2) * where(Ca > K, Ca - K, 0)'
+    constants = dict(k=k, K=0.5) if auto else dict(k=k, K=0.5, q=-16777216.0)
+    column = _column(backend, dict(X=16384.0, Ca=0.5 + 0.75 / k), {'P': closing, **rates},
+                     dict(X='1', Ca=f'16384.75 - X - P + {extra}'), constants,
+                     n=3, immobile=('X', 'Ca'), non_negative_rates=auto)
+    _assert_crossing_result(column, backend, 0.46875000000000006, 3)
+
+
+def _assert_crossing_result(column, backend, calcium, attempts):
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RuntimeWarning)
+        _run(column)
+    assert_array_equal(column.profiles['Ca'], np.full(column.N, calcium))
+    assert _work(column)[0] == attempts
+    assert column.monolithic_solver_stats.backend == backend
+
+
+@pytest.mark.parametrize('threshold, expected, attempts', (
+    pytest.param('K - (Z - x0)', 0.46875000000000006, 3, id='falling-threshold'),
+    pytest.param('K', 0.4999999962747099, 16, id='real-opening'),
+))
+def test_opening_with_a_moving_or_fixed_threshold(backend, threshold, expected, attempts):
+    k, x0 = 67108864.0, 16384.0
+    species = dict(X=x0, Ca=0.5 + 0.75 / k)
+    equations = dict(X='1', Ca='x0 + 0.75 - X - P + Q')
+    if 'Z' in threshold:
+        species['Z'] = x0
+        equations['Z'] = '0.75 * (X - x0)**2'
+    rates = dict(P='k * (Ca - K)', Q='k * where(Ca < T, T - Ca, 0)')
+    column = _column(backend, species, rates, equations, dict(k=k, K=0.5, x0=x0),
+                     n=3, immobile=species)
+    column.functions['T'] = threshold
+    _assert_crossing_result(column, backend, expected, attempts)
+
+
+def test_a_late_unrelated_switch_does_not_excuse_an_earlier_stop(backend):
+    k, d = 65536.0, 1.0 - 2**-12
+    rates = dict(R='k * (Ca - K)', S=_OPENING, U='128 * (d - X)', V='128 * (X - d)')
+    column = _column(backend, dict(X=0.0, Ca=0.5 + 0.5 / k, Z=2**-10), rates,
+                     dict(X='1', Ca='0.5 - X - R + where(X < 0.25, S, 0)', Z='U - V - 128 * (d - X)'),
+                     dict(k=k, K=0.5, d=d), n=3, immobile=('X', 'Ca', 'Z'))
+    _assert_crossing_result(column, backend, 0.3750000001164153, 14)
+
+
+def test_an_opening_with_positive_feedback_keeps_the_legacy_retry(backend):
+    k, K = 65536.0, 2.0
+    column = _column(backend, dict(X=0.0, Ca=K + 0.5 / k), dict(R='k * (Ca - K)', S=_OPENING),
+                     dict(X='1', Ca='0.5 - X - R - (Ca - 1) * S'), dict(k=k, K=K), n=3, immobile=('X', 'Ca'))
+    _assert_crossing_result(column, backend, 0.9999923708964988, 61)
+
+
+def test_a_guard_open_at_both_ends_can_suppress_the_takeover(backend):
+    k, x0 = float(2**32), 16384.0
+    column = _column(backend, dict(X=x0, Ca=0.5 + 0.5 / k), dict(P='k * (Ca - K)', Q=_OPENING),
+                     dict(X='1', Ca='x0 + 0.5 - X - P + where((X < x0 + 0.125) | (X >= x0 + 1), Q, 0)'),
+                     dict(k=k, K=0.5, x0=x0), n=3, immobile=('X', 'Ca'))
+    _assert_crossing_result(column, backend, 0.3749999999994524, 18)
 
 
 def test_a_clamp_with_no_value_below_the_threshold(backend):

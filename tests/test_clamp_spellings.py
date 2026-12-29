@@ -373,21 +373,6 @@ def test_named_power_in_a_product_keeps_the_watch_of_its_other_use(one_list, aut
         independently_watched = np.all(feeds[0] == -1.0, axis=1)
         assert np.any(independently_watched & (arguments < 0.0).any(axis=1))
 
-def test_independent_written_clamp_preserves_nested_automatic_feed_at_zero():
-    model = Column(1, 0.5, 1, 1, streaming=True, coupling='monolithic',
-                   ode_method='batched_stiff', reaction_backend='numpy', negative_policy='allow')
-    model.add_species('X', theta=1.0, init_conc=16384.0, mobile=False)
-    model.add_species('Ca', theta=1.0, init_conc=0.5 + 0.75 / 67108864.0, mobile=False)
-    model.constants.update(k=67108864.0, K=0.5)
-    model.rates.update(P='k * (Ca - K)', B='P - 0.75')
-    model.dcdt.update(X='1', Ca='16384.75 - X - P + B + where(Ca > 2, Ca / 2 - 1, 0)')
-
-    # B starts at its threshold, so the feed from P through B must be zero.
-    model.step(1.0)
-    np.testing.assert_array_equal(model.profiles['Ca'], np.full(model.N, 0.46875000000000006))
-    assert model.monolithic_solver_stats.attempts == 3
-
-
 @pytest.mark.parametrize(('rate', 'calcium', 'mineral', 'expected'), [
     pytest.param('k * where(Ca >= K, Ca / K - 1, 0)', 0.5, 0.2, [4.0, 0.0, 0.0], id='threshold'),
     pytest.param('k * M * where(Ca > K, Ca / K - 1, 0)', 0.75, 0.0, [0.0, 0.0, 1.0], id='absent-mineral'),

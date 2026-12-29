@@ -696,6 +696,8 @@ def _kernel_source(graph, emitter, entries, *, rate_entries=None):
     if graph.crossings:
         parts.extend((emitter.kernel(graph.dcdt, entries, ph_root, graph.crossings),
                       f'_CROSSINGS = {len(graph.crossings)}'))
+        if rate_entries is not None:
+            parts.append(f'_ESTABLISHED_CROSSINGS = {graph.established_crossings!r}')
         if graph.curved and rate_entries is None:
             parts.append(f'_CURVED = {graph.curved}')
     source = '\n\n'.join(parts) + '\n'
