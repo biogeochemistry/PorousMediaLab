@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [4.37.0] - 2026-12-29
 
+### Fixed
+- With `coupling='monolithic'`, a fast clamped rate that crossed its threshold in every internal step could stop the column step with `attempt_limit` or give wrong mineral amounts without a warning. Of 700 random columns with diffusion and one precipitating mineral, 514 finished in 4.36.0 and 69 of these were wrong by more than five tolerance units. With the repeat 700 finish and one is wrong, with a warning.
+
 ### Added
 - The monolithic solver repeats a column step at smaller tolerances when a watched clamped rate keeps crossing its threshold within one tolerance unit. The solver warns if the repeats leave the cycle unresolved and a result is returned.
 - `MonolithicSolverStats` reports `discarded_solves`, `discarded_attempts`, `discarded_accepted_steps`, and `unresolved_cycles` on step reports, model totals, and recorder exports.
