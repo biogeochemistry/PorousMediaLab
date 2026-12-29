@@ -2145,6 +2145,7 @@ class Column(ColumnPlottingMixin, Lab):
         self._water_flow_locked = False
         for element, species in self.species.items():
             self._init_boundary_budget(species)
+            species.pop('_bc_end', None)
             if '_reservoir' in species:
                 seed_pending = species.get('_reservoir_seed_pending', None)
                 species['_reservoir_pending'] = seed_pending

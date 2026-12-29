@@ -599,3 +599,24 @@ def test_two_node_budget_uses_both_dirichlet_face_means():
     face = (-np.diff(np.vstack([top, bottom]), axis=0) + .25 * (top + bottom))[0]
     assert_allclose(model.boundary_flux('A').top_flux[1:],
                     -.125 * (face[:-1] + face[1:]) / 2 - .5 * np.diff(top), atol=1e-14)
+
+
+def test_reset_discards_scheduled_boundary_end_after_failed_step():
+    used = _column(values=(0.0, 0.0))
+    used.add_species('B', theta=1.0, init_conc=-1.0, mobile=False, negative_policy='raise')
+    used.set_boundary('A', top=('dirichlet', ([0.0, 0.125, 1.0], [0.0, 5.0, 5.0])))
+    with pytest.raises(NegativeConcentrationError, match="'B'"):
+        used.solve(verbose=False)
+
+    used.reset()
+    used.species['B'].concentration[:, 0] = 1.0
+    used.set_boundary('A', top=('dirichlet', 0.0))
+    used.solve(verbose=False)
+
+    fresh = _column(values=(0.0, 0.0))
+    fresh.add_species('B', theta=1.0, init_conc=1.0, mobile=False, negative_policy='raise')
+    fresh.solve(verbose=False)
+    for name in ('A', 'B'):
+        assert used.species[name].concentration.tobytes() == fresh.species[name].concentration.tobytes()
+    for field in FLUX_FIELDS:
+        assert getattr(used.boundary_flux('A'), field).tobytes() == getattr(fresh.boundary_flux('A'), field).tobytes()
