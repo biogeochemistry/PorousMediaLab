@@ -675,12 +675,12 @@ class _Tangents:
         return [(i, nodes[i][1][0], 1, ()) for i in reachable
                 if nodes[i][0] == 'relu' and not self._nonneg(nodes[i][1][0])]
 
-    def _crossing_plan(self, outputs, rates, one_list):
+    def _crossing_plan(self, outputs, rates, two_lists):
         """Return the original and expanded lists when they differ."""
         first = self.crossing_rates(outputs, rates)
         nodes = self.graph.nodes
         reachable = _reachable(nodes, outputs)
-        if (first and not one_list) or not any(nodes[i][0] == 'where' for i in reachable):
+        if (first and not two_lists) or not any(nodes[i][0] == 'where' for i in reachable):
             return (first,)
         automatic = self._automatic_clamps(reachable)
         legacy = self.crossing_rates(outputs, rates, automatic=()) if automatic else first
@@ -1632,9 +1632,9 @@ def _lower_rates(graph, bindings, assigned, plan, rates, non_negative_rates):
     return rate_ids
 
 
-def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, closed, one_list):
+def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, closed, two_lists):
     tangents = _Tangents(graph, closed)
-    plan = tangents._crossing_plan(outputs, rate_ids, one_list) if _CROSSING_CONTROL else ()
+    plan = tangents._crossing_plan(outputs, rate_ids, two_lists) if _CROSSING_CONTROL else ()
     arguments = [clamp[1] for clamps in plan for clamp in clamps]
     # Share the Jacobian's derivative operations and kink decisions. Casting
     # a seed early can change integer arithmetic before the binary64 store.
@@ -1699,7 +1699,7 @@ def _bind_reaction_inputs(graph, bindings, keys, implicit_ph, raw, plan, functio
 
 
 def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative,
-              implicit_ph=None, zero_floor=(), closed=(), one_list=False):
+              implicit_ph=None, zero_floor=(), closed=(), two_lists=False):
     effective_zero = frozenset(zero_floor) - frozenset(allow_negative) if zero_floor else ()
     plan = _argument_floor.plan(species, keys, functions, rates, dcdt, effective_zero)
     graph = _Graph()
@@ -1712,7 +1712,7 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
         for name in species)
     jacobian, rate_jac, crossings, lists = _crossing_jacobians(
         graph, seeds, outputs, rate_ids, ph_root, raw,
-        {i for i, name in enumerate(species) if name in closed}, one_list)
+        {i for i, name in enumerate(species) if name in closed}, two_lists)
     return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs,
                       MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac), crossings,
                       _curved_rows(graph.nodes, crossings), lists)
@@ -1720,14 +1720,15 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
 
 def compile_reactions(species, functions, constants, rates, dcdt, *, N,
                       non_negative_rates=True, allow_negative=(), implicit_ph=None, zero_floor=(), closed=(),
-                      one_list=False):
+                      two_lists=False):
     """Compile the model structure. Constant values are checked at integration time.
 
     Rates have no slope in the ``closed`` species where these are exactly 0.
-    With ``one_list``, the crossing check can evaluate a list with both automatic and hand-written clamps.
+    With ``two_lists`` (monolithic coupling), the program can have two crossing lists:
+    first the list that ROS3 uses, then a wider one with automatic and hand-written clamps.
     """
     desolver._validate_dcdt_species(species, dcdt)
     keys = tuple(sorted(constants))
     ir = _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative, implicit_ph, zero_floor,
-                   closed, one_list)
+                   closed, two_lists)
     return ReactionProgram(ir, keys, N, *_compile_kernels(ir, keys))

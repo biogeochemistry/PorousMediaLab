@@ -397,7 +397,7 @@ def test_retry_uses_the_original_feeds_after_tangent_projection(backend):
     rates = dict(P='A - K', O='K - B', Q='q * where(M < T, 2 * (T - M), 0)')
     rhs = dict(A='-0.3', B='-0.3', C='-0.18', M='1.5e-15', S='-P + 2 * O - Q')
     program = reaction_ir.compile_reactions(
-        species, {}, constants, rates, rhs, N=1, non_negative_rates=True, one_list=True, zero_floor=('M',))
+        species, {}, constants, rates, rhs, N=1, non_negative_rates=True, two_lists=True, zero_floor=('M',))
     y = np.array([[0.6], [0.6], [0.55], [-1e-8], [1.0]])
     delta = np.array([[-0.3], [-0.3], [-0.15], [1.5e-15], [0.0]])
     atol = np.full(len(species), 1e-6)
