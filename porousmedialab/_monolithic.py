@@ -46,6 +46,7 @@ _FAILURE_REASONS = {
     3: 'nonfinite',
     4: 'singular',
     5: 'ph_root',
+    6: 'cycle',
 }
 
 _DIRICHLET = desolver.BoundaryConditionType.DIRICHLET
@@ -77,6 +78,10 @@ class MonolithicSolverStats:
     failed_attempts: int = 0
     failed_accepted_steps: int = 0
     unresolved_crossings: int = 0
+    discarded_solves: int = 0
+    discarded_attempts: int = 0
+    discarded_accepted_steps: int = 0
+    unresolved_cycles: int = 0
 
 
 def merge_monolithic_stats(previous, step):
@@ -105,6 +110,19 @@ def merge_monolithic_stats(previous, step):
         failed_attempts=previous.failed_attempts + step.failed_attempts,
         failed_accepted_steps=previous.failed_accepted_steps + step.failed_accepted_steps,
         unresolved_crossings=previous.unresolved_crossings + step.unresolved_crossings,
+        discarded_solves=previous.discarded_solves + step.discarded_solves,
+        discarded_attempts=previous.discarded_attempts + step.discarded_attempts,
+        discarded_accepted_steps=previous.discarded_accepted_steps + step.discarded_accepted_steps,
+        unresolved_cycles=previous.unresolved_cycles + step.unresolved_cycles,
+    )
+
+
+def discard_solves(work):
+    """Move a solve and any preceding failed passes into discarded work."""
+    return replace(
+        work, discarded_solves=work.failed_solves + 1,
+        discarded_attempts=work.attempts, discarded_accepted_steps=work.accepted_steps,
+        failed_solves=0, failed_attempts=0, failed_accepted_steps=0, unresolved_crossings=0,
     )
 
 
@@ -461,7 +479,7 @@ def build_reservoir(model, tr):
     )
 
 
-def reservoir_floor(model, tr, Y0, res, policies, ntols):
+def reservoir_floor(model, tr, Y0, res, policies, ntols, atol):
     """In-step and commit positivity floors for reservoir unknowns z (Spec 5.3)."""
     if res.m == 0:
         dummy = np.full(1, -np.inf, dtype=np.float64)
@@ -471,7 +489,7 @@ def reservoir_floor(model, tr, Y0, res, policies, ntols):
     for k, s in enumerate(res.res_idx):
         name = tr.names[s]
         pol = policies.get(name, 'clip')
-        atol_s = float(model._atol_of(name))
+        atol_s = float(atol[s])
         c_eq = float(Y0[s, 0])
         if pol == 'raise':
             cfl = min(-min(float(ntols[s]), atol_s), min(0.0, c_eq))
@@ -509,16 +527,17 @@ def clip_floor(atol, rows, raised=()):
     return floor
 
 
-def positivity_floor(model, tr, Y0, policies):
+def positivity_floor(model, tr, Y0, policies, *, rtol=None, atol=None):
     """Per-species in-step and commit positivity floors fixed from opening state (Spec 4.4)."""
     floor = np.full(tr.S_tot, -np.inf, dtype=np.float64)
     commit_floor = np.full(tr.S_tot, -np.inf, dtype=np.float64)
     ntols = np.zeros(tr.S_tot, dtype=np.float64)
+    atol = model._reaction_atol() if atol is None else atol
     for idx, name in enumerate(tr.names):
         if idx == tr.ph_row or policies.get(name) != 'raise':
             continue
-        atol_s = float(model._atol_of(name))
-        ntol = float(model._negative_tolerance(Y0[idx], None, atol_s))
+        atol_s = float(atol[idx])
+        ntol = float(model._negative_tolerance(Y0[idx], None, atol_s, rtol=rtol))
         ntols[idx] = ntol
         active = ~tr.pinned[idx]
         y_min = float(Y0[idx, active].min()) if np.any(active) else 0.0
@@ -859,7 +878,7 @@ class CompiledWorkspace:
         self.nonlocal_out = np.zeros(S_tot, dtype=np.float64)
         self.rxn_amounts = np.zeros(S_tot, dtype=np.float64)
         self.rate_amounts = np.zeros(n_rates, dtype=np.float64)
-        self.counters = np.zeros(14, dtype=np.int64)
+        self.counters = np.zeros(17, dtype=np.int64)
         self.step_info = np.zeros(4, dtype=np.float64)
         self._res_cap = -1
         self.ensure_reservoir(0)
@@ -908,14 +927,15 @@ class MonolithicResult:
     stats: MonolithicSolverStats
     dz_accum: np.ndarray | None = None
     unresolved_crossings: int = 0
+    cycle_turns: int = 0
 
 
-def _failed_work(c, wall_time, backend):
+def _failed_work(c, wall_time, backend, recompiles=0):
     """Work of a solve that ended with an error. The step sizes stay empty, because none of its steps counts."""
     return MonolithicSolverStats(
         accepted_steps=int(c[0]), rejected_steps=int(c[1]), positivity_rejected=int(c[2]), attempts=int(c[3]),
         rhs_evals=int(c[4]), jac_evals=int(c[5]), lu_factorizations=int(c[6]), linear_solves=int(c[7]),
-        ph_root_failures=int(c[8]), wall_time=wall_time, backend=backend)
+        ph_root_failures=int(c[8]), wall_time=wall_time, backend=backend, recompiles=recompiles)
 
 
 def _raise_solver_error(err_cls, reason, time_val, step_size, *, species=None, node=None, work=None):
@@ -928,13 +948,20 @@ def _raise_solver_error(err_cls, reason, time_val, step_size, *, species=None, n
     raise error
 
 
+def _time_row(names):
+    return names.index('TIME') if 'TIME' in names else -1
+
+
 def integrate_compiled(run, ws, plan, tr, res, Y0, dt, t0, max_step, P_T, PG_T,
                        rate_theta, rtol, atol, floor, res_floor, max_attempts,
-                       recompiles, err_cls, crossing_limit=_monolithic_checks.CROSSING_LIMIT):
+                       recompiles, err_cls, crossing_limit=_monolithic_checks.CROSSING_LIMIT, *, cycle_limit=-1):
     """Run the compiled Rodas3 monolithic driver over [t0, t0 + dt]."""
     ws.ensure_reservoir(res.m)
     ws.zero_outputs()
     ws.counters[12] = crossing_limit
+    # The driver reads these inputs before clearing the output counters.
+    ws.counters[14] = cycle_limit
+    ws.counters[16] = _time_row(tr.names)
     Y_ns = np.array(Y0.T, dtype=np.float64, order='C')  # the driver overwrites it
     ms = math.inf if max_step is None else float(max_step)
     t_wall0 = time.perf_counter()
@@ -966,7 +993,7 @@ def integrate_compiled(run, ws, plan, tr, res, Y0, dt, t0, max_step, P_T, PG_T,
         node_idx = vn if sp_name is not None and vn >= 0 else None
         _raise_solver_error(
             err_cls, _FAILURE_REASONS[code], ws.step_info[2], ws.step_info[3],
-            species=sp_name, node=node_idx, work=_failed_work(ws.counters, wall, 'compiled'))
+            species=sp_name, node=node_idx, work=_failed_work(ws.counters, wall, 'compiled', recompiles))
     c = ws.counters
     stats = MonolithicSolverStats(
         accepted_steps=int(c[0]),
@@ -998,7 +1025,7 @@ def integrate_compiled(run, ws, plan, tr, res, Y0, dt, t0, max_step, P_T, PG_T,
         rate_amounts=ws.rate_amounts.copy(),
         stats=stats,
         dz_accum=ws.dz_accum[:res.m].copy() if res.m > 0 else None,
-        unresolved_crossings=int(c[13]),
+        unresolved_crossings=int(c[13]), cycle_turns=int(c[15]),
     )
 
 
@@ -1248,13 +1275,15 @@ def _numpy_stages(tr, res, solver, program, constants, nodes, h, Y, F0, stats_c)
 
 
 def _numpy_initial_step(tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls,
-                        band, watch):
+                        band, watch, cycle_limit):
     c[4] += 1
     c[5] += 1
     F0, Fc0, J_chem, ok, ph_fail, Y_tan = _numpy_eval_jac(tr, res, program, constants, nodes, Y, band, watch)
     if not ok:
         c[8] += int(ph_fail)
         _raise_solver_error(err_cls, 'ph_root' if ph_fail else 'nonfinite', t0, dt)
+    if watch is not None and cycle_limit >= 0:
+        watch.start_turns(_time_row(tr.names), rtol, atol)
     active_mask = ~res.pinned_eff
     scale0 = atol[:, None] + rtol * np.abs(Y)
     d1 = float(np.max(np.abs(F0[active_mask]) / scale0[active_mask], initial=0.0))
@@ -1287,13 +1316,18 @@ def _numpy_check_limits(step, is_final, t0, t, dt, attempts, max_attempts, err_c
         _raise_solver_error(err_cls, 'underflow', t0 + t, step, species=sp_name, node=node_idx)
 
 
-def _numpy_refresh_jac(tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls, band, watch):
+def _numpy_refresh_jac(tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls, band, watch,
+                       cycle_limit):
     c[4] += 1
     c[5] += 1
     F0, Fc0, J_chem, ok, ph_fail, Y_tan = _numpy_eval_jac(tr, res, program, constants, nodes, Y, band, watch)
     if not ok:
         c[8] += int(ph_fail)
         _raise_solver_error(err_cls, 'ph_root' if ph_fail else 'nonfinite', t0 + t, step)
+    if watch is not None and cycle_limit >= 0:
+        c[10] = watch.count_turns(Y)
+        if 0 < cycle_limit < c[10]:
+            _raise_solver_error(err_cls, 'cycle', t0 + t, step)
     return F0, Fc0, J_chem, Y_tan
 
 
@@ -1477,7 +1511,7 @@ def _numpy_eval_attempt(tr, res, solver, program, constants, nodes, step, Y, F0,
 
 
 def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
-                dt, t0, ms, rtol, atol, floor, res_floor, max_attempts, err_cls, crossing_limit):
+                dt, t0, ms, rtol, atol, floor, res_floor, max_attempts, err_cls, crossing_limit, cycle_limit):
     clip = None if len(floor) == tr.S_tot else floor[tr.S_tot:]
     floor = floor[:tr.S_tot]
     # Steps below round-off of the model time would not advance TIME.
@@ -1491,7 +1525,7 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
         watch = _monolithic_checks.Watch(program, res)
     crossed = 0
     F0, Fc0, J_chem, h, Y_tan = _numpy_initial_step(
-        tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls, band, watch)
+        tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls, band, watch, cycle_limit)
     t, min_step, max_step_taken = 0.0, math.inf, 0.0
     fresh_jac = prev_rejected = False
     consec_nonfinite = 0
@@ -1502,7 +1536,7 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
         _numpy_check_limits(step, is_final, t0, t, dt, c[3], max_attempts, err_cls, last_viol, any_step)
         if fresh_jac:
             F0, Fc0, J_chem, Y_tan = _numpy_refresh_jac(
-                tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls, band, watch)
+                tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls, band, watch, cycle_limit)
             fresh_jac = False
         stage_out, stage_rc, Ynew, err = _numpy_eval_attempt(
             tr, res, solver, program, constants, nodes, step, Y, F0, J_chem,
@@ -1572,7 +1606,7 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
 
 def integrate_numpy(tr, res, program, constants, rate_theta, Y0, dt, t0, max_step,
                     rtol, atol, floor, res_floor, max_attempts, err_cls, *, backend='numpy', solver=None,
-                    crossing_limit=_monolithic_checks.CROSSING_LIMIT):
+                    crossing_limit=_monolithic_checks.CROSSING_LIMIT, cycle_limit=-1):
     """Run the pure-NumPy/SciPy LAPACK banded Rodas3 monolithic solver over [t0, t0 + dt]."""
     t_wall0 = time.perf_counter()
     if solver is None:
@@ -1588,13 +1622,13 @@ def integrate_numpy(tr, res, program, constants, rate_theta, Y0, dt, t0, max_ste
         np.zeros(rate_theta.shape[0], dtype=np.float64),
         dz_accum[:res.m],
     )
-    c = [0] * 10
+    c = [0] * 11
     ms = math.inf if max_step is None else float(max_step)
     with np.errstate(all='ignore'):
         try:
             Y, min_step, max_step_taken = _numpy_loop(
                 tr, res, solver, program, constants, rate_theta, Y0.copy(), buffers, c,
-                dt, t0, ms, rtol, atol, floor, res_floor, max_attempts, err_cls, crossing_limit)
+                dt, t0, ms, rtol, atol, floor, res_floor, max_attempts, err_cls, crossing_limit, cycle_limit)
         except err_cls as error:
             error._work = _failed_work(c, time.perf_counter() - t_wall0, backend)
             raise
@@ -1610,5 +1644,5 @@ def integrate_numpy(tr, res, program, constants, rate_theta, Y0, dt, t0, max_ste
         bot_adv=buffers[3], nonlocal_out=buffers[4], rxn_amounts=buffers[5],
         rate_amounts=buffers[6], stats=stats,
         dz_accum=dz_accum[:res.m].copy() if res.m > 0 else None,
-        unresolved_crossings=c[9],
+        unresolved_crossings=c[9], cycle_turns=c[10],
     )
