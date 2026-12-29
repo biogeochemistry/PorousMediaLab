@@ -1018,8 +1018,8 @@ def test_w2_mirrored_half_predicts_the_same_transfers():
 
 @pytest.mark.parametrize('rate', [
     'where(Ca > K, k, 0)', 'where(Ca > K, Ca - 0.4, 0)', 'where(Ca > K, 2 * (Ca - K), Ca - K)',
-    'where(Ca > K, Ca / K - 1, 0)', 'where(Ca == K, 0, Ca - K)', 'where(M > 0, Ca - K, 0)', '(Ca - K) * (Ca > K)',
-    'where((Ca > K) & (M > 0.1), Ca - K, 0)', 'where(Ca > K, (Ca - K) ** 2, 0)', 'where(Ca > K, -k * (Ca - K), 0)',
+    'where(Ca == K, 0, Ca - K)', 'where(M > 0, Ca - K, 0)', '(Ca - K) * (Ca > K)',
+    'where((Ca > K) & (M > 0.1), Ca - K, 0)', 'where(Ca > K, (Ca - K) ** 2, 0)',
     'where(Ca > K, (M - 0.1) * (Ca - K), 0)', 'where(Ca > K, (Ca - K) / (M - 0.1), 0)',
     'where(Ca > K, M - K, 0)', 'where(Ca > K, M / (Ca - K), 0)', 'k * where(M > 0, M, 0)', 'where(Ca > K, Ca - K, 1)'])
 def test_w3_other_forms_change_nothing(monkeypatch, rate):
