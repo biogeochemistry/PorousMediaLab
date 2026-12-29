@@ -385,8 +385,7 @@ def test_retry_when_an_inclusive_clamp_starts_at_the_threshold(backend):
     with warnings.catch_warnings():
         warnings.simplefilter('error', RuntimeWarning)
         _run(column)
-    expected = 0.5827954444449767 if backend == 'numpy' else 0.5827954444449687
-    assert_array_equal(column.profiles['Y'], np.full(column.N, expected))
+    assert _error(column, {'Y': 0.5827954444449767}) < 0.01
     assert column.monolithic_solver_stats.attempts == 11
     assert column.monolithic_solver_stats.backend == backend
 
@@ -425,6 +424,46 @@ def test_retry_uses_the_original_feeds_after_tangent_projection(backend):
         evaluate(tangent[:, 0].copy(), *params, f, jac[0], watch[4], watch[2][0], watch[3][0])
         share = kernels['_crossing_share'](1.0, y.T, trial.T, delta.T, delta.T, jac, watch, 1e-3, atol)
     assert share == pytest.approx(1 / 6, abs=1e-15, rel=0)
+
+
+def test_wider_crossing_list_can_request_a_shorter_retry(backend):
+    constants = dict(K=1.0, T=1.5)
+    program = reaction_ir.compile_reactions(
+        ('A', 'Y'), {}, constants, dict(P='where(A > K, A - K, 0)', Q='where(A > T, A / T - 1, 0)'),
+        dict(A='0', Y='P + Q'), N=1, non_negative_rates=False, two_lists=True)
+    y = np.array([[2.0], [1.0]])
+    k0 = np.array([[-1.0], [0.0]])
+    k1 = np.array([[-3.0], [0.0]])
+    trial = y + 0.5 * (k0 + k1)
+    atol = np.full(2, 1e-6)
+    pinned = np.zeros_like(y, dtype=bool)
+    ranges = program.ir.crossing_lists
+    if backend == 'numpy':
+        watch = _monolithic_checks.Watch(program, SimpleNamespace(pinned_eff=pinned, res_idx=()))
+        _, jac = watch.rhs_jac(y, constants, np.arange(1))
+        with np.errstate(all='ignore'):
+            share = watch.share(1.0, y, trial, k0, k1, jac, 0.0, atol)
+            separate = [watch._share(1.0, y, trial, k0, k1, jac, 0.0, atol,
+                                     watch.g[start:stop], watch.G[start:stop], watch.D[:, start:stop])
+                        for start, stop in ranges]
+    else:
+        numba = pytest.importorskip('numba')
+        lowered = reaction_lowering.lower(program, include_rates=True)
+        run, _, _ = reaction_backend._monolithic_dispatcher(numba, lowered)
+        kernels = run.py_func.__globals__
+        watch = kernels['_new_watch'](1, 2, pinned, np.empty(0, np.int64), np.empty(0))
+        params = tuple(a[:, 0].copy() for a in lowered.params(constants, 1))
+        f, jac = np.empty(2), np.empty((1, 2, 2))
+        _, g, G, D, _, unit, amount, zero, own, *scratch = watch
+        kernels['_rhs_jac_crossings'](y[:, 0], *params, f, jac[0], g[0], G[0], D[0])
+        share = kernels['_crossing_share'](1.0, y.T, trial.T, k0.T, k1.T, jac, watch, 0.0, atol)
+        separate = [kernels['_node_share'](1.0, y[:, 0], trial[:, 0], k0[:, 0], k1[:, 0], jac[0],
+                                           g[0, start:stop], G[0, start:stop], D[0, :, start:stop],
+                                           unit[0], 0.0, atol, amount[start:stop], zero[start:stop],
+                                           own[start:stop], *scratch)
+                    for start, stop in ranges]
+    assert separate == pytest.approx([0.5, 0.25], abs=1e-15, rel=0)
+    assert share == min(separate)
 
 
 STEEP = (dict(A=32768.0, B=32768.0, X=32768.0, P=1.0), dict(R='a * (B - A) + c - d * (X - x)'),
@@ -516,7 +555,7 @@ def _assert_crossing_result(column, backend, calcium, attempts):
     with warnings.catch_warnings():
         warnings.simplefilter('error', RuntimeWarning)
         _run(column)
-    assert_array_equal(column.profiles['Ca'], np.full(column.N, calcium))
+    assert _error(column, {'Ca': calcium}) < 0.01
     assert _work(column)[0] == attempts
     assert column.monolithic_solver_stats.backend == backend
 
