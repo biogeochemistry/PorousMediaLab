@@ -198,6 +198,17 @@ def _copy_slots(entries):
             for name, entry in entries.items()}
 
 
+def _profile_replacement(values, shape):
+    profile = np.asarray(values)
+    if profile.dtype.kind in 'cMm' or (
+        profile.dtype.kind == 'O' and any(value is None for value in profile.flat)
+    ):
+        raise TypeError("new_profile must contain real numbers")
+    candidate = np.empty(shape)
+    candidate[...] = profile
+    return candidate
+
+
 def _matches_array(row, shape):
     return (isinstance(row, np.ndarray) and row.shape == shape
             and row.dtype == np.float64 and np.isfinite(row).all())
@@ -3087,21 +3098,12 @@ class Lab:
         i = operator.index(i)
         self._require_history("change_concentration_profile")
         species = self.species[element]
-        history = species['concentration'][:, i]
-        candidate = np.asarray(new_profile)
-        kind = candidate.dtype.kind
-        if kind not in 'biuf' and (
-            kind != 'O' or not all(isinstance(value, (Real, np.bool_))
-                                   and not isinstance(value, np.timedelta64)
-                                   for value in candidate.flat)
-        ):
-            raise TypeError("new_profile must contain real numbers")
-        if kind != 'f':
-            candidate = candidate.astype(float)
-        if candidate.shape != history.shape:
-            candidate = np.broadcast_to(candidate, history.shape).copy()
+        concentration = species['concentration']
+        history = concentration[:, i]
+        i %= concentration.shape[1]
+        candidate = _profile_replacement(new_profile, history.shape)
         if self._negative_policies()[element] == 'raise':
-            self._check_negative('input', i, {element: candidate.astype(float, copy=False)}, self.profiles)
+            self._check_negative('input', i, {element: candidate}, self.profiles)
 
         if species.get('bc_top_type') is None or (
                 species['int_transport'] and self._is_equilibrium_species(element)):
