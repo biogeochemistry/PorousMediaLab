@@ -2538,6 +2538,7 @@ class Column(ColumnPlottingMixin, Lab):
         try:
             check_result(trial)
         except NegativeConcentrationError:
+            # A completed solve rejected at its endpoint did not stop at the attempt limit.
             return None, _monolithic.discard_solves(trial.stats), False
         unsettled = (trial.cycle_turns > _monolithic_checks.CYCLE_TURNS
                      and trial.stats.accepted_steps * factor > 1.0)
@@ -2551,7 +2552,7 @@ class Column(ColumnPlottingMixin, Lab):
                 lambda checked, limit: advance(checked, limit, -1), passes)
             check_result(out)
         except (MonolithicSolverError, NegativeConcentrationError) as error:
-            text = error.args[0] + '. The repeats with smaller tolerances did not finish either.'
+            text = error.args[0].removesuffix('.') + '. The repeats with smaller tolerances did not finish either.'
             if getattr(error, 'reason', None) == 'attempt_limit':
                 text += ' Increase ode_max_substeps, for example tenfold.'
             error.args = (text,)

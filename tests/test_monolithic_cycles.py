@@ -2,6 +2,7 @@
 from dataclasses import replace
 from itertools import product
 import pickle
+import sys
 from types import SimpleNamespace
 import warnings
 
@@ -11,7 +12,7 @@ import pytest
 from scipy.integrate import solve_ivp
 
 from porousmedialab import Column, Fixed, MonolithicSolverError, MonolithicSolverStats, NoFlux, Recorder, Reservoir
-from porousmedialab import _monolithic, _monolithic_checks
+from porousmedialab import _monolithic, _monolithic_checks, reaction_backend
 from porousmedialab.lab import NegativeConcentrationError
 
 
@@ -235,10 +236,11 @@ def _turn_counter(backend, opening, gradient, time_row):
             return watch.count_turns(y[:, None])
         return count
 
-    from numba import njit
-    source = _monolithic_checks._CROSSING_SOURCE.split('@jit\ndef _path')[0]
-    scope = {'jit': njit, 'np': np, '_CARRIES': _monolithic_checks._CARRIES}
-    exec(source, scope)
+    model = _mineral(backend)
+    program, _ = model._monolithic_program(model._negative_policies())
+    lowering = reaction_backend._monolithic_lowering(model, program)
+    run, _, _ = reaction_backend._monolithic_dispatcher(pytest.importorskip('numba'), lowering, clipped=True)
+    count_turns = sys.modules[run.__module__]._count_turns
     side = np.array([[opening > 0.]])
     near = np.zeros_like(side)
     turns = np.zeros(side.shape, dtype=np.int64)
@@ -248,8 +250,7 @@ def _turn_counter(backend, opening, gradient, time_row):
 
     def count(g, y):
         nonlocal most
-        most = max(most, scope['_count_turns'](y[None, :], np.array([[g]]), G, side, near, turns,
-                                              time_row, 1e-3, atol))
+        most = max(most, count_turns(y[None, :], np.array([[g]]), G, side, near, turns, time_row, 1e-3, atol))
         return most
     return count
 
@@ -287,14 +288,12 @@ def _quiet_case(backend, kind):
     else:
         c.constants['omega'] = 12*np.pi
         c.rates['L'] = 'where(sin(omega*TIME) > 0, sin(omega*TIME), 0)'
-        if kind == 'small factor':
-            c.rates['L'] = 'F * ' + c.rates['L']
         c.rates['R'] = '0.1 * C * O / (O + 0.1)'
         c.dcdt.update(O='L - R', C='0.2 * L - 0.1 * R')
     return c
 
 
-@pytest.mark.parametrize('kind', ['light', 'small factor', 'oscillator'])
+@pytest.mark.parametrize('kind', ['light', 'oscillator'])
 def test_resolved_switches_keep_same_bits(backend, kind, monkeypatch):
     active = _quiet_case(backend, kind)
     s = active.step(1.).monolithic_solver_stats
@@ -305,6 +304,41 @@ def test_resolved_switches_keep_same_bits(backend, kind, monkeypatch):
     assert s.attempts == base.attempts
     for name in active.profiles:
         assert_array_equal(active.profiles[name].view('uint64'), disabled.profiles[name].view('uint64'))
+
+
+@pytest.mark.parametrize('above', [False, True])
+def test_carrier_requires_more_than_four_distances(backend, above):
+    distance = 2.**-13
+    slope = 1024.
+    size = 4. * distance / slope
+    y = np.array([np.nextafter(size, np.inf) if above else size])
+    count = _turn_counter(backend, -distance, [slope], -1)
+    values = [count(distance * (-1)**j, y) for j in range(11)]
+    assert values == (list(range(11)) if above else [0] * 11)
+
+
+def test_tiny_carrier_with_repeated_switches(backend):
+    model = _column(backend, n=11)
+    model.add_species('O', theta=1., D=.01, init_conc=1., top=Fixed(1.), bottom=NoFlux())
+    model.add_species('F', theta=1., init_conc=1e-12, mobile=False)
+    model.constants.update(w=12*np.pi, a=3., kx=50.)
+    model.rates['X'] = 'kx * F * where(O > 1, O - 1, 0)'
+    model.dcdt.update(O='a * sin(w * TIME) - (O - 1) - X', F='-X')
+    s = model.step(1.).monolithic_solver_stats
+    assert (s.discarded_solves, s.unresolved_cycles) == (0, 0)
+
+
+def test_elapsed_time_does_not_contribute_to_cycle_distance(backend):
+    model = _column(backend, n=3, start=365., max_step=.02)
+    model.add_species('X', theta=1., init_conc=.05, mobile=False)
+    model.add_species('O', theta=1., init_conc=1., mobile=False)
+    model.constants.update(epoch=365.-.05, start=365., w=12*np.pi)
+    g = 'TIME - epoch - X'
+    model.rates['P'] = f'where({g} > 0, {g}, 0)'
+    model.dcdt.update(X='1 + 0.05 * w * cos(w * (TIME - start))', O='P')
+    s = model.step(1.).monolithic_solver_stats
+    assert model.profiles['O'][0] > 1.
+    assert (s.discarded_solves, s.unresolved_cycles) == (0, 0)
 
 
 @pytest.mark.parametrize('rtol,count', [(1e-3, 4), (1e-5, 3), (1e-9, 1), (np.nextafter(1e-9, 0.), 0)])
@@ -334,6 +368,86 @@ def test_level_floors_and_explicit_negative_tolerance():
     assert_array_equal(ntols, 0.)
     assert_array_equal(floor, -np.inf)
     assert_array_equal(commit, 0.)
+
+
+def test_repeat_dispatches_scaled_floors(backend, monkeypatch):
+    model = _mineral(backend)
+    model.add_species('R', theta=1., D=.01, init_conc=1., top=Reservoir(1., conc=1.), bottom=NoFlux(), atol=2e-6)
+    model.add_species('C', theta=1., init_conc=1., mobile=False, negative_policy='clip', atol=1e-5)
+    model.dcdt['C'] = 's'
+    atol = model._reaction_atol()
+    rtol = model.rtol
+    calls = []
+
+    def observe(rtol, atol, floor, res_floor):
+        calls.append((rtol, atol.copy(), floor.copy(), res_floor.copy()))
+
+    if backend == 'numpy':
+        original = _monolithic.integrate_numpy
+
+        def run(tr, res, prog, consts, theta, initial, width, time, max_step, rtol, atol, floor, res_floor,
+                *args, **kwargs):
+            observe(rtol, atol, floor, res_floor)
+            return original(tr, res, prog, consts, theta, initial, width, time, max_step, rtol, atol, floor,
+                            res_floor, *args, **kwargs)
+
+        monkeypatch.setattr(_monolithic, 'integrate_numpy', run)
+    else:
+        original = model._monolithic_run_compiled
+
+        def run(tr, res, prog, consts, theta, initial, width, time, rtol, atol, floor, res_floor, *args):
+            observe(rtol, atol, floor, res_floor)
+            return original(tr, res, prog, consts, theta, initial, width, time, rtol, atol, floor, res_floor, *args)
+
+        monkeypatch.setattr(model, '_monolithic_run_compiled', run)
+
+    report = model.step(1.)
+    assert report.monolithic_solver_stats.discarded_solves > 0
+    opened, repeated = calls[:2]
+    for factor, (level_rtol, level_atol, floor, res_floor) in zip((1., .01), (opened, repeated)):
+        assert level_rtol == rtol * factor
+        assert_array_equal(level_atol, atol * factor)
+        assert_array_equal(floor, [
+            -10. * level_atol[0], -10. * level_atol[1], -10. * level_atol[2], -np.inf,
+            np.nan, np.nan, -np.inf, -level_atol[3],
+        ])
+        assert_array_equal(res_floor, [-level_atol[2]])
+
+
+def _zero_negative_tolerance_column(backend, opening, **kw):
+    model = _mineral(backend, negative_tol=0., **kw)
+    model.add_species('X', theta=1., init_conc=opening, mobile=False)
+    model.constants['sink'] = 1e-12
+    model.dcdt['X'] = '-sink * TIME**3'
+    return model
+
+
+def test_rejected_endpoint_does_not_contribute_step_sizes(backend, monkeypatch):
+    opening = 2.5028e-13
+    model = _zero_negative_tolerance_column(backend, opening)
+    solves = _record_stats(model, monkeypatch)
+    s = model.step(1.).monolithic_solver_stats
+    completed = [work for _, reason, work in solves if reason == 'ok']
+    assert len(completed) > 1
+    assert s.discarded_solves == len(solves) - 1
+    kept = _zero_negative_tolerance_column(backend, opening, rtol=model.rtol * 1e-8, atol=model.atol * 1e-8)
+    ref = kept.step(1.).monolithic_solver_stats
+    for name, profile in model.profiles.items():
+        assert_array_equal(profile.view('uint64'), kept.profiles[name].view('uint64'))
+    assert s.attempts - s.discarded_attempts == ref.attempts
+    assert s.accepted_steps - s.discarded_accepted_steps == ref.accepted_steps
+    assert (s.min_step, s.max_step_taken) == (ref.min_step, ref.max_step_taken)
+    assert model.monolithic_solver_stats == s
+
+
+def test_repeats_keep_user_tolerances_after_negative_error(backend):
+    model = _zero_negative_tolerance_column(backend, 0., rtol=8e-4, atol=2e-6)
+    model.species['M']['atol'] = 1e-5
+    with pytest.raises(NegativeConcentrationError, match=r"signed variable\. The repeats with smaller tolerances did not finish either\.$"):
+        model.step(1.)
+    assert (model.rtol, model.atol, model.negative_tol) == (8e-4, 2e-6, 0.)
+    assert_array_equal(model._reaction_atol(), [2e-6, 1e-5, 2e-6])
+    assert model.monolithic_solver_stats is None
 
 
 def _fake_result(attempts=4, accepted_steps=3, turns=0):
@@ -395,7 +509,7 @@ def test_repeat_progression_and_last_resort_warning(reason):
         if out is rejected:
             raise NegativeConcentrationError('negative after the final check')
 
-    factors = (.01, .0001) if reason == 'attempt_limit' else (.01, .0001)
+    factors = (.01, .0001)
     result, failed, _, capped = model._monolithic_solve_step(original, passes, factors, level, check_result)
     s = result.stats
     if reason == 'attempt_limit':
