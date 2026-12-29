@@ -2692,14 +2692,25 @@ class Lab:
         if self.__dict__.get('_growth_checked'):
             return
         self._growth_checked = True
-        explicit = self.ode_method in ('rk4', 'butcher5')  # they read the plain value
-        species = self.species.keys() - self._allow_negative_species() if explicit else self._zero_floor_species()
-        grown = [name for name in _argument_floor.grown_from_itself(
-            species, self.functions, self.rates, self._merged_dcdt()) if self._starts_absent(name)]
+        grown = self._zero_start_growth_species()
         if grown:
-            warnings.warn(f"These species start at 0 and only grow from themselves, so they stay at 0: {grown}. Set a "
-                          "small init_conc, for example 1e-6, for a species that should grow.", UserWarning,
+            warnings.warn(f"These species start at 0 and only grow from themselves, so their reactions keep them at 0: "
+                          f"{grown}. Set a small init_conc, for example 1e-6, for a species that should grow.", UserWarning,
                           stacklevel=_reaction_warning_stacklevel())
+
+    def _zero_start_growth_species(self):
+        explicit = self.ode_method in ('rk4', 'butcher5')  # they read the plain value
+        allowed = self._allow_negative_species()
+        signed = allowed | (self.species.keys() & {'pH'})
+        signed.update(name for name, entry in self.species.items() if np.any(entry['concentration'][:, 0] < 0))
+        species = self.species.keys() - allowed if explicit else self._zero_floor_species()
+        constants = {name: value for name, value in self.constants.items() if name not in self.species}
+        # A diagnostic such as HS is a share of its total.
+        signed |= {name for name, entry in self.__dict__.get('diagnostics', {}).items() if entry.get('total') in signed}
+        return [name for name in _argument_floor.grown_from_itself(
+            species, self.functions, self.rates, self._merged_dcdt(), constants=constants,
+            clamped=self.non_negative_rates, signed=signed)
+            if self._starts_absent(name)]
 
     def _starts_absent(self, name):
         """Return whether a species starts at 0 and neither a boundary nor an equilibrium supplies it."""
