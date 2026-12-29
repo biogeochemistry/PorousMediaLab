@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `change_concentration_profile()` now works in a `Batch` and broadcasts a scalar to every cell.
 - Profile replacement checks the species, time index, shape, and numeric type before applying the change.
 - Changing a mobile column species to an integer profile preserves fractional boundary concentrations.
+- Negative time indices in profile replacement now account for fixed-boundary exchange in column fluxes and mass balance.
 - `reset()` clears a scheduled boundary end value left over from a failed step.
 - Fixed-step run-out warnings name the species with the largest fall even with a tiny explicit negative tolerance.
 

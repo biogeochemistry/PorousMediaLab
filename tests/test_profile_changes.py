@@ -1,5 +1,7 @@
 """Profile replacements in history-mode batches and columns."""
 
+from decimal import Decimal
+
 import numpy as np
 from numpy.testing import assert_array_equal
 import pytest
@@ -16,7 +18,7 @@ def _model(kind):
         if kind == 'immobile':
             model.add_species('A', theta=1.0, init_conc=1.0, mobile=False)
         else:
-            model.add_species('A', theta=1.0, D=0.05, init_conc=1.0)
+            model.add_species('A', theta=1.0, D=0.05, init_conc=1.0, top=Fixed(0.5))
             if kind == 'henry':
                 model.add_species('G', theta=1.0, D=0.05, init_conc=1.0)
                 model.henry_equilibrium('G', 'A', 1.0)
@@ -70,7 +72,44 @@ def test_henry_replacement_accepts_real_object_array():
 
 
 @pytest.mark.parametrize('kind', ['batch', 'immobile', 'mobile', 'henry'])
-@pytest.mark.parametrize('case', ['shape', 'name', 'index', 'slice', 'bool', 'text', 'none', 'none_in_array'])
+@pytest.mark.parametrize('convert', [
+    pytest.param(lambda a: [Decimal(str(x)) for x in a], id='decimal'),
+    pytest.param(lambda a: a.astype(str), id='numeric_strings'),
+    pytest.param(lambda a: a[None, :], id='row'),
+])
+def test_replacement_input_matches_flat_float_profile(kind, convert):
+    control, updated = (_model(kind) for _ in range(2))
+    concentrations = np.arange(control.N, dtype=float) + 2.25
+    for model, profile in ((control, concentrations), (updated, convert(concentrations))):
+        model.integrate_one_timestep(1)
+        model.change_concentration_profile('A', 1, profile)
+        model.integrate_one_timestep(2)
+
+    assert updated.species['A'].concentration[:, 1:3].tobytes() == (
+        control.species['A'].concentration[:, 1:3].tobytes()
+    )
+
+
+def test_negative_mobile_index_matches_positive_index_with_fixed_top():
+    positive, negative = (_model('mobile') for _ in range(2))
+    for model, index in ((positive, 1), (negative, 1 - len(negative.time))):
+        model.integrate_one_timestep(1)
+        model.change_concentration_profile('A', index, np.arange(model.N) + 2.25)
+        model.integrate_one_timestep(2)
+
+    assert_array_equal(negative.species['A'].concentration, positive.species['A'].concentration)
+    positive_flux = positive.boundary_flux('A')
+    negative_flux = negative.boundary_flux('A')
+    for name in vars(positive_flux):
+        assert_array_equal(getattr(negative_flux, name), getattr(positive_flux, name))
+    assert vars(negative.mass_balance()['A']) == vars(positive.mass_balance()['A'])
+
+
+@pytest.mark.parametrize('kind', ['batch', 'immobile', 'mobile', 'henry'])
+@pytest.mark.parametrize('case', [
+    'shape', 'name', 'index', 'slice', 'bool', 'text', 'none', 'none_in_array',
+    'complex', 'datetime', 'timedelta',
+])
 def test_rejected_replacement_preserves_profile_and_history(kind, case):
     model = _model(kind)
     model.integrate_one_timestep(1)
@@ -92,9 +131,16 @@ def test_rejected_replacement_preserves_profile_and_history(kind, case):
         args = ('A', slice(0, 2) if case == 'slice' else True, 4.0)
         error = TypeError
     else:
-        invalid = {'text': 'invalid', 'none': None, 'none_in_array': [None] + [4.0] * (model.N - 1)}
-        args = ('A', 1, invalid[case])
-        error = TypeError
+        invalid = {
+            'text': ('invalid', ValueError),
+            'none': (None, TypeError),
+            'none_in_array': ([None] + [4.0] * (model.N - 1), TypeError),
+            'complex': (2.0 + 1.0j, TypeError),
+            'datetime': (np.datetime64('2026-01-01'), TypeError),
+            'timedelta': (np.timedelta64(2, 'D'), TypeError),
+        }
+        profile_input, error = invalid[case]
+        args = ('A', 1, profile_input)
 
     with pytest.raises(error):
         model.change_concentration_profile(*args)
