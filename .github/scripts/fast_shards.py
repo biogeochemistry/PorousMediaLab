@@ -20,7 +20,6 @@ HEAVY_FILES = (
     },
     {
         ("tests/test_monolithic_cycles.py", 1, 2),
-        "tests/test_monolithic_solver.py",
         "tests/test_negative_policy.py",
         "tests/test_zero_reads.py",
         "tests/test_ros3_sparse.py",
@@ -36,10 +35,12 @@ HEAVY_FILES = (
         ("tests/test_ros3_crossing.py", 0, 2),
         "tests/test_curved_clamp.py",
         "tests/test_implicit_ph.py",
+        "tests/test_monolithic_solver.py",
         "tests/test_species_atol.py",
     },
     {
         "tests/test_clamp_spellings.py",
+        "tests/test_monolithic_reservoir.py",
         "tests/test_nonuniform_column.py",
         "tests/test_relu_kink.py",
         "tests/test_ros3_lost_supply.py",
@@ -47,9 +48,7 @@ HEAVY_FILES = (
     },
     {
         ("tests/test_monolithic_depletion.py", 1, 3),
-        "tests/test_monolithic_reservoir.py",
         "tests/test_monolithic_crossing.py",
-        "tests/test_clip_depletion.py",
     },
 )
 SHARDS = range(1, len(HEAVY_FILES) + 2)
