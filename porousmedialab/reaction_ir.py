@@ -8,7 +8,7 @@ from types import MappingProxyType
 
 import numpy as np
 
-from porousmedialab import _argument_floor, _implicit_ph, desolver
+from porousmedialab import _argument_floor, _implicit_ph, _sum_forms, desolver
 
 
 _EMPTY_MAPPING = MappingProxyType({})
@@ -33,6 +33,7 @@ _COMPARE = {
 _UNARY = {ast.USub: 'neg', ast.UAdd: 'pos', ast.Invert: 'not'}
 _PREDICATES = frozenset(_COMPARE.values()) | {'and', 'or', 'not'}
 _CROSSING_CONTROL = True  # Private comparison switch for crossing control.
+_POWER_END = 2  # A clamp with a power from 1 to below this is watched.
 _ALWAYS_NONNEG = _PREDICATES | frozenset(('exp', 'abs', 'relu', 'sqrt', 'ph_alpha'))
 _PRESERVE_NONNEG = frozenset(('add', 'mul', 'div', 'pos'))
 _SOURCE = {
@@ -68,6 +69,19 @@ class ReactionIR:
     rate_jac: MappingProxyType = field(default_factory=_empty_mapping)
     crossings: tuple = ()
     curved: tuple = ()  # rows of crossings whose argument is not linear in the state
+
+
+@dataclass(frozen=True)
+class _NewClamp:
+    origin: int
+    rest: int
+    arm_sign: int
+    sign: int
+    exponent: int | None
+    named: bool
+    inner_path: tuple
+    outer_path: tuple = ()
+    inside: tuple = ()
 
 
 class _Graph:
@@ -209,6 +223,7 @@ class _Tangents:
         self._unsafe_mask = set()
         self._state = []
         self._nonneg_memo = {}
+        self._sums = _sum_forms.SumForms(graph, _reachable, self._is_bool)
 
     def _depends_on_state(self, index):
         nodes, state = self.graph.nodes, self._state
@@ -527,6 +542,54 @@ class _Tangents:
             return self._unary(op, args[0], directions[0], index)
         return self._binary(op, args, *directions, index)
 
+    def _difference(self, high, low):
+        """Return the form of high - low, or None if it always has one sign.
+
+        A state-independent term can have either sign: Ca + Km > 0 can switch
+        when Km is negative.
+        """
+        if not (self._depends_on_state(high) or self._depends_on_state(low)):
+            return None
+        difference, signs = _sum_forms.subtract(self._sums(high), self._sums(low)), set()
+        for product, coefficient in difference.items():
+            factors = [factor for factor, _ in product]
+            fixed = factors and not any(map(self._depends_on_state, factors))
+            known = all(map(self._nonneg, factors)) and not fixed
+            signs |= {coefficient > 0} if known else {True, False}
+        return difference if len(signs) == 2 else None
+
+    def _number(self, index):
+        """Return the value of an expression that holds only numbers, or None."""
+        form = self._sums(index)
+        return None if any(form) else form.get(frozenset(), 0)
+
+    def _scaled(self, value, difference, signs):
+        """Return (sign, exponent, factors) if the value is the difference, or a power of it, times positive factors."""
+        op, args, _ = self.graph.nodes[value]
+        exponent = args[1] if op == 'pow' and not self._depends_on_state(args[1]) else None
+        ratio = _sum_forms.ratio(self._sums(value if exponent is None else args[0]), difference)
+        if ratio is None or (exponent is not None and ratio[1] < 0):
+            return None
+        # ``1 - K / Ca`` is not a clamp of ``Ca - K``: it has no finite value at Ca = 0.
+        factors, coefficient = ratio
+        if not self._positive_state_factors(factors, signs):
+            return None
+        return (1 if coefficient > 0 else -1), exponent, [factor for factor, _ in factors]
+
+    def _positive_state_factors(self, factors, signs):
+        return all(signs[factor] > 0 and (power >= 0 or not self._depends_on_state(factor))
+                   for factor, power in factors)
+
+    def _sides(self, condition, value, zero):
+        """Return (high, low, value) of where(high > low, value, 0) or where(high <= low, 0, value), or None."""
+        op, args, _ = self.graph.nodes[condition]
+        if op not in ('gt', 'ge', 'lt', 'le'):
+            return None
+        high, low = args if op in ('gt', 'ge') else args[::-1]
+        if self.graph.literal(value) == 0:
+            high, low, value, zero = low, high, zero, value
+        return (high, low, value) if self.graph.literal(zero) == 0 else None
+
     def _hand_clamp(self, condition, value, zero, signs):
         """Recognize the written form of sign * max(z, 0) and return (z, sign, factors).
 
@@ -568,15 +631,14 @@ class _Tangents:
             path.append((op, args, side))
             rest = args[side]
 
-    def crossing_rates(self, outputs, rates):
+    def crossing_rates(self, outputs, rates, *, automatic=None):
         """Return (node, z, sign, inside) for each watched clamp with the value sign * max(z, 0).
 
         The clamps among the nodes in ``inside`` are factors of z, so z replaces them.
         """
         nodes = self.graph.nodes
         reachable = _reachable(nodes, outputs)
-        clamps = [(i, nodes[i][1][0], 1, ()) for i in reachable
-                  if nodes[i][0] == 'relu' and not self._nonneg(nodes[i][1][0])]
+        clamps = self._automatic_clamps(reachable) if automatic is None else automatic
         if clamps:
             # A hand-written clamp next to them could excuse a reverse step that the check rejects.
             return clamps
@@ -605,6 +667,202 @@ class _Tangents:
                     # The other factor can be a clamp too.
                     written[i] = (z, sign if factor > 0 else -sign, [arg for arg in args if arg in written])
         return [(i, *clamp) for i, clamp in written.items()]
+
+    def _automatic_clamps(self, reachable):
+        nodes = self.graph.nodes
+        return [(i, nodes[i][1][0], 1, ()) for i in reachable
+                if nodes[i][0] == 'relu' and not self._nonneg(nodes[i][1][0])]
+
+    def _crossing_plan(self, outputs, rates, one_list):
+        """Keep the established crossings and add newly recognized spellings."""
+        nodes = self.graph.nodes
+        reachable = _reachable(nodes, outputs)
+        automatic = self._automatic_clamps(reachable)
+        if (automatic and not one_list) or not any(nodes[i][0] == 'where' for i in reachable):
+            return automatic
+        legacy = self.crossing_rates(outputs, rates, automatic=())
+        if legacy and not one_list:
+            return legacy
+        new = self._new_clamps(reachable, rates, legacy, automatic)
+        if automatic:
+            return self._monolithic_crossings(automatic, legacy, new, reachable, rates)
+        return legacy + self._new_crossing_entries(new)
+
+    def _monolithic_crossings(self, automatic, legacy, new, reachable, rates):
+        nodes = self.graph.nodes
+        covered = {index for index in _reachable(nodes, [arg for _, arg, _, _ in automatic])
+                   if nodes[index][0] == 'where' and 0 in map(self.graph.literal, nodes[index][1][1:])}
+
+        def independent(index):
+            return covered.isdisjoint(_reachable(nodes, (index,)))
+
+        legacy = [entry for entry in legacy if independent(entry[0])]
+        new = {index: watch for index, watch in new.items() if independent(index)}
+        chains = self._new_clamps(reachable, rates, (), automatic)
+        automatic = [self._closed_argument(entry, chains.get(entry[1])) for entry in automatic]
+        return automatic + legacy + self._new_crossing_entries(new)
+
+    def _closed_argument(self, entry, watch):
+        if watch is None or watch.sign <= 0:
+            return entry
+        index, arg, sign, inside = entry
+        z = self._new_argument(watch)
+        if watch.named:
+            z = self._power_gate(z, watch.exponent, self.zero)
+        # Preserve the automatic argument on the open side, including its slope.
+        closed = self.add('where', self.add('lt', z, self.zero), z, self.zero)
+        return index, self.add('where', self.add('gt', arg, self.zero), arg, closed), sign, inside
+
+    def _form_match(self, sides, signs):
+        """Find a scaled threshold difference or a power of it in the active arm."""
+        difference = self._difference(*sides[:2])
+        if difference is None:
+            return None
+        pending, seen = [(sides[2], [])], set()
+        while pending:
+            rest, path = pending.pop()
+            if rest in seen:
+                continue
+            seen.add(rest)
+            if scaled := self._scaled(rest, difference, signs):
+                factors = [*scaled[2], *(args[1 - side] for _, args, side, _ in path)]
+                if self._has_threshold_factor(factors, difference):
+                    return None
+                return rest, path, *scaled[:2]
+            op, args, _ = self.graph.nodes[rest]
+            pending.extend((args[side], [*path, (op, args, side, signs[args[1 - side]])])
+                           for side in {'mul': (0, 1), 'div': (0,)}.get(op, ()) if signs[args[1 - side]])
+        return None
+
+    def _has_threshold_factor(self, factors, difference):
+        return any(_sum_forms.ratio(self._sums(i), difference) for i in _reachable(self.graph.nodes, factors))
+
+    def _new_clamps(self, reachable, rates, legacy, automatic):
+        """Collect new watches without consuming any of the legacy entries."""
+        nodes = self.graph.nodes
+        in_rates = set(_reachable(nodes, rates))
+        legacy_signs = {i: sign for i, _, sign, _ in legacy}
+        clamps = {i for i, _, _, _ in automatic} | legacy_signs.keys()
+        written, signs, contains_clamp = {}, {}, {}
+        for i in reachable:
+            op, args, _ = nodes[i]
+            self._nonneg(i)
+            self._is_bool(i)
+            signs[i] = legacy_signs[i] if i in legacy_signs else self._strict_sign(i, signs)
+            if op == 'where' and i not in legacy_signs:
+                self._match_new_where(i, args, signs, contains_clamp, clamps, written)
+            self._follow_clamp(i, op, args, signs, clamps, written, rates, i in in_rates)
+            contains_clamp[i] = i in clamps or any(map(contains_clamp.get, args))
+        return written
+
+    def _match_new_where(self, index, args, signs, contains_clamp, clamps, written):
+        sides = self._sides(*args)
+        if sides is None or (match := self._form_match(sides, signs)) is None:
+            return
+        rest, path, sign, exponent = match
+        number = self._number(exponent) if exponent is not None else None
+        if contains_clamp[sides[2]] or (number is not None and not 1 <= number < _POWER_END):
+            return
+        arm_sign = sign
+        for _, _, _, factor in path:
+            sign *= factor
+        signs[index] = sign
+        clamps.add(index)
+        written[index] = _NewClamp(index, rest, arm_sign, sign, exponent, exponent is not None and number is None,
+                                   tuple(path))
+
+    def _strict_sign(self, index, signs):
+        op, args, _ = self.graph.nodes[index]
+        if op == 'neg':
+            return -signs[args[0]]
+        if op in ('mul', 'div'):
+            return signs[args[0]] * signs[args[1]]
+        if op == 'lit':
+            return int(self.graph.literal(index) > 0)
+        if op == 'const' or op in _ALWAYS_NONNEG:
+            return 1
+        if op == 'clip':
+            return int(self._nonneg(index))
+        return int(self._preserves_nonnegative(op, args, {a: signs[a] > 0 for a in args}))
+
+    @staticmethod
+    def _preserves_nonnegative(op, args, nonneg):
+        parts = {'where': args[1:], 'pow': args[:1]}.get(op, args if op in _PRESERVE_NONNEG else ())
+        return bool(parts) and all(map(nonneg.get, parts))
+
+    def _follow_clamp(self, index, op, args, signs, clamps, written, rates, in_rate):
+        sides = {'neg': (0,), 'mul': (0, 1), 'div': (0,)}.get(op, ())
+        if not sides or not any(arg in clamps for arg in args):
+            return
+        clamps.add(index)
+        if len(args) == 2 and all(arg in clamps for arg in args):
+            if self._drop_named_product_watches(args, sides, written):
+                signs[index] = 0
+            return
+        self._continue_new_clamp(index, op, args, sides, signs, written, rates, in_rate)
+
+    @staticmethod
+    def _continue_new_clamp(index, op, args, sides, signs, written, rates, in_rate):
+        for side in sides:
+            source = args[side]
+            if source not in written or (not in_rate and source in rates):
+                continue
+            factor = -1 if op == 'neg' else signs[args[1 - side]]
+            if factor:
+                watch = written[source]
+                path = (*watch.outer_path, (op, args, side, factor))
+                written[index] = replace(watch, sign=watch.sign * factor, outer_path=path, inside=(source,))
+                return
+
+    @staticmethod
+    def _drop_named_product_watches(args, sides, written):
+        # A named exponent has a crossing only when its clamp is alone.
+        removed = False
+        for side in sides:
+            if args[side] in written and written[args[side]].named:
+                del written[args[side]]
+                removed = True
+        return removed
+
+    def _new_crossing_entries(self, written):
+        entries = []
+        for index, watch in written.items():
+            z = self._new_argument(watch)
+            if watch.named:
+                z = self._power_gate(z, watch.exponent, self.one)
+            entries.append((index, z, watch.sign, watch.inside))
+        return entries
+
+    def _new_argument(self, watch):
+        nodes = self.graph.nodes
+        condition, yes, _ = nodes[watch.origin][1]
+        rest, exponent = watch.rest, watch.exponent
+        if exponent is None:
+            z = self.add('mul', rest, self.add('where', condition, self.one, self.one))
+            z = z if watch.arm_sign > 0 else self._negate(z)
+        else:
+            mirror = self._negate(self.add('pow', self._negate(nodes[rest][1][0]), exponent))
+            z = self.add('where', condition, *((mirror, rest) if self.graph.literal(yes) == 0 else (rest, mirror)))
+        z = self._scale_new_argument(z, reversed(watch.inner_path), whole_arm=True)
+        return self._scale_new_argument(z, watch.outer_path, whole_arm=False)
+
+    def _scale_new_argument(self, z, path, *, whole_arm):
+        # Apply the arm's sign after rebuilding it. Then follow each operation
+        # on the watch from the where() node toward its use in a rate.
+        sign = 1
+        for op, args, side, factor in path:
+            if op != 'neg':
+                z = self.add(op, *(z if k == side else arg for k, arg in enumerate(args)))
+                if whole_arm:
+                    sign *= factor
+                elif factor < 0:
+                    z = self._negate(z)
+        return z if sign > 0 else self._negate(z)
+
+    def _power_gate(self, z, exponent, fallback):
+        eligible = self.add('and', self.add('ge', exponent, self.one),
+                            self.add('lt', exponent, self.graph.lit(float(_POWER_END))))
+        return self.add('where', eligible, z, fallback)
 
     def crossing_feeds(self, outputs, clamps, raw):
         """Differentiate the RHS with respect to perturbations of clamp outputs."""
@@ -1355,9 +1613,9 @@ def _lower_rates(graph, bindings, assigned, plan, rates, non_negative_rates):
     return rate_ids
 
 
-def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, closed):
+def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, closed, one_list):
     tangents = _Tangents(graph, closed)
-    clamps = tangents.crossing_rates(outputs, rate_ids) if _CROSSING_CONTROL else []
+    clamps = tangents._crossing_plan(outputs, rate_ids, one_list) if _CROSSING_CONTROL else []
     arguments = [clamp[1] for clamp in clamps]
     # Share the Jacobian's derivative operations and kink decisions. Casting
     # a seed early can change integer arithmetic before the binary64 store.
@@ -1388,12 +1646,7 @@ def _curved_rows(nodes, crossings):
                         for index in _reachable(values, [slope for _, slope in gradient])))
 
 
-def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative,
-              implicit_ph=None, zero_floor=(), closed=()):
-    effective_zero = frozenset(zero_floor) - frozenset(allow_negative) if zero_floor else ()
-    plan = _argument_floor.plan(species, keys, functions, rates, dcdt, effective_zero)
-    graph = _Graph()
-    bindings, seeds, raw = _species_bindings(graph, species, allow_negative, plan)
+def _bind_reaction_inputs(graph, bindings, keys, implicit_ph, raw, plan, functions):
     clipped = dict(bindings)
     for name in keys:
         bindings[name] = graph.add('const', payload=name)
@@ -1408,6 +1661,16 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
         bindings[name] = _lower(
             graph, bindings, assigned, 'functions', orig, expr,
             display=functions_map[orig], origins=plan.origins)
+    return ph_root, assigned
+
+
+def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative,
+              implicit_ph=None, zero_floor=(), closed=(), one_list=False):
+    effective_zero = frozenset(zero_floor) - frozenset(allow_negative) if zero_floor else ()
+    plan = _argument_floor.plan(species, keys, functions, rates, dcdt, effective_zero)
+    graph = _Graph()
+    bindings, seeds, raw = _species_bindings(graph, species, allow_negative, plan)
+    ph_root, assigned = _bind_reaction_inputs(graph, bindings, keys, implicit_ph, raw, plan, functions)
     rate_ids = _lower_rates(graph, bindings, assigned, plan, rates, non_negative_rates)
     outputs = tuple(
         _lower(graph, bindings, assigned, 'dcdt', name, plan.dcdt[name],
@@ -1415,20 +1678,22 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
         for name in species)
     jacobian, rate_jac, crossings = _crossing_jacobians(
         graph, seeds, outputs, rate_ids, ph_root, raw,
-        {i for i, name in enumerate(species) if name in closed})
+        {i for i, name in enumerate(species) if name in closed}, one_list)
     return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs,
                       MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac), crossings,
                       _curved_rows(graph.nodes, crossings))
 
 
 def compile_reactions(species, functions, constants, rates, dcdt, *, N,
-                      non_negative_rates=True, allow_negative=(), implicit_ph=None, zero_floor=(), closed=()):
+                      non_negative_rates=True, allow_negative=(), implicit_ph=None, zero_floor=(), closed=(),
+                      one_list=False):
     """Compile the model structure. Constant values are checked at integration time.
 
     Rates have no slope in the ``closed`` species where these are exactly 0.
+    With ``one_list``, the crossing check watches automatic and hand-written clamps together.
     """
     desolver._validate_dcdt_species(species, dcdt)
     keys = tuple(sorted(constants))
     ir = _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative, implicit_ph, zero_floor,
-                   closed)
+                   closed, one_list)
     return ReactionProgram(ir, keys, N, *_compile_kernels(ir, keys))
