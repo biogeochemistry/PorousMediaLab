@@ -7,12 +7,13 @@ from pathlib import Path
 
 
 # Split the heaviest files by test function. Unassigned tests, including the
-# first monolithic depletion group, go to shard 8.
+# first groups of monolithic depletion and cycles, go to shard 8.
 HEAVY_FILES = (
     {
         ("tests/test_ros3_crossing.py", 1, 2),
         "tests/test_argument_floor.py",
         "tests/test_streaming_step.py",
+        ("tests/test_monolithic_cycles.py", 1, 2),
     },
     {
         ("tests/test_monolithic_depletion.py", 2, 3),
@@ -22,9 +23,7 @@ HEAVY_FILES = (
         "tests/test_monolithic_solver.py",
         "tests/test_negative_policy.py",
         "tests/test_zero_reads.py",
-        "tests/test_clip_depletion.py",
         "tests/test_ros3_sparse.py",
-        ("tests/test_monolithic_cycles.py", 0, 2),
     },
     {
         ("tests/test_reaction_backend.py", 0, 2),
@@ -49,7 +48,7 @@ HEAVY_FILES = (
         ("tests/test_monolithic_depletion.py", 1, 3),
         "tests/test_monolithic_reservoir.py",
         "tests/test_monolithic_crossing.py",
-        ("tests/test_monolithic_cycles.py", 1, 2),
+        "tests/test_clip_depletion.py",
     },
 )
 SHARDS = range(1, len(HEAVY_FILES) + 2)
