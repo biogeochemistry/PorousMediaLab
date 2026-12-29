@@ -709,8 +709,9 @@ class _Tangents:
         z = self._new_argument(watch)
         if watch.named:
             z = self._power_gate(z, watch.exponent, self.zero)
-        # Preserve the automatic argument on the open side, including its slope.
-        closed = self.add('where', self.add('lt', z, self.zero), z, self.zero)
+        # Preserve the automatic argument and its slope unless the new argument
+        # can describe an opening from below.
+        closed = self.add('where', self.add('lt', z, self.zero), z, arg)
         return index, self.add('where', self.add('gt', arg, self.zero), arg, closed), sign, inside
 
     def _form_match(self, sides, signs):
@@ -873,17 +874,15 @@ class _Tangents:
         slots = {index: {r: (0, unit if sign > 0 else self._negate(unit))}
                  for r, (index, _, sign, _) in enumerate(clamps)}
         inside = {clamp[0]: clamp[-1] for clamp in clamps}
-        hand_written = any(self.graph.nodes[index][0] != 'relu' for index in slots)
+        written = {r for r, (index, _, _, _) in enumerate(clamps)
+                   if self.graph.nodes[index][0] != 'relu'}
         previous = [{} for _ in range(max(outputs) + 1)]
         for index in _reachable(self.graph.nodes, outputs):
             op, args, _ = self.graph.nodes[index]
             if op in ('ph', 'ph_alpha'):
                 continue
-            if op == 'relu' and hand_written:
-                # This clamp acts only if a constant is negative. Keep the slope at zero.
-                passes = self.add('ge', args[0], self.zero)
-                directions = {slot: (kind, self.add('where', passes, slope, self.zero))
-                              for slot, (kind, slope) in previous[args[0]].items()}
+            if op == 'relu' and written:
+                directions = self._relu_crossing_feeds(index, args, previous[args[0]], written)
             else:
                 directions = self._derive(index, op, args, previous)
             if index in slots:
@@ -897,6 +896,17 @@ class _Tangents:
             for rate, (_, derivative) in previous[output].items():
                 feeds[rate].append((row, derivative))
         return feeds
+
+    def _relu_crossing_feeds(self, index, args, entering, written):
+        arg, = args
+        # Automatic entries keep the original gate. Written entries keep their
+        # slope through the wrapper at zero.
+        passes = self.add('ge', arg, self.zero)
+        automatic = {slot: way for slot, way in entering.items() if slot not in written}
+        directions = self._derive(index, 'relu', args, {arg: automatic})
+        directions.update({slot: (kind, self.add('where', passes, slope, self.zero))
+                           for slot, (kind, slope) in entering.items() if slot in written})
+        return directions
 
     def _combine_direct(self, column, derivatives, masks):
         entry = derivatives.get(column)

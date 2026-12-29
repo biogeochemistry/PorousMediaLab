@@ -1,4 +1,4 @@
-"""Clamps that the crossing check recognizes in other spellings, and what check() names."""
+"""Clamps that the crossing check recognizes in other spellings."""
 
 import numpy as np
 import pytest
@@ -21,11 +21,11 @@ POWERS = {
 }
 
 
-def _program(rates, *, one_list, auto=False, dcdt=None):
+def _program(rates, *, one_list, auto=False, dcdt=None, zero_floor=()):
     return reaction_ir.compile_reactions(
         ('Ca', 'Co', 'M'), {}, dict(k=2.0, K=0.5, Km=-0.5, n=1.5), rates,
         dcdt or {'Ca': ' - '.join(['0', *rates]), 'Co': '0', 'M': ' + '.join(rates)}, N=2,
-        non_negative_rates=auto, one_list=one_list)
+        non_negative_rates=auto, one_list=one_list, zero_floor=zero_floor)
 
 
 def _column(rate, k, *, auto=False, backend='numpy', coupling='monolithic', K=None, signed=1, **constants):
@@ -360,13 +360,41 @@ def test_two_signed_uses_of_a_clamp_keep_their_feeds():
     np.testing.assert_array_equal(feeds[:, :, 0], [[1, -1], [1, 0], [0, 1]])
 
 
+def test_independent_written_clamp_preserves_nested_automatic_feed_at_zero():
+    model = Column(1, 0.5, 1, 1, streaming=True, coupling='monolithic',
+                   ode_method='batched_stiff', reaction_backend='numpy', negative_policy='allow')
+    model.add_species('X', theta=1.0, init_conc=16384.0, mobile=False)
+    model.add_species('Ca', theta=1.0, init_conc=0.5 + 0.75 / 67108864.0, mobile=False)
+    model.constants.update(k=67108864.0, K=0.5)
+    model.rates.update(P='k * (Ca - K)', B='P - 0.75')
+    model.dcdt.update(X='1', Ca='16384.75 - X - P + B + where(Ca > 2, Ca / 2 - 1, 0)')
+
+    # B starts at its threshold, so the feed from P through B must be zero.
+    model.step(1.0)
+    np.testing.assert_array_equal(model.profiles['Ca'], np.full(model.N, 0.46875000000000006))
+    assert model.monolithic_solver_stats.attempts == 3
+
+
+@pytest.mark.parametrize(('rate', 'calcium', 'mineral', 'expected'), [
+    pytest.param('k * where(Ca >= K, Ca / K - 1, 0)', 0.5, 0.2, [4.0, 0.0, 0.0], id='threshold'),
+    pytest.param('k * M * where(Ca > K, Ca / K - 1, 0)', 0.75, 0.0, [0.0, 0.0, 1.0], id='absent-mineral'),
+])
+def test_monolithic_automatic_arguments_keep_the_gradient_at_zero(rate, calcium, mineral, expected):
+    program = _program({'R': rate}, one_list=True, auto=True, zero_floor=('M',))
+    values = np.array([[calcium, calcium], [0.25, 0.75], [mineral, mineral]])
+    constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
+    arguments, gradients, _ = program.rhs_jac_crossings(values, constants, np.arange(2))[2:]
+    np.testing.assert_array_equal(arguments[0], [0.0, 0.0])
+    np.testing.assert_array_equal(gradients[0], np.broadcast_to(np.array(expected)[:, None], (3, 2)))
+
+
 @pytest.mark.parametrize('arm', ('Ca - K', 'Ca / K - 1', '(Ca / K - 1)**n'))
-def test_monolithic_automatic_arguments_keep_the_open_side(arm):
-    rng = np.random.default_rng(42)
+@pytest.mark.parametrize('calcium', (0.25, 0.5), ids=('below-threshold', 'at-threshold'))
+def test_monolithic_automatic_arguments_keep_the_open_side(arm, calcium):
     rate = f'k * where(Ca > K, {arm}, 0)'
     rates = {'R': rate, 'Q': 'Co - K'}
     ros3, monolithic = (_program(rates, one_list=one_list, auto=True) for one_list in (False, True))
-    values = rng.uniform(0.25, 0.75, (3, 2))
+    values = np.array([[0.75, calcium], [0.25, 0.75], [0.2, 0.2]])
     nodes = np.arange(2)
     for k in (2.31, -1.72):
         constants = dict(k=k, K=0.5, Km=-0.5, n=1.5)
@@ -375,8 +403,11 @@ def test_monolithic_automatic_arguments_keep_the_open_side(arm):
         assert len(got) >= len(z)
         got, grad, actual_feed = got[:len(z)], grad[:len(z)], actual_feed[:, :len(z)]
         open_side = z > 0
-        np.testing.assert_array_equal(got[open_side].view(np.uint64), z[open_side].view(np.uint64))
-        np.testing.assert_array_equal(grad.swapaxes(1, 2)[open_side].view(np.uint64),
-                                      jac.swapaxes(1, 2)[open_side].view(np.uint64))
+        at_threshold = (z == 0) & (values[0] == constants['K'])
+        same_value = open_side | at_threshold
+        np.testing.assert_array_equal(got[same_value].view(np.uint64), z[same_value].view(np.uint64))
+        same_argument = same_value | ((z == 0) & (got == 0))
+        np.testing.assert_array_equal(grad.swapaxes(1, 2)[same_argument].view(np.uint64),
+                                      jac.swapaxes(1, 2)[same_argument].view(np.uint64))
         np.testing.assert_array_equal(actual_feed.view(np.uint64), feed.view(np.uint64))
         assert np.all(got[~open_side] <= 0)

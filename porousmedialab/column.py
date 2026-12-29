@@ -2393,22 +2393,6 @@ class Column(ColumnPlottingMixin, Lab):
                 self._integrate_reactions(i)
                 self._equilibrate(i)
 
-    def _compile_reaction_program(self, dcdt):
-        if self.coupling != 'monolithic':
-            return super()._compile_reaction_program(dcdt)
-        implicit = None
-        if self.ph_coupling == 'implicit':
-            self._validate_acid_base_names()
-            self._refresh_implicit_ph_bindings()
-            implicit = self._implicit_ph_structure()
-        return reaction_ir.compile_reactions(
-            self.species, self._expression_functions(), self._reaction_constants(), self.rates, dcdt,
-            N=self.N, non_negative_rates=self.non_negative_rates,
-            allow_negative=self._allow_negative_species(), implicit_ph=implicit,
-            zero_floor=self._zero_floor_species(),
-            closed=[name for name, policy in self._negative_policies().items() if policy == 'clip'],
-            one_list=True)
-
     def _monolithic_program(self, policies):
         _, prog, classification = self._batched_program(policies)
         if classification is not None:
