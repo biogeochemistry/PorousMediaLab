@@ -21,11 +21,11 @@ POWERS = {
 }
 
 
-def _program(rates, *, one_list, auto=False, dcdt=None, zero_floor=()):
+def _program(rates, *, two_lists, auto=False, dcdt=None, zero_floor=()):
     return reaction_ir.compile_reactions(
         ('Ca', 'Co', 'M'), {}, dict(k=2.0, K=0.5, Km=-0.5, n=1.5), rates,
         dcdt or {'Ca': ' - '.join(['0', *rates]), 'Co': '0', 'M': ' + '.join(rates)}, N=2,
-        non_negative_rates=auto, one_list=one_list, zero_floor=zero_floor)
+        non_negative_rates=auto, two_lists=two_lists, zero_floor=zero_floor)
 
 
 def _full_crossings(program, values, constants):
@@ -108,14 +108,14 @@ def test_clamp_spellings_in_a_batch(rate, expected):
 @pytest.mark.parametrize('first, auto', (('k * where(Ca < K, K - Ca, 0)', False), ('k * (K - Ca)', True)))
 def test_ros3_prefers_its_original_clamp_list(first, auto):
     rates = {'R': first, 'B': 'k * K * where(Ca + Km > 0, Ca + Km, 0)'}
-    ros3 = _program(rates, one_list=False, auto=auto)
+    ros3 = _program(rates, two_lists=False, auto=auto)
     values = np.array([[0.375, 0.625], [0.5, 0.5], [0.25, 0.25]])
     constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
     z, slopes, feeds = _full_crossings(ros3, values, constants)
     np.testing.assert_array_equal(z, [[0.25, -0.25]])
     np.testing.assert_array_equal(slopes, [[[-2.0, -2.0], [0.0, 0.0], [0.0, 0.0]]])
     np.testing.assert_array_equal(feeds, [[[-1.0, -1.0]], [[0.0, 0.0]], [[1.0, 1.0]]])
-    start, stop = _program(rates, one_list=True, auto=auto).ir.crossing_lists[-1]
+    start, stop = _program(rates, two_lists=True, auto=auto).ir.crossing_lists[-1]
     assert stop - start == 2
 
 
@@ -153,7 +153,7 @@ def _crossing_structure(program, start, stop):
                  False, id='written-only'),
 ))
 def test_monolithic_first_list_preserves_ros3_rows(rates, auto, backend):
-    ros3, monolithic = (_program(rates, one_list=one_list, auto=auto) for one_list in (False, True))
+    ros3, monolithic = (_program(rates, two_lists=two_lists, auto=auto) for two_lists in (False, True))
     start, stop = monolithic.ir.crossing_lists[0]
     assert len(monolithic.ir.crossing_lists) == 2
     assert (start, stop) == (0, len(ros3.crossings))
@@ -167,12 +167,26 @@ def test_monolithic_first_list_preserves_ros3_rows(rates, auto, backend):
             np.testing.assert_array_equal(actual.view(np.uint64), old.view(np.uint64))
 
 
+def test_monolithic_first_list_matches_release_4_37_0_at_the_threshold():
+    rates = dict(R='k * where(Ca >= K, Ca / K - 1, 0)', Q='Co - K')
+    program = _program(rates, two_lists=True, auto=True)
+    values = np.array([[0.5, 0.75], [0.5, 0.25], [0.0, 0.25]])
+    constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
+    g, G, D = program.rhs_jac_crossings(values, constants, np.arange(2))[2:]
+    assert program.ir.crossing_lists[0] == (0, 2)
+    expected_g = np.array([[0.0, 1.0], [0.0, -0.25]])
+    expected_G = np.array([[[4.0, 4.0], [0.0, 0.0], [0.0, 0.0]], [[0.0, 0.0], [1.0, 1.0], [0.0, 0.0]]])
+    expected_D = np.array([[[-1.0, -1.0], [-1.0, -1.0]], [[0.0, 0.0], [0.0, 0.0]], [[1.0, 1.0], [1.0, 1.0]]])
+    for actual, expected in zip((g[:2], G[:2], D[:, :2]), (expected_g, expected_G, expected_D)):
+        np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
+
+
 @pytest.mark.parametrize('backend', ('numpy', 'compiled'))
 def test_minus_before_a_power_matches_a_negative_factor(backend):
     constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
     values = np.array([[0.5, 0.75], [0.5, 0.25], [0.2, 0.2]])
-    for one_list in (False, True):
-        implicit, explicit = (_program({'R': f'where(Ca > K, {minus}(Ca - K)**1.5, 0)'}, one_list=one_list)
+    for two_lists in (False, True):
+        implicit, explicit = (_program({'R': f'where(Ca > K, {minus}(Ca - K)**1.5, 0)'}, two_lists=two_lists)
                               for minus in ('-', '-1 * '))
         assert implicit.crossings and explicit.crossings
         left, right = (_crossing_values(p, values, constants, backend) for p in (implicit, explicit))
@@ -189,9 +203,9 @@ def test_clamp_detection_preserves_rates_and_jacobian(monkeypatch, form):
             key.append((op, tuple(key[i] for i in args), payload))
         ir = program.ir
         return [key[i] for i in (*ir.rates, *ir.dcdt)], {k: key[i] for k, i in ir.jac.items()}
-    watched = _program({'B': form}, one_list=True)
+    watched = _program({'B': form}, two_lists=True)
     monkeypatch.setattr(reaction_ir, '_CROSSING_CONTROL', False)
-    assert watched.crossings and expressions(watched) == expressions(_program({'B': form}, one_list=True))
+    assert watched.crossings and expressions(watched) == expressions(_program({'B': form}, two_lists=True))
 
 
 # 6. The argument is the size of the clamp above the threshold, and has the other sign and a slope below it.
@@ -205,7 +219,7 @@ def test_watched_argument_has_the_expected_value_sign_and_slope(form, auto):
     negative = '1 - C' in form or '-k *' in form
     if negative and auto:
         pytest.skip('the automatic clamp sets this rate to 0')
-    program = _program({'B': form}, one_list=True, auto=auto)
+    program = _program({'B': form}, two_lists=True, auto=auto)
     values = np.array([[0.7, 0.4], [0.9, 0.9], [0.2, 0.2]])
     constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
     rhs = program.rhs(values, constants, np.arange(2))
@@ -217,14 +231,14 @@ def test_watched_argument_has_the_expected_value_sign_and_slope(form, auto):
 
 def test_other_exponents_keep_their_check():
     for auto in (False, True):
-        program = _program({'B': POWERS['name']}, one_list=True, auto=auto)
+        program = _program({'B': POWERS['name']}, two_lists=True, auto=auto)
         values = np.array([[0.7, 0.4], [0.9, 0.9], [0.2, 0.2]])
         constants = dict(k=2.0, K=0.5, Km=-0.5, n=2.5)
         rhs = program.rhs(values, constants, np.arange(2))
         z, slopes, _ = _full_crossings(program, values, constants)
         np.testing.assert_array_equal(z[0], rhs[2] if auto else 1.0)
         assert not slopes[0, :, 1].any() and slopes[0, :, 0].any() == auto
-    assert not _program({'B': 'k * where(Ca > K, (Ca - K)**2, 0)'}, one_list=True).crossings
+    assert not _program({'B': 'k * where(Ca > K, (Ca - K)**2, 0)'}, two_lists=True).crossings
 
 
 # 7. A named exponent and Km are read in each call: they can change, and hold both signs over the nodes.
@@ -314,7 +328,7 @@ def test_ros3_keeps_the_legacy_product_crossing(rate, extra_rates, extra_constan
 ))
 def test_new_outer_clamp_does_not_watch_another_clamp_in_its_value(rate):
     inner = 'where(Co > K, Co / K - 1, 0)'
-    program = _program({'B': rate.replace('F', inner)}, one_list=True)
+    program = _program({'B': rate.replace('F', inner)}, two_lists=True)
     values = np.array([[0.7, 0.4], [0.9, 0.9], [0.2, 0.2]])
     constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
     _, _, z, slopes, _ = program.rhs_jac_crossings(values, constants, np.arange(2))
@@ -326,7 +340,7 @@ def test_new_outer_clamp_does_not_watch_another_clamp_in_its_value(rate):
 def test_new_crossing_ends_at_a_legacy_clamp(other):
     rates = {'B': '3 * where(Ca > K, Ca / K - 1, 0) / (' + other + ')'}
     rates = {name: rate.replace('A', 'where(Co > K, Co - K, 0)') for name, rate in rates.items()}
-    program = _program(rates, one_list=True)
+    program = _program(rates, two_lists=True)
     values = np.array([[0.7, 0.4], [0.9, 0.8], [0.2, 0.2]])
     constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
     _, _, z, slopes, feeds = program.rhs_jac_crossings(values, constants, np.arange(2))
@@ -341,7 +355,7 @@ def test_monolithic_keeps_each_signed_ros3_crossing():
              'R': 'k * where(Ca > K, Ca / K - 1, 0)'}
     values = np.array([[0.7, 0.4], [0.9, 0.8], [0.2, 0.2]])
     constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
-    ros3, monolithic = (_program(rates, one_list=one_list) for one_list in (False, True))
+    ros3, monolithic = (_program(rates, two_lists=two_lists) for two_lists in (False, True))
     assert 0 < len(ros3.crossings) < len(monolithic.crossings)
     rz, rg, rf = ros3.rhs_jac_crossings(values, constants, np.arange(2))[2:]
     mz, mg, mf = monolithic.rhs_jac_crossings(values, constants, np.arange(2))[2:]
@@ -353,7 +367,7 @@ def test_monolithic_keeps_each_signed_ros3_crossing():
 def test_distributed_outer_clamp_is_not_watched():
     inner = 'where(Co > K, Co / K - 1, 0)'
     rate = f'where(Ca > K, {inner} * Ca / K - {inner}, 0)'
-    program = _program({'B': rate}, one_list=True)
+    program = _program({'B': rate}, two_lists=True)
     values = np.array([[0.7, 0.4], [0.9, 0.9], [0.2, 0.2]])
     constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
     _, _, z, _, _ = program.rhs_jac_crossings(values, constants, np.arange(2))
@@ -364,7 +378,7 @@ def test_distributed_outer_clamp_is_not_watched():
 def test_named_exponent_does_not_add_a_crossing_to_a_clamp_product():
     first = 'where(Co > K, Co - K, 0)'
     named = 'where(Ca > K, (Ca / K - 1)**n, 0)'
-    program = _program({'B': f'{first} * {named}'}, one_list=True)
+    program = _program({'B': f'{first} * {named}'}, two_lists=True)
     values = np.array([[0.7, 0.4], [0.9, 0.8], [0.2, 0.2]])
     constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
     z, slopes, feeds = _full_crossings(program, values, constants)
@@ -423,22 +437,22 @@ def test_automatic_crossings_preserve_the_supply_balance(rate, initial, k, expec
 def test_two_signed_uses_of_a_clamp_keep_their_feeds():
     clamp = 'where(Ca < K, 1 - Ca / K, 0)'
     rates = {'U': f'k * {clamp}', 'V': f'2 * k * {clamp}'}
-    program = _program(rates, one_list=True, dcdt={'Ca': 'U - V', 'Co': 'U', 'M': 'V'})
+    program = _program(rates, two_lists=True, dcdt={'Ca': 'U - V', 'Co': 'U', 'M': 'V'})
     values = np.array([[0.7, 0.4], [0.9, 0.8], [0.2, 0.2]])
     _, _, z, _, feeds = program.rhs_jac_crossings(values, dict(k=2.0, K=0.5, Km=-0.5, n=1.5), np.arange(2))
     np.testing.assert_allclose(z, [[-0.8, 0.4], [-1.6, 0.8]], rtol=1e-14)
     np.testing.assert_array_equal(feeds[:, :, 0], [[1, -1], [1, 0], [0, 1]])
 
 
-@pytest.mark.parametrize(('one_list', 'auto'), ((False, False), (True, False), (True, True)))
-def test_named_power_in_a_product_keeps_the_watch_of_its_other_use(one_list, auto):
+@pytest.mark.parametrize(('two_lists', 'auto'), ((False, False), (True, False), (True, True)))
+def test_named_power_in_a_product_keeps_the_watch_of_its_other_use(two_lists, auto):
     constants = dict(k=2.0, K=0.5, J=0.6, n=1.5)
     functions = dict(F='where(Ca > K, (Ca / K - 1)**n, 0)', G='where(Co > J, Co / J - 1, 0)')
     values = np.array([[0.4, 0.7], [0.5, 0.75]])
     for rates in (dict(Q='k * F', P='F * G'), dict(P='F * G', Q='k * F')):
         program = reaction_ir.compile_reactions(
             ('Ca', 'Co'), functions, constants, rates, {'Ca': '-Q', 'Co': '-P'}, N=2,
-            one_list=one_list, non_negative_rates=auto)
+            two_lists=two_lists, non_negative_rates=auto)
         arguments, _, feeds = _full_crossings(program, values, constants)
         independently_watched = np.all(feeds[0] == -1.0, axis=1)
         assert np.any(independently_watched & (arguments < 0.0).any(axis=1))
@@ -448,7 +462,7 @@ def test_named_power_in_a_product_keeps_the_watch_of_its_other_use(one_list, aut
     pytest.param('k * M * where(Ca > K, Ca / K - 1, 0)', 0.75, 0.0, [0.0, 0.0, 1.0], id='absent-mineral'),
 ])
 def test_monolithic_automatic_arguments_keep_the_gradient_at_zero(rate, calcium, mineral, expected):
-    program = _program({'R': rate}, one_list=True, auto=True, zero_floor=('M',))
+    program = _program({'R': rate}, two_lists=True, auto=True, zero_floor=('M',))
     values = np.array([[calcium, calcium], [0.25, 0.75], [mineral, mineral]])
     constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
     arguments, gradients, _ = _full_crossings(program, values, constants)
@@ -461,7 +475,7 @@ def test_monolithic_automatic_arguments_keep_the_gradient_at_zero(rate, calcium,
 def test_monolithic_automatic_arguments_keep_the_open_side(arm, calcium):
     rate = f'k * where(Ca > K, {arm}, 0)'
     rates = {'R': rate, 'Q': 'Co - K'}
-    ros3, monolithic = (_program(rates, one_list=one_list, auto=True) for one_list in (False, True))
+    ros3, monolithic = (_program(rates, two_lists=two_lists, auto=True) for two_lists in (False, True))
     values = np.array([[0.75, calcium], [0.25, 0.75], [0.2, 0.2]])
     nodes = np.arange(2)
     for k in (2.31, -1.72):
