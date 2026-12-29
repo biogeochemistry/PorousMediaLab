@@ -23,6 +23,7 @@ _GUARD = 1e-15  # the largest number that counts as a guard against a division b
 _REGULAR_CALLS = frozenset(('exp', 'sin', 'cos', 'tan', 'abs'))
 # The functions that need no np prefix.
 _MATH = {name: getattr(np, name) for name in (*_REGULAR_CALLS, 'absolute', 'log', 'log10', 'sqrt', 'where')}
+_NEVER_NEGATIVE = frozenset(('exp', 'abs', 'absolute', 'sqrt'))
 _UNSAFE_NODES = (
     ast.Lambda, ast.NamedExpr, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Starred,
 )
@@ -73,12 +74,33 @@ def _parse(expressions):
     return {name: ast.parse(str(expression).strip(), mode='eval').body for name, expression in expressions.items()}
 
 
+def _leaf_signs(node, constants):
+    if not isinstance(node, ast.Name):
+        return frozenset(() if getattr(node, 'value', None) == 0 else (1,))
+    if node.id not in constants:
+        return frozenset((1,))
+    value = constants[node.id]
+    if isinstance(value, (np.ndarray, np.generic)):
+        real = value.dtype.kind in 'biuf'
+    else:
+        real = isinstance(value, (int, float))
+    if not real:
+        return frozenset((-1, 1))
+    if np.all(value >= 0):
+        return frozenset((1,)) if np.any(value > 0) else frozenset()
+    if np.all(value <= 0):
+        return frozenset((-1,))
+    return frozenset((-1, 1))  # Mixed signs or NaN.
+
+
 class _Reads:
     """Find the species that an expression reads, and those that it reads in a singular position."""
 
-    def __init__(self, species, functions, rates):
-        self.species, self.functions = species, _parse(functions)
+    def __init__(self, species, functions, rates, constants=None, *, clamped=True, signed=frozenset()):
+        self.species, self.functions, self.signed = species, _parse(functions), signed
         self.definitions = {**_parse(rates), **self.functions}
+        self.constants = {} if constants is None else constants
+        self.clamped_rates = rates.keys() - functions.keys() if clamped else frozenset()
         # One visit for each part of an expression, or the work doubles with every nested function.
         for name in ('names', 'number', 'vanishing', 'signs', 'weighs', 'singular'):
             setattr(self, name, functools.cache(getattr(self, name)))
@@ -124,25 +146,68 @@ class _Reads:
             return self.vanishing(node.operand, sure)
         if sure and isinstance(node, ast.Call) and len(node.args) == 3:  # where(test, mu * C, 0)
             return self.vanishing(node.args[1], True) & self.vanishing(node.args[2], True)
-        if sure and isinstance(node, ast.Constant) and node.value == 0:
+        if sure and not _leaf_signs(node, self.constants):
             return self.species
         return self.names(node) if not sure or isinstance(node, ast.Name) else frozenset()
 
     def signs(self, node):
-        """Return the signs that the terms of ``node`` have. A rate or function with a plus sign counts as positive."""
+        """Return the signs that the terms of ``node`` have. A clamped rate has no negative values."""
         op = getattr(node, 'op', None)
-        if isinstance(op, ast.USub):
-            return _products(self.signs(node.operand), (-1,))
+        if isinstance(op, (ast.USub, ast.UAdd)):
+            return _products(self.signs(node.operand), (-1 if isinstance(op, ast.USub) else 1,))
         if isinstance(op, (ast.Mult, ast.Div)):
             return _products(self.signs(node.left), self.signs(node.right))
         if isinstance(op, (ast.Add, ast.Sub)):
             return self.signs(node.left) | _products(self.signs(node.right), (-1 if isinstance(op, ast.Sub) else 1,))
         if definition := self.definitions.get(getattr(node, 'id', None)):
             signs = self.signs(definition)
-            return signs & {1} or signs
-        if isinstance(node, ast.Call) and len(node.args) == 3:  # where(test, R, -D)
+            return signs & {1} if node.id in self.clamped_rates else signs
+        return self._other_signs(node, op)
+
+    def _other_signs(self, node, op):
+        if isinstance(node, (ast.Name, ast.Constant)):
+            return frozenset((-1, 1)) if getattr(node, 'id', None) in self.signed else _leaf_signs(node, self.constants)
+        if isinstance(node, ast.BoolOp):  # 'and' and 'or' return one of their operands
+            return frozenset().union(*map(self.signs, node.values))
+        if isinstance(node, ast.Call):
+            return self._call_signs(node)
+        if isinstance(op, ast.Pow):
+            return frozenset((1,) if self._nonnegative_power(node) else (-1, 1))
+        if isinstance(node, ast.Compare) or isinstance(op, ast.Not):
+            return frozenset((1,))
+        return self._numeric_signs(node)
+
+    def _call_signs(self, node):
+        try:
+            name = _call_name(node.func, self.definitions)
+        except ValueError:
+            return frozenset((-1, 1))
+        if name == 'where' and len(node.args) == 3:
             return self.signs(node.args[1]) | self.signs(node.args[2])
-        return frozenset(() if getattr(node, 'value', None) == 0 else (1,))
+        if name in _NEVER_NEGATIVE:
+            return frozenset((1,))
+        return self._numeric_signs(node)
+
+    def _numeric_signs(self, node):
+        # The numeric evaluator does not apply the rate clamp.
+        if any(isinstance(part, ast.Name) and part.id in self.definitions for part in ast.walk(node)):
+            return frozenset((-1, 1))
+        value = self.number(node)
+        return frozenset((1,) if value is not None and value >= 0 else (-1, 1))
+
+    def _nonnegative_power(self, node):
+        # Only an odd whole exponent preserves the sign of a negative base.
+        if -1 not in self.signs(node.left):
+            return True
+        exponent = node.right
+        if isinstance(exponent, ast.Name):
+            power = None if exponent.id in self.definitions else self.constants.get(exponent.id)
+        elif isinstance(exponent, ast.UnaryOp) and isinstance(exponent.operand, ast.Constant):
+            power = self.number(exponent)
+        else:
+            power = getattr(exponent, 'value', None)
+        return (isinstance(power, (int, float, np.integer, np.floating))
+                and -math.inf < power < math.inf and power % 2 != 1)
 
     def weighs(self, node):
         """Return whether ``node`` weighs species against each other, as ``A > B`` or ``A + w * B``, not ``A * B``."""
@@ -343,10 +408,10 @@ def _attach_variants(new_functions, new_rates, variants, targets):
     return new_functions, ordered_rates, origins
 
 
-def grown_from_itself(species, functions, rates, dcdt):
+def grown_from_itself(species, functions, rates, dcdt, *, constants=None, clamped=True, signed=frozenset()):
     """Return the ``species`` that have a source, but whose ``dcdt`` is zero without them, as in ``mu * B``."""
     try:
-        reads = _Reads(species, functions, rates)
+        reads = _Reads(species, functions, rates, constants, clamped=clamped, signed=signed)
         return [name for name, term in _parse(dcdt).items() if name in species and 1 in reads.signs(term)
                 and name in reads.vanishing(term, True) - reads.singular(term)]
     except (SyntaxError, ValueError, RecursionError):

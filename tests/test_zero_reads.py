@@ -369,11 +369,225 @@ def test_warning_for_growth_from_zero(method, dcdt, seed, count):
     assert len(messages) == count and all("['B']" in message for message in messages)
 
 
+@pytest.mark.parametrize('solver', BACKENDS)
+@pytest.mark.parametrize('dcdt, coefficient, count', [
+    ('s * R', -1.0, 0), ('s * R', -1, 0), ('s * R', 0.0, 0),
+    ('s * R', np.float64(-2.0), 0), ('s * R', 1.0, 1),
+    ('s * R', np.array([-1.0, -2.0, -3.0]), 0),
+    ('s * R', np.array([0.0, -1.0, 0.0]), 0),
+    ('s * R', np.array([-1.0, 0.0, 1.0]), 1),
+    ('-s * R', -1.0, 1), ('-s * R', 1.0, 0),
+    ('s * R', '-1.0', 1),
+])
+def test_growth_warning_uses_named_coefficient_sign(solver, dcdt, coefficient, count):
+    model = Column(length=1.0, dx=0.5, tend=0.01, dt=0.01, streaming=True, **_options(solver))
+    model.add_species('A', theta=1.0, D=1.0, init_conc=0.0, top=Flux(0.0), bottom=Flux(0.0))
+    model.constants['s'] = coefficient
+    model.rates['R'] = 'A'
+    model.dcdt['A'] = dcdt
+    assert len(_growth_warnings(model, streaming=True)) == count
+    assert_array_equal(model.state['A'], 0.0)
+
+
+@pytest.mark.parametrize('solver', [*BACKENDS, ('scipy', 'LSODA')])
+@pytest.mark.parametrize('rate, dcdt, clamped, count', [
+    ('A - 2*A', 'k*R', False, 1),
+    ('A - 2*A', '(-1.0)*R', False, 1),
+    ('k*A', '-R', True, 0),
+    ('A', '+k*R', True, 0),
+])
+def test_growth_warning_uses_rate_signs(solver, rate, dcdt, clamped, count):
+    model = _batch(solver, {'A': 0.0}, rate, {'A': dcdt}, {'k': -1.0},
+                   non_negative_rates=clamped)
+    assert len(_growth_warnings(model)) == count
+
+
+@pytest.mark.parametrize('solver', [*BACKENDS, ('scipy', 'LSODA')])
+def test_growth_warning_keeps_both_signs_of_a_function(solver):
+    model = _batch(solver, {'A': 0.0}, 'A', {'A': '-f'}, {}, functions={'f': 'A - 2*A'})
+    assert len(_growth_warnings(model)) == 1
+
+
+@pytest.mark.parametrize('solver', [*BACKENDS, ('scipy', 'LSODA')])
+@pytest.mark.parametrize('dcdt, rate, k, clamped, count', [
+    ('k*A*(A-1)**3', 'A', -1.0, True, 1),
+    ('R', 'k*A*(A-1)**3', -1.0, True, 1),
+    ('k*R*log(Z)', 'A', -1.0, True, 1),
+    ('k*R*exp(-Z)', 'A', -1.0, True, 0),
+    ('k*R*(1 - Z)**2', 'A', -1.0, True, 0),
+    ('k*R*sqrt(Z)/(Z + 1)', 'A', -1.0, True, 0),
+    ('-k*R*10**(-Z)', 'A', 1.0, True, 0),
+    ('-R', 'k*A*(1 - Z)**2', 2.0, False, 0),
+    ('-R', 'k*A*(1 - Z)**n', 2.0, True, 0),
+])
+def test_growth_warning_uses_factor_signs(solver, dcdt, rate, k, clamped, count):
+    model = _batch(solver, {'A': 0.0, 'Z': 0.5}, rate, {'A': dcdt}, {'k': k, 'n': 1.5},
+                   non_negative_rates=clamped)
+    assert len(_growth_warnings(model)) == count
+
+
+@pytest.mark.parametrize('solver', (SOLVERS[0], SOLVERS[2]))
+@pytest.mark.parametrize('factor, q, count', [
+    ('(True and -0.5)', 2.0, 1),
+    ('(False or -0.5)', 2.0, 1),
+    ('(q > 1.0 and q < 3.0)', 2.0, 0),
+    ('q', [-0.5], 1),
+    ('q', '-0.5', 1),
+], ids=('and-operand', 'or-operand', 'comparisons', 'list', 'text'))
+def test_growth_warning_uses_operand_signs(solver, factor, q, count):
+    model = _batch(solver, {'A': 0.0, 'Z': 0.5}, 'A', {'A': f'k*A*{factor}'}, {'k': -1.0, 'q': q})
+    assert len(_growth_warnings(model)) == count
+
+
+@pytest.mark.parametrize('solver', (SOLVERS[0], SOLVERS[2]))
+@pytest.mark.parametrize('factor, count', [('X', 1), ('f', 1), ('exp(-X)', 0)])
+def test_growth_warning_uses_signs_of_an_allow_species(solver, factor, count):
+    model = _batch(solver, {'A': 0.0, 'Z': 0.5}, 'A', {'A': f'k*A*{factor}'}, {'k': -1.0})
+    model.add_species('X', -0.5, negative_policy='allow')
+    if factor == 'f':
+        model.functions['f'] = '2.0*X'
+    assert len(_growth_warnings(model)) == count
+
+
+@pytest.mark.parametrize('solver', (SOLVERS[0], SOLVERS[2]))
+@pytest.mark.parametrize('total, policy, count', [(-0.5, 'allow', 1), (0.5, 'clip', 0)])
+def test_growth_warning_uses_the_sign_of_a_diagnostics_total(solver, total, policy, count):
+    model = _batch(solver, {'A': 0.0, 'Z': 0.5, 'pH': 7.0}, 'A', {'A': 'k*A*HS'}, {'k': -1.0})
+    model.add_species('T', total, negative_policy=policy)
+    model.add_acid(species=['H2S', 'HS'], pKa=[7.0], charge=0, total='T')
+    assert len(_growth_warnings(model)) == count
+
+
+@pytest.mark.parametrize('method', ('rk4', 'butcher5'))
+@pytest.mark.parametrize('policy', ('raise', 'clip'))
+def test_explicit_solver_growth_warning_reads_a_negative_initial_value(method, policy):
+    model = Batch(0.06, 0.02, ode_method=method, negative_tol=0.1)
+    model.add_species('A', 0.0)
+    model.add_species('X', -0.05, negative_policy=policy)
+    model.constants['k'] = -1.0
+    model.dcdt['A'] = 'k*A*X'
+    messages = _growth_warnings(model)
+    assert len(messages) == 1 and "['A']" in messages[0]
+
+
+def test_growth_warning_accounts_for_negative_equilibrium_ph():
+    model = Batch(0.06, 0.02, ode_method='batched_stiff', reaction_backend='numpy', ph_coupling='implicit')
+    model.add_species('A', 0.0)
+    model.add_species('Cl', 2.0)
+    model.add_ion('Cl', charge=-1, read_only=True)
+    model.constants['k'] = -1.0
+    model.dcdt['A'] = 'k*A*pH'
+    messages = _growth_warnings(model)
+    assert len(messages) == 1 and "['A']" in messages[0]
+    assert model.species['pH'].concentration[0, -1] < 0
+
+
+@pytest.mark.parametrize('functions, rates', [({'n': '3'}, {}), ({}, {'n': '3'})])
+def test_growth_warning_ignores_a_shadowed_constant_exponent(functions, rates):
+    assert _argument_floor.grown_from_itself(
+        frozenset(('A', 'Z')), functions, rates, {'A': 'k*A*(1 - Z)**n'},
+        constants={'k': -1.0, 'n': 2.0},
+    ) == ['A']
+
+
+@pytest.mark.parametrize('dcdt', ('s * R', '-s * R'))
+def test_growth_warning_keeps_both_signs_for_a_nan_coefficient(dcdt):
+    # A model cannot step with a NaN derivative. Exercise the warning analysis directly.
+    assert _argument_floor.grown_from_itself(
+        frozenset('A'), {}, {'R': 'A'}, {'A': dcdt}, constants={'s': np.array([-1.0, np.nan])},
+    ) == ['A']
+
+
+@pytest.mark.parametrize('solver', BACKENDS)
+def test_growth_warning_allows_later_boundary_supply(solver):
+    model = Column(length=1.0, dx=0.5, tend=0.02, dt=0.01, streaming=True, **_options(solver))
+    model.add_species('A', theta=1.0, D=1.0, init_conc=0.0, top=Flux(0.0), bottom=Flux(0.0))
+    model.rates['R'] = 'A'
+    model.dcdt['A'] = 'R'
+    messages = _growth_warnings(model, streaming=True)
+    assert_array_equal(model.state['A'], 0.0)
+    model.set_boundary('A', top=Flux(0.5))
+    messages += _growth_warnings(model, streaming=True)
+    assert messages == [
+        "These species start at 0 and only grow from themselves, so their reactions keep them at 0: ['A']. "
+        "Set a small init_conc, for example 1e-6, for a species that should grow."
+    ]
+    assert np.all(model.state['A'] > 0)
+
+
+@pytest.mark.parametrize('solver', BACKENDS)
+@pytest.mark.parametrize('coefficient, count', [(0.0, 1), (np.zeros(3), 1), (1.0, 0)])
+def test_growth_warning_ignores_a_zero_external_source(solver, coefficient, count):
+    model = Column(length=1.0, dx=0.5, tend=0.01, dt=0.01, streaming=True, **_options(solver))
+    model.add_species('S', theta=1.0, init_conc=0.0, mobile=False)
+    model.add_species('X', theta=1.0, init_conc=1.0, mobile=False)
+    model.constants.update(k=1.0, z=coefficient)
+    model.rates['R'] = '2.0 * S'
+    model.dcdt['S'] = 'k * R + z * X'
+    assert len(_growth_warnings(model, streaming=True)) == count
+
+
+@pytest.mark.parametrize('solver', BACKENDS)
+def test_growth_warning_keeps_growth_alongside_a_named_loss(solver):
+    model = _batch(solver, {'S': 0.0}, '2.0 * S', {'S': 'k * R + j * Q'}, {'k': -1.0, 'j': 1.0})
+    model.rates['Q'] = '3.0 * S'
+    assert len(_growth_warnings(model)) == 1
+
+
+@pytest.mark.parametrize('solver', BACKENDS)
+def test_named_loss_allows_later_boundary_supply_without_a_growth_warning(solver):
+    model = Column(length=1.0, dx=0.5, tend=0.02, dt=0.01, streaming=True, **_options(solver))
+    model.add_species('S', theta=1.0, D=1.0, init_conc=0.0, top=Flux(0.0), bottom=Flux(0.0))
+    model.constants['k'] = -1.0
+    model.rates['R'] = '2.0 * S'
+    model.dcdt['S'] = 'k * R'
+    assert _growth_warnings(model, streaming=True) == []
+    assert_array_equal(model.state['S'], 0.0)
+    model.set_boundary('S', top=Flux(0.5))
+    assert _growth_warnings(model, streaming=True) == []
+    assert np.all(model.state['S'] > 0)
+
+
+@pytest.mark.parametrize('solver', BACKENDS)
+@pytest.mark.parametrize('top', (
+    ('flux', ([0.0, 0.01, 0.02], [0.0, 0.0, 1.0])),
+    [(0.0, 'flux', 0.0), (0.02, 'flux', 1.0)],
+), ids=('table', 'schedule'))
+def test_growth_warning_counts_planned_boundary_supply(solver, top):
+    model = Column(length=1.0, dx=0.5, tend=0.02, dt=0.01, streaming=True, **_options(solver))
+    model.add_species('S', theta=1.0, D=1.0, init_conc=0.0, top=Flux(0.0), bottom=Flux(0.0))
+    model.constants['k'] = 1.0
+    model.rates['R'] = '2.0 * S'
+    model.dcdt['S'] = 'k * R'
+    model.set_boundary('S', top=top)
+    assert _growth_warnings(model, streaming=True) == []
+    assert_array_equal(model.state['S'], 0.0)
+
+
 # An explicit solver reads the plain value, also in a model that keeps the old reads for the other solvers.
 @pytest.mark.parametrize('method', ('rk4', 'butcher5'))
 def test_explicit_solver_warns_with_a_repeated_name(method):
     model = _batch((method, None), {'B': 0.0}, 'mu * B', {'B': 'R'}, {'mu': 1.0, 'R': 8.314})
     assert len(_growth_warnings(model)) == 1
+
+
+@pytest.mark.parametrize('method', ('rk4', 'butcher5'))
+def test_explicit_solver_growth_warning_names_a_ph_species(method):
+    model = Batch(0.06, 0.02, ode_method=method)
+    model.add_species('pH', 0.0)
+    model.dcdt['pH'] = 'pH'
+    messages = _growth_warnings(model)
+    assert len(messages) == 1 and "['pH']" in messages[0]
+
+
+@pytest.mark.parametrize('method', ('rk4', 'butcher5'))
+def test_growth_warning_uses_species_instead_of_same_named_constants(method):
+    supplied = _batch((method, None), {'A': 0.0, 'Z': 1.0}, 'A', {'A': 'R + Z'}, {'Z': 0.0})
+    assert _growth_warnings(supplied) == []
+    assert supplied.species['A'].concentration[0, -1] > 0
+
+    self_growth = _batch((method, None), {'A': 0.0}, 'A', {'A': 'A'}, {'A': -1.0})
+    assert len(_growth_warnings(self_growth)) == 1
 
 
 @pytest.mark.parametrize('top, bottom, partition, count', (

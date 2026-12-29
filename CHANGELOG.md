@@ -5,6 +5,12 @@ All notable changes to PorousMediaLab will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.37.2] - 2026-12-29
+
+### Fixed
+- The warning for species that start at 0 and only grow from themselves now reads the value of a named constant, as it already does for a number written into the expression. For example, with `R = 'B'` and a negative `k`, `dcdt['B'] = 'k*R'` no longer gives the warning, and `'-k*R'` now does.
+- The same warning now checks which parts of a term can be negative. With `non_negative_rates=True`, the default, a rate cannot. With `False`, a rate that has terms of both signs counts as both, and so does a function in both cases. A factor such as `log(X)` or `(X - 1)**3` also counts as both, and so does a species with `negative_policy='allow'`. Results do not change.
+
 ## [4.37.1] - 2026-12-29
 
 ### Fixed
