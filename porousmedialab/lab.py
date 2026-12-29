@@ -3072,6 +3072,8 @@ class Lab:
     def change_concentration_profile(self, element, i, new_profile):
         """Replace a species concentration profile at time step ``i``.
 
+        ``mass_balance()`` does not count the replacement, so a change in mass leaves a residual.
+
         Args:
             element (str): Name of the species.
             i (int): Time-step index.
@@ -3081,20 +3083,23 @@ class Lab:
         self._require_history("change_concentration_profile")
         species = self.species[element]
         history = species['concentration'][:, i]
+        candidate = np.asarray(new_profile)
+        if candidate.dtype.kind not in 'biuf':
+            raise TypeError("new_profile must contain real numbers")
+        if candidate.dtype.kind != 'f':
+            candidate = candidate.astype(float)
+        if candidate.shape != history.shape:
+            candidate = np.broadcast_to(candidate, history.shape).copy()
         if self._negative_policies()[element] == 'raise':
-            candidate = np.broadcast_to(np.asarray(new_profile, dtype=float), history.shape)
-            self._check_negative('input', i, {element: candidate}, self.profiles)
+            self._check_negative('input', i, {element: candidate.astype(float, copy=False)}, self.profiles)
 
         if species.get('bc_top_type') is None or (
                 species['int_transport'] and self._is_equilibrium_species(element)):
-            history[:] = np.asarray(new_profile, dtype=history.dtype)
+            history[:] = candidate
             self.profiles[element] = history
             if species['int_transport']:
                 self._update_transport_rhs(element)
         else:
-            candidate = np.asarray(new_profile)
-            if candidate.shape != history.shape:
-                candidate = np.broadcast_to(candidate, history.shape).copy()
             self.profiles[element] = candidate
             self.update_matrices_due_to_bc(element, i)
 
