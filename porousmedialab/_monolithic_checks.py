@@ -69,8 +69,6 @@ class Watch:
 
     def __init__(self, program, reservoir):
         self.program = program
-        eligibility = np.asarray(program.ir.established_crossings)
-        self.established = (eligibility[:, None] != 0, eligibility == 2) if eligibility.size else None
         # Feeds act on free unknowns. A reservoir unknown takes the share eps.
         self.unit = np.where(reservoir.pinned_eff, 0.0, 1.0)
         for k, s in enumerate(reservoir.res_idx):
@@ -111,46 +109,48 @@ class Watch:
 
     def share(self, h, Y, Ynew, K0, K1, J_chem, rtol, atol):
         """Return 1 to accept the step, or the share of it to retry."""
+        # A clamp in the expanded list cannot excuse a retry of the original list.
         share = 1.0
-        if self.established is not None:
-            share = self._share(h, Y, Ynew, K0, K1, J_chem, rtol, atol, *self.established)
-        return min(share, self._share(h, Y, Ynew, K0, K1, J_chem, rtol, atol))
+        for start, stop in self.program.ir.crossing_lists:
+            share = min(share, self._share(h, Y, Ynew, K0, K1, J_chem, rtol, atol,
+                                           self.g[start:stop], self.G[start:stop], self.D[:, start:stop]))
+        return share
 
-    def _share(self, h, Y, Ynew, K0, K1, J_chem, rtol, atol, may_stop=True, may_open=True):
-        g, fed = self.g, (self.D != 0.0).any(axis=0)
+    def _share(self, h, Y, Ynew, K0, K1, J_chem, rtol, atol, g, G, D):
+        fed = (D != 0.0).any(axis=0)
         # The compiled sum skips the same zeros and has separate products too. np.einsum can fuse them, which hides an overflow.
-        mid, end = (g + np.where((self.G != 0.0) & (change != 0.0), self.G * change, 0.0).sum(axis=1)
+        mid, end = (g + np.where((G != 0.0) & (change != 0.0), G * change, 0.0).sum(axis=1)
                     for change in (K0, 0.5 * (K0 + K1)))
-        stops = fed & (g > 0.0) & ~((mid >= 0.0) & (end >= 0.0)) & may_stop
+        stops = fed & (g > 0.0) & ~((mid >= 0.0) & (end >= 0.0))
         share = 1.0
         for n in np.flatnonzero(stops.any(axis=0)):
             scale = atol + rtol * np.maximum(np.abs(Y[:, n]), np.abs(Ynew[:, n]))
             off, x, m, e = stops[:, n], g[:, n], mid[:, n], end[:, n]
             amount = 0.5 * (_below(x, m) + _below(m, e))
-            norm = np.max(h * (np.abs(self.D[:, off, n]) @ amount[off]) / scale)
+            norm = np.max(h * (np.abs(D[:, off, n]) @ amount[off]) / scale)
             if norm <= 1.0:
                 continue
             roots = np.where(m >= 0.0, 0.5 + 0.5 / (1.0 - e / m), 0.5 / (1.0 - m / x))[off]
             if np.isfinite(norm):
                 # Clamps with less than an equal share of a unit set neither the retry nor the time of a takeover.
-                own = np.max(h * np.abs(self.D[:, off, n]) * amount[off] / scale[:, None], axis=0)
+                own = np.max(h * np.abs(D[:, off, n]) * amount[off] / scale[:, None], axis=0)
                 roots = roots[own >= min(1.0 / len(own), np.max(own))]
-            on = fed[:, n] & (x <= 0.0) & may_open
+            on = fed[:, n] & (x <= 0.0)
             amount = np.where(on, 0.5 * (_below(-x, -m) + _below(-m, -e)), amount)
             on &= ~(amount <= 0.0)
             rest = 1.0 - np.max(roots)
-            if not (np.isfinite(norm) and on.any() and self._takes_over(h, n, off, on, amount, rest, J_chem[n], scale)):
+            if not (np.isfinite(norm) and on.any() and self._takes_over(h, n, off, on, amount, rest, J_chem[n], scale, G, D)):
                 share = min(share, max(_MIN_SHARE, np.min(roots)), _MAX_SHARE)
         return share
 
-    def _takes_over(self, h, n, off, on, amount, rest, J, scale):
+    def _takes_over(self, h, n, off, on, amount, rest, J, scale, G, D):
         """True if switching the clamps at their crossings changes little.
 
         The change acts for the rest of the step after the latest crossing. An earlier crossing
         acts longer, so this damps its effect too little and errs on the side of a retry.
         """
         both = off | on
-        D, G = self.D[:, both, n], self.G[both][..., n]
+        D, G = D[:, both, n], G[both][..., n]
         matrix = np.eye(len(J)) - 0.5 * h * rest * (self.unit[:, n, None] * J + (D * np.where(on[both], 1.0, -1.0)) @ G)
         rhs = h * (D @ amount[both])
         if not (np.isfinite(matrix).all() and np.isfinite(rhs).all()):
@@ -510,12 +510,11 @@ def _takes_over(h, rest, J, g, G, D, unit, amount, scale, matrix, pivots, b):
 
 
 @jit
-def _node_share(h, y, trial, K0, K1, J, g, G, D, unit, rtol, atol, amount, zero, own, scale, matrix, pivots, b,
-                eligible=None):
+def _node_share(h, y, trial, K0, K1, J, g, G, D, unit, rtol, atol, amount, zero, own, scale, matrix, pivots, b):
     stops = False
     for r in range(len(g)):
         amount[r] = own[r] = 0.0
-        if g[r] > 0.0 and (eligible is None or eligible[r] != 0) and _is_fed(D, unit, r):
+        if g[r] > 0.0 and _is_fed(D, unit, r):
             mid, end = _path(g[r], G[r], K0, K1)
             if not (mid >= 0.0 and end >= 0.0):
                 amount[r] = 0.5 * (_below(g[r], mid) + _below(mid, end))
@@ -549,7 +548,7 @@ def _node_share(h, y, trial, K0, K1, J, g, G, D, unit, rtol, atol, amount, zero,
     if norm < np.inf:
         starts = False
         for r in range(len(g)):
-            if g[r] <= 0.0 and (eligible is None or eligible[r] == 2) and _is_fed(D, unit, r):
+            if g[r] <= 0.0 and _is_fed(D, unit, r):
                 mid, end = _path(g[r], G[r], K0, K1)
                 amount[r] = 0.5 * (_below(-g[r], -mid) + _below(-mid, -end))
                 starts |= amount[r] > 0.0
@@ -560,14 +559,14 @@ def _node_share(h, y, trial, K0, K1, J, g, G, D, unit, rtol, atol, amount, zero,
 
 @jit
 def _crossing_share(h, Y, Ynew, K0, K1, J_chem, watch, rtol, atol):
-    _, g, G, D, _, unit, amount, zero, own, scale, matrix, pivots, b, established = watch
+    _, g, G, D, _, unit, amount, zero, own, scale, matrix, pivots, b = watch
     share = 1.0
     for n in range(Y.shape[0]):
-        if established.size:
-            share = min(share, _node_share(h, Y[n], Ynew[n], K0[n], K1[n], J_chem[n], g[n], G[n], D[n], unit[n],
-                                           rtol, atol, amount, zero, own, scale, matrix, pivots, b, established))
-        share = min(share, _node_share(h, Y[n], Ynew[n], K0[n], K1[n], J_chem[n], g[n], G[n], D[n], unit[n],
-                                       rtol, atol, amount, zero, own, scale, matrix, pivots, b))
+        for start, stop in _CROSSING_LISTS:
+            rows = slice(start, stop)
+            share = min(share, _node_share(h, Y[n], Ynew[n], K0[n], K1[n], J_chem[n], g[n, rows], G[n, rows],
+                                           D[n, :, rows], unit[n], rtol, atol, amount[rows], zero[rows],
+                                           own[rows], scale, matrix, pivots, b))
     return share
 
 
@@ -580,9 +579,8 @@ def _new_watch(N, S, pinned_eff, res_idx, res_eps):
     for k in range(res_idx.shape[0]):
         unit[0, res_idx[k]] = res_eps[k]
     R = _CROSSINGS
-    established = np.array(_ESTABLISHED_CROSSINGS, dtype=np.int8)
     return (np.empty(S), np.empty((N, R)), np.empty((N, R, S)), np.empty((N, S, R)), np.empty(R),
-            unit, np.empty(R), np.empty(R), np.empty(R), np.empty(S), np.empty((S, S)), np.empty(S, dtype=np.int64), np.empty(S), established)
+            unit, np.empty(R), np.empty(R), np.empty(R), np.empty(S), np.empty((S, S)), np.empty(S, dtype=np.int64), np.empty(S))
 """
 
 # ``ftmp`` carries the watch arrays through the driver.
