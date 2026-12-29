@@ -745,6 +745,7 @@ class _Tangents:
         legacy_signs = {i: sign for i, _, sign, _ in legacy}
         clamps = {i for i, _, _, _ in automatic} | legacy_signs.keys()
         written, signs, contains_clamp = {}, {}, {}
+        dropped = set()
         for i in reachable:
             op, args, _ = nodes[i]
             self._nonneg(i)
@@ -752,9 +753,9 @@ class _Tangents:
             signs[i] = legacy_signs[i] if i in legacy_signs else self._strict_sign(i, signs)
             if op == 'where' and i not in legacy_signs:
                 self._match_new_where(i, args, signs, contains_clamp, clamps, written)
-            self._follow_clamp(i, op, args, signs, clamps, written, rates, i in in_rates)
+            self._follow_clamp(i, op, args, signs, clamps, written, rates, i in in_rates, dropped)
             contains_clamp[i] = i in clamps or any(map(contains_clamp.get, args))
-        return written
+        return {i: watch for i, watch in written.items() if i not in dropped}
 
     def _match_new_where(self, index, args, signs, contains_clamp, clamps, written):
         sides = self._sides(*args)
@@ -791,13 +792,13 @@ class _Tangents:
         parts = {'where': args[1:], 'pow': args[:1]}.get(op, args if op in _PRESERVE_NONNEG else ())
         return bool(parts) and all(map(nonneg.get, parts))
 
-    def _follow_clamp(self, index, op, args, signs, clamps, written, rates, in_rate):
+    def _follow_clamp(self, index, op, args, signs, clamps, written, rates, in_rate, dropped):
         sides = {'neg': (0,), 'mul': (0, 1), 'div': (0,)}.get(op, ())
         if not sides or not any(arg in clamps for arg in args):
             return
         clamps.add(index)
         if len(args) == 2 and all(arg in clamps for arg in args):
-            if self._drop_named_product_watches(args, sides, written):
+            if self._drop_named_product_watches(args, sides, written, dropped):
                 signs[index] = 0
             return
         self._continue_new_clamp(index, op, args, sides, signs, written, rates, in_rate)
@@ -816,14 +817,11 @@ class _Tangents:
                 return
 
     @staticmethod
-    def _drop_named_product_watches(args, sides, written):
-        # A named exponent has a crossing only when its clamp is alone.
-        removed = False
-        for side in sides:
-            if args[side] in written and written[args[side]].named:
-                del written[args[side]]
-                removed = True
-        return removed
+    def _drop_named_product_watches(args, sides, written, dropped):
+        # Keep the source available to other uses until the traversal ends.
+        named = {args[side] for side in sides if args[side] in written and written[args[side]].named}
+        dropped.update(named)
+        return bool(named)
 
     def _new_crossing_entries(self, written):
         entries = []
