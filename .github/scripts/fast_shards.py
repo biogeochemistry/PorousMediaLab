@@ -13,13 +13,13 @@ HEAVY_FILES = (
         ("tests/test_ros3_crossing.py", 1, 2),
         "tests/test_argument_floor.py",
         "tests/test_streaming_step.py",
-        ("tests/test_monolithic_cycles.py", 1, 2),
     },
     {
         ("tests/test_monolithic_depletion.py", 2, 3),
         ("tests/test_reaction_backend.py", 1, 2),
     },
     {
+        ("tests/test_monolithic_cycles.py", 1, 2),
         "tests/test_monolithic_solver.py",
         "tests/test_negative_policy.py",
         "tests/test_zero_reads.py",
@@ -39,6 +39,7 @@ HEAVY_FILES = (
         "tests/test_species_atol.py",
     },
     {
+        "tests/test_clamp_spellings.py",
         "tests/test_nonuniform_column.py",
         "tests/test_relu_kink.py",
         "tests/test_ros3_lost_supply.py",
