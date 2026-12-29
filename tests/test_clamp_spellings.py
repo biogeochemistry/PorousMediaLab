@@ -360,6 +360,19 @@ def test_two_signed_uses_of_a_clamp_keep_their_feeds():
     np.testing.assert_array_equal(feeds[:, :, 0], [[1, -1], [1, 0], [0, 1]])
 
 
+@pytest.mark.parametrize(('one_list', 'auto'), ((False, False), (True, False), (True, True)))
+def test_named_power_in_a_product_keeps_the_watch_of_its_other_use(one_list, auto):
+    constants = dict(k=2.0, K=0.5, J=0.6, n=1.5)
+    functions = dict(F='where(Ca > K, (Ca / K - 1)**n, 0)', G='where(Co > J, Co / J - 1, 0)')
+    values = np.array([[0.4, 0.7], [0.5, 0.75]])
+    for rates in (dict(Q='k * F', P='F * G'), dict(P='F * G', Q='k * F')):
+        program = reaction_ir.compile_reactions(
+            ('Ca', 'Co'), functions, constants, rates, {'Ca': '-Q', 'Co': '-P'}, N=2,
+            one_list=one_list, non_negative_rates=auto)
+        _, _, arguments, _, feeds = program.rhs_jac_crossings(values, constants, np.arange(2))
+        independently_watched = np.all(feeds[0] == -1.0, axis=1)
+        assert np.any(independently_watched & (arguments < 0.0).any(axis=1))
+
 def test_independent_written_clamp_preserves_nested_automatic_feed_at_zero():
     model = Column(1, 0.5, 1, 1, streaming=True, coupling='monolithic',
                    ode_method='batched_stiff', reaction_backend='numpy', negative_policy='allow')

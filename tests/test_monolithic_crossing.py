@@ -440,6 +440,19 @@ def test_a_takeover_by_the_opposed_clamp_is_not_rejected(backend, monkeypatch):
     assert _work(new)[0] <= 1.05 * _work(old)[0]
 
 
+def test_a_clamp_with_no_value_below_the_threshold(backend):
+    column = _column(backend, dict(X=0.0, Ca=0.7, M=0.1),
+                     dict(R='k * where(Ca > K, sqrt(Ca - H) * (Ca / K - 1), 0)'),
+                     dict(X='1', Ca='0.2 - X - R', M='R'), dict(k=1e5, K=0.5, H=0.4),
+                     n=3, immobile=('X', 'Ca', 'M'), negative_policy='clip')
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RuntimeWarning)
+        _run(column)
+    reference = dict(Ca=0.18002917401788443, M=0.31997082598211524)
+    assert _error(column, reference) <= 1.0
+    assert column.monolithic_solver_stats.backend == backend
+
+
 def test_a_rate_that_stays_on_is_bitwise_unchanged(backend, monkeypatch):
     def build():
         return _late(backend, X=3.0, top='fixed', n=11)
