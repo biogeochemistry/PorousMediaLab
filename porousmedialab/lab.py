@@ -10,6 +10,7 @@ from inspect import currentframe
 import keyword
 from math import inf, isfinite, isnan
 from numbers import Real
+import operator
 import time
 from types import MappingProxyType
 import warnings
@@ -3072,7 +3073,8 @@ class Lab:
     def change_concentration_profile(self, element, i, new_profile):
         """Replace a species concentration profile at time step ``i``.
 
-        ``mass_balance()`` does not count the replacement, so a change in mass leaves a residual.
+        A replacement at index 0 sets the initial inventory. A later replacement that changes
+        the inventory leaves a residual in ``mass_balance()``.
 
         Args:
             element (str): Name of the species.
@@ -3080,13 +3082,21 @@ class Lab:
             new_profile (float or array-like): Scalar or vector of new concentrations.
         """
 
+        if isinstance(i, (bool, np.bool_)):
+            raise TypeError("i must be an integer time-step index")
+        i = operator.index(i)
         self._require_history("change_concentration_profile")
         species = self.species[element]
         history = species['concentration'][:, i]
         candidate = np.asarray(new_profile)
-        if candidate.dtype.kind not in 'biuf':
+        kind = candidate.dtype.kind
+        if kind not in 'biuf' and (
+            kind != 'O' or not all(isinstance(value, (Real, np.bool_))
+                                   and not isinstance(value, np.timedelta64)
+                                   for value in candidate.flat)
+        ):
             raise TypeError("new_profile must contain real numbers")
-        if candidate.dtype.kind != 'f':
+        if kind != 'f':
             candidate = candidate.astype(float)
         if candidate.shape != history.shape:
             candidate = np.broadcast_to(candidate, history.shape).copy()
