@@ -201,7 +201,9 @@ def _copy_slots(entries):
 def _profile_replacement(values, shape):
     profile = np.asarray(values)
     if profile.dtype.kind in 'cMm' or (
-        profile.dtype.kind == 'O' and any(value is None for value in profile.flat)
+        profile.dtype.kind == 'O' and any(
+            value is None or np.asarray(value).dtype.kind in 'cMm' for value in profile.flat
+        )
     ):
         raise TypeError("new_profile must contain real numbers")
     candidate = np.empty(shape)
@@ -3090,7 +3092,8 @@ class Lab:
         Args:
             element (str): Name of the species.
             i (int): Time-step index.
-            new_profile (float or array-like): Scalar or vector of new concentrations.
+            new_profile (float or array-like): A scalar, a vector with one value per node or
+                batch cell, or a single row of those values. Stored as ``float64``.
         """
 
         if isinstance(i, (bool, np.bool_)):

@@ -109,6 +109,7 @@ def test_negative_mobile_index_matches_positive_index_with_fixed_top():
 @pytest.mark.parametrize('case', [
     'shape', 'name', 'index', 'slice', 'bool', 'text', 'none', 'none_in_array',
     'complex', 'datetime', 'timedelta',
+    'object_complex', 'object_datetime', 'object_timedelta',
 ])
 def test_rejected_replacement_preserves_profile_and_history(kind, case):
     model = _model(kind)
@@ -131,13 +132,17 @@ def test_rejected_replacement_preserves_profile_and_history(kind, case):
         args = ('A', slice(0, 2) if case == 'slice' else True, 4.0)
         error = TypeError
     else:
+        others = [4.0] * (model.N - 1)
         invalid = {
             'text': ('invalid', ValueError),
             'none': (None, TypeError),
-            'none_in_array': ([None] + [4.0] * (model.N - 1), TypeError),
+            'none_in_array': ([None, *others], TypeError),
             'complex': (2.0 + 1.0j, TypeError),
             'datetime': (np.datetime64('2026-01-01'), TypeError),
             'timedelta': (np.timedelta64(2, 'D'), TypeError),
+            'object_complex': (np.array([*others, np.complex64(3.5 + 2.0j)], dtype=object), TypeError),
+            'object_datetime': (np.array([*others, np.datetime64('2026-01-01')], dtype=object), TypeError),
+            'object_timedelta': (np.array([*others, np.timedelta64(2, 'D')], dtype=object), TypeError),
         }
         profile_input, error = invalid[case]
         args = ('A', 1, profile_input)
