@@ -17,6 +17,9 @@ def _model(kind):
             model.add_species('A', theta=1.0, init_conc=1.0, mobile=False)
         else:
             model.add_species('A', theta=1.0, D=0.05, init_conc=1.0)
+            if kind == 'henry':
+                model.add_species('G', theta=1.0, D=0.05, init_conc=1.0)
+                model.henry_equilibrium('G', 'A', 1.0)
     model.dcdt['A'] = '2'
     return model
 
@@ -54,8 +57,20 @@ def test_integer_mobile_profile_matches_float_with_fractional_boundary():
     assert profiles[0] == profiles[1]
 
 
-@pytest.mark.parametrize('kind', ['batch', 'immobile', 'mobile'])
-@pytest.mark.parametrize('case', ['shape', 'name', 'index', 'text', 'none'])
+def test_henry_replacement_accepts_real_object_array():
+    model = _model('henry')
+    model.integrate_one_timestep(1)
+    expected = np.arange(model.N, dtype=float) + 2.0
+    index = np.int64(1 - len(model.time))
+
+    model.change_concentration_profile('A', index, expected.astype(object))
+
+    assert_array_equal(model.profiles['A'], expected)
+    assert_array_equal(model.species['A'].concentration[:, 1], expected)
+
+
+@pytest.mark.parametrize('kind', ['batch', 'immobile', 'mobile', 'henry'])
+@pytest.mark.parametrize('case', ['shape', 'name', 'index', 'slice', 'bool', 'text', 'none', 'none_in_array'])
 def test_rejected_replacement_preserves_profile_and_history(kind, case):
     model = _model(kind)
     model.integrate_one_timestep(1)
@@ -73,8 +88,12 @@ def test_rejected_replacement_preserves_profile_and_history(kind, case):
     elif case == 'index':
         args = ('A', len(model.time), np.full(model.N, 4.0))
         error = IndexError
+    elif case in ('slice', 'bool'):
+        args = ('A', slice(0, 2) if case == 'slice' else True, 4.0)
+        error = TypeError
     else:
-        args = ('A', 1, 'invalid' if case == 'text' else None)
+        invalid = {'text': 'invalid', 'none': None, 'none_in_array': [None] + [4.0] * (model.N - 1)}
+        args = ('A', 1, invalid[case])
         error = TypeError
 
     with pytest.raises(error):
