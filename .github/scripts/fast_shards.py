@@ -13,7 +13,6 @@ HEAVY_FILES = (
         ("tests/test_ros3_crossing.py", 1, 2),
         "tests/test_argument_floor.py",
         "tests/test_streaming_step.py",
-        ("tests/test_monolithic_cycles.py", 0, 2),
     },
     {
         ("tests/test_monolithic_depletion.py", 2, 3),
@@ -25,6 +24,7 @@ HEAVY_FILES = (
         "tests/test_zero_reads.py",
         "tests/test_clip_depletion.py",
         "tests/test_ros3_sparse.py",
+        ("tests/test_monolithic_cycles.py", 0, 2),
     },
     {
         ("tests/test_reaction_backend.py", 0, 2),

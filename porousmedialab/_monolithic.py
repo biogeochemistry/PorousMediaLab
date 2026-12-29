@@ -123,6 +123,7 @@ def discard_solves(work):
         work, discarded_solves=work.failed_solves + 1,
         discarded_attempts=work.attempts, discarded_accepted_steps=work.accepted_steps,
         failed_solves=0, failed_attempts=0, failed_accepted_steps=0, unresolved_crossings=0,
+        min_step=math.inf, max_step_taken=0.0,
     )
 
 
