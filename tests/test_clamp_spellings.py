@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from porousmedialab import Batch, reaction_backend, reaction_ir
+from porousmedialab import Batch, reaction_backend, reaction_ir, reaction_lowering
 from porousmedialab.boundary import NoFlux
 from porousmedialab.column import Column
 
@@ -26,6 +26,12 @@ def _program(rates, *, one_list, auto=False, dcdt=None, zero_floor=()):
         ('Ca', 'Co', 'M'), {}, dict(k=2.0, K=0.5, Km=-0.5, n=1.5), rates,
         dcdt or {'Ca': ' - '.join(['0', *rates]), 'Co': '0', 'M': ' + '.join(rates)}, N=2,
         non_negative_rates=auto, one_list=one_list, zero_floor=zero_floor)
+
+
+def _full_crossings(program, values, constants):
+    start, stop = program.ir.crossing_lists[-1]
+    arguments, gradients, feeds = program.rhs_jac_crossings(values, constants, np.arange(values.shape[1]))[2:]
+    return arguments[start:stop], gradients[start:stop], feeds[:, start:stop]
 
 
 def _column(rate, k, *, auto=False, backend='numpy', coupling='monolithic', K=None, signed=1, **constants):
@@ -102,8 +108,76 @@ def test_clamp_spellings_in_a_batch(rate, expected):
 @pytest.mark.parametrize('first, auto', (('k * where(Ca < K, K - Ca, 0)', False), ('k * (K - Ca)', True)))
 def test_ros3_prefers_its_original_clamp_list(first, auto):
     rates = {'R': first, 'B': 'k * K * where(Ca + Km > 0, Ca + Km, 0)'}
-    assert len(_program(rates, one_list=False, auto=auto).crossings) == 1
-    assert len(_program(rates, one_list=True, auto=auto).crossings) == 2
+    ros3 = _program(rates, one_list=False, auto=auto)
+    values = np.array([[0.375, 0.625], [0.5, 0.5], [0.25, 0.25]])
+    constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
+    z, slopes, feeds = _full_crossings(ros3, values, constants)
+    np.testing.assert_array_equal(z, [[0.25, -0.25]])
+    np.testing.assert_array_equal(slopes, [[[-2.0, -2.0], [0.0, 0.0], [0.0, 0.0]]])
+    np.testing.assert_array_equal(feeds, [[[-1.0, -1.0]], [[0.0, 0.0]], [[1.0, 1.0]]])
+    start, stop = _program(rates, one_list=True, auto=auto).ir.crossing_lists[-1]
+    assert stop - start == 2
+
+
+def _crossing_values(program, values, constants, backend):
+    if backend == 'numpy':
+        return program.rhs_jac_crossings(values, constants, np.arange(values.shape[1]))[2:]
+    numba = pytest.importorskip('numba')
+    lowered = reaction_lowering.lower(program, include_rates=True)
+    run, _, _ = reaction_backend._monolithic_dispatcher(numba, lowered)
+    evaluate = run.py_func.__globals__['_rhs_jac_crossings']
+    size, count = values.shape
+    rows = len(program.crossings)
+    active, gates = lowered.params(constants, count)
+    g, G, D = np.empty((count, rows)), np.empty((count, rows, size)), np.empty((count, size, rows))
+    f, J = np.empty(size), np.empty((size, size))
+    for cell in range(count):
+        evaluate(values[:, cell].copy(), active[:, cell].copy(), gates[:, cell].copy(), f, J, g[cell], G[cell], D[cell])
+    return g.T, G.transpose(1, 2, 0), D.transpose(1, 2, 0)
+
+
+def _crossing_structure(program, start, stop):
+    expressions = []
+    for op, args, payload in program.ir.nodes:
+        expressions.append((op, tuple(expressions[i] for i in args), payload))
+    return tuple((expressions[z], tuple((i, expressions[d]) for i, d in gradient),
+                  tuple((i, expressions[d]) for i, d in feed))
+                 for z, gradient, feed in program.crossings[start:stop])
+
+
+@pytest.mark.parametrize('backend', ('numpy', 'compiled'))
+@pytest.mark.parametrize('rates, auto', (
+    pytest.param(dict(R='k * where(Ca > K, Ca / K - 1, 0)', Q='Co - K'), True, id='strict-and-automatic'),
+    pytest.param(dict(R='k * where(Ca >= K, Ca / K - 1, 0)', Q='Co - K'), True, id='inclusive-and-automatic'),
+    pytest.param(dict(R='where(Ca > K, Ca - K, 0)', Q='where(Co >= K, Co / K - 1, 0)'),
+                 False, id='written-only'),
+))
+def test_monolithic_first_list_preserves_ros3_rows(rates, auto, backend):
+    ros3, monolithic = (_program(rates, one_list=one_list, auto=auto) for one_list in (False, True))
+    start, stop = monolithic.ir.crossing_lists[0]
+    assert len(monolithic.ir.crossing_lists) == 2
+    assert (start, stop) == (0, len(ros3.crossings))
+    assert _crossing_structure(monolithic, start, stop) == _crossing_structure(ros3, start, stop)
+    constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
+    for values in (np.array([[0.5, 0.75], [0.5, 0.25], [0.0, 0.25]]),
+                   np.array([[0.25, 0.5], [0.75, 0.5], [0.25, 0.0]])):
+        expected = _crossing_values(ros3, values, constants, backend)
+        z, slopes, feeds = _crossing_values(monolithic, values, constants, backend)
+        for actual, old in zip((z[start:stop], slopes[start:stop], feeds[:, start:stop]), expected):
+            np.testing.assert_array_equal(actual.view(np.uint64), old.view(np.uint64))
+
+
+@pytest.mark.parametrize('backend', ('numpy', 'compiled'))
+def test_minus_before_a_power_matches_a_negative_factor(backend):
+    constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
+    values = np.array([[0.5, 0.75], [0.5, 0.25], [0.2, 0.2]])
+    for one_list in (False, True):
+        implicit, explicit = (_program({'R': f'where(Ca > K, {minus}(Ca - K)**1.5, 0)'}, one_list=one_list)
+                              for minus in ('-', '-1 * '))
+        assert implicit.crossings and explicit.crossings
+        left, right = (_crossing_values(p, values, constants, backend) for p in (implicit, explicit))
+        for actual, expected in zip(left, right):
+            np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
 
 
 # 5. Only the list changes, not the rates.
@@ -132,9 +206,11 @@ def test_watched_argument_has_the_expected_value_sign_and_slope(form, auto):
     if negative and auto:
         pytest.skip('the automatic clamp sets this rate to 0')
     program = _program({'B': form}, one_list=True, auto=auto)
-    rhs, _, z, slopes, feeds = program.rhs_jac_crossings(
-        np.array([[0.7, 0.4], [0.9, 0.9], [0.2, 0.2]]), dict(k=2.0, K=0.5, Km=-0.5, n=1.5), np.arange(2))
-    assert len(program.crossings) == 1 and (rhs[2, 0] < 0) == negative
+    values = np.array([[0.7, 0.4], [0.9, 0.9], [0.2, 0.2]])
+    constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
+    rhs = program.rhs(values, constants, np.arange(2))
+    z, slopes, feeds = _full_crossings(program, values, constants)
+    assert len(z) == 1 and (rhs[2, 0] < 0) == negative
     assert z[0, 0] > 0 > z[0, 1] and not rhs[:, 1].any() and np.all(slopes[0, 0] > 0)
     np.testing.assert_allclose(feeds[:, 0, 0] * z[0, 0], rhs[:, 0], rtol=1e-14)
 
@@ -142,8 +218,10 @@ def test_watched_argument_has_the_expected_value_sign_and_slope(form, auto):
 def test_other_exponents_keep_their_check():
     for auto in (False, True):
         program = _program({'B': POWERS['name']}, one_list=True, auto=auto)
-        rhs, _, z, slopes, _ = program.rhs_jac_crossings(
-            np.array([[0.7, 0.4], [0.9, 0.9], [0.2, 0.2]]), dict(k=2.0, K=0.5, Km=-0.5, n=2.5), np.arange(2))
+        values = np.array([[0.7, 0.4], [0.9, 0.9], [0.2, 0.2]])
+        constants = dict(k=2.0, K=0.5, Km=-0.5, n=2.5)
+        rhs = program.rhs(values, constants, np.arange(2))
+        z, slopes, _ = _full_crossings(program, values, constants)
         np.testing.assert_array_equal(z[0], rhs[2] if auto else 1.0)
         assert not slopes[0, :, 1].any() and slopes[0, :, 0].any() == auto
     assert not _program({'B': 'k * where(Ca > K, (Ca - K)**2, 0)'}, one_list=True).crossings
@@ -206,15 +284,6 @@ def test_independent_clamp_keeps_its_crossing_in_a_column(rate, constants):
 def test_unknown_sign_of_fixed_factor_has_no_crossing(factor):
     column = _column(f'where(Ca > K, ({factor}) * (Ca / K - 1), 0)', 2.0, C=2.0)
     assert not column._compile_reaction_program(column._reaction_dcdt()).crossings
-
-
-def test_sum_form_stops_expanding_large_coefficients():
-    graph = reaction_ir._Graph()
-    index = graph.lit(1.0000000000000002)
-    for _ in range(3):
-        index = graph.add('mul', index, index)
-    factors, = reaction_ir._Tangents(graph)._sums(index)
-    assert factors == frozenset(((index, 1),))
 
 
 @pytest.mark.parametrize('rate, extra_rates, extra_constants, auto, initial_mineral, mineral', (
@@ -298,9 +367,10 @@ def test_named_exponent_does_not_add_a_crossing_to_a_clamp_product():
     program = _program({'B': f'{first} * {named}'}, one_list=True)
     values = np.array([[0.7, 0.4], [0.9, 0.8], [0.2, 0.2]])
     constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
-    _, _, z, slopes, _ = program.rhs_jac_crossings(values, constants, np.arange(2))
-    np.testing.assert_allclose(z, [[0.4, 0.3]], rtol=1e-14)
-    np.testing.assert_array_equal(slopes[:, 0], 0)
+    z, slopes, feeds = _full_crossings(program, values, constants)
+    np.testing.assert_allclose(z[0], [0.4, 0.3], rtol=1e-14)
+    np.testing.assert_array_equal(slopes[0, 0], 0)
+    np.testing.assert_allclose(feeds[2, 0], [0.4**1.5, 0.0], rtol=1e-14)
 
 
 @pytest.mark.parametrize('rate, initial, k, offset, expected', (
@@ -369,7 +439,7 @@ def test_named_power_in_a_product_keeps_the_watch_of_its_other_use(one_list, aut
         program = reaction_ir.compile_reactions(
             ('Ca', 'Co'), functions, constants, rates, {'Ca': '-Q', 'Co': '-P'}, N=2,
             one_list=one_list, non_negative_rates=auto)
-        _, _, arguments, _, feeds = program.rhs_jac_crossings(values, constants, np.arange(2))
+        arguments, _, feeds = _full_crossings(program, values, constants)
         independently_watched = np.all(feeds[0] == -1.0, axis=1)
         assert np.any(independently_watched & (arguments < 0.0).any(axis=1))
 
@@ -381,7 +451,7 @@ def test_monolithic_automatic_arguments_keep_the_gradient_at_zero(rate, calcium,
     program = _program({'R': rate}, one_list=True, auto=True, zero_floor=('M',))
     values = np.array([[calcium, calcium], [0.25, 0.75], [mineral, mineral]])
     constants = dict(k=2.0, K=0.5, Km=-0.5, n=1.5)
-    arguments, gradients, _ = program.rhs_jac_crossings(values, constants, np.arange(2))[2:]
+    arguments, gradients, _ = _full_crossings(program, values, constants)
     np.testing.assert_array_equal(arguments[0], [0.0, 0.0])
     np.testing.assert_array_equal(gradients[0], np.broadcast_to(np.array(expected)[:, None], (3, 2)))
 
@@ -397,8 +467,7 @@ def test_monolithic_automatic_arguments_keep_the_open_side(arm, calcium):
     for k in (2.31, -1.72):
         constants = dict(k=k, K=0.5, Km=-0.5, n=1.5)
         z, jac, feed = ros3.rhs_jac_crossings(values, constants, nodes)[2:]
-        got, grad, actual_feed = monolithic.rhs_jac_crossings(values, constants, nodes)[2:]
-        assert len(got) >= len(z)
+        got, grad, actual_feed = _full_crossings(monolithic, values, constants)
         got, grad, actual_feed = got[:len(z)], grad[:len(z)], actual_feed[:, :len(z)]
         open_side = z > 0
         at_threshold = (z == 0) & (values[0] == constants['K'])

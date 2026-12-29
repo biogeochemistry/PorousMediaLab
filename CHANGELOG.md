@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The monolithic and ROS3 solvers recognize more spellings of clamped reaction rates, including scaled threshold differences, minus signs inside `where()`, and powers from 1 to below 2. In 900 mixed columns, stops fell from 172 to 4, results more than five tolerance units off fell from 46 to 1, and results within one unit rose from 624 to 881. In 4,800 one-cell batches, results more than five units off fell from 158 to 69 and results within one unit rose from 2,443 to 2,528. In 471 batches with a shared clamp, results within one unit rose from 350 to 471. In 678 one-node columns with supply ending during the step and `negative_policy='allow'`, stops fell from 36 to 13, results more than five units off fell from 167 to 44, and results within one unit rose from 425 to 578.
 
 ### Changed
-- Compiled models whose crossing program changes recompile once. The guide now gives tested advice for species that rest below `atol` with `coupling='monolithic'`.
+- Compiled monolithic models with clamped rates recompile once. Some compiled `batched_stiff` models with hand-written clamps recompile once too. The guide now gives tested advice for species that rest below `atol` with `coupling='monolithic'`.
 
 ## [4.37.0] - 2026-12-29
 

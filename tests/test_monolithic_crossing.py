@@ -10,6 +10,7 @@ import pytest
 
 from porousmedialab import (
     Column, Fixed, MonolithicSolverError, NoFlux, Reservoir, _monolithic, _monolithic_checks, reaction_backend,
+    reaction_ir, reaction_lowering,
 )
 
 TOLERANCES = {'default': (1e-3, 1e-6), 'tight': (1e-6, 1e-10)}
@@ -344,22 +345,21 @@ def _compiled(column):
     return run.py_func.__globals__
 
 
-def _share(backend, g, G, D, K0, K1, J=0.0, trial=0.0, atol=1.0, established=()):
+def _share(backend, g, G, D, K0, K1, J=0.0, trial=0.0, atol=1.0):
     """The share that a step of size 1 from zero may keep. One node, one species."""
     g, G, D = np.array(g, float), np.array(G, float)[:, None], np.array(D, float)[None, :]
     y, trial, K0, K1, atol, unit = (np.array([v], float) for v in (0.0, trial, K0, K1, atol, 1.0))
     J, rtol, size = np.array([[J]], float), 1e-3, len(g)
     if backend == 'numpy':
-        program = SimpleNamespace(ir=SimpleNamespace(established_crossings=established))
+        program = SimpleNamespace(ir=SimpleNamespace(crossing_lists=((0, size),)))
         reservoir = SimpleNamespace(pinned_eff=np.zeros((1, 1), bool), res_idx=(), eps=())
         watch = _monolithic_checks.Watch(program, reservoir)
         watch.g, watch.G, watch.D = g[:, None], G[..., None], D[..., None]
         with np.errstate(all='ignore'):
             return watch.share(1.0, y[:, None], trial[:, None], K0[:, None], K1[:, None], J[None], rtol, atol)
-    names = _compiled(_run(_late('compiled')))
-    watch = (np.empty(1), g[None], G[None], D[None], np.empty(size), unit[None], *np.empty((3, size)),
-             np.empty(1), np.empty((1, 1)), np.empty(1, np.int64), np.empty(1), np.asarray(established, dtype=np.int8))
-    return names['_crossing_share'](1.0, y[None], trial[None], K0[None], K1[None], J[None], watch, rtol, atol)
+    return _compiled(_run(_late('compiled')))['_node_share'](
+        1.0, y, trial, K0, K1, J, g, G, D, unit, rtol, atol, *np.empty((3, size)), np.empty(1), np.empty((1, 1)),
+        np.empty(1, np.int64), np.empty(1))
 
 
 def test_the_limits_of_one_node(backend):
@@ -377,14 +377,54 @@ def test_the_limits_of_one_node(backend):
     assert _share(backend, [1], [1], [1e5], 0, -2.02) == 0.98
 
 
-@pytest.mark.parametrize('established, expected', (
-    pytest.param((2, 0), 0.5, id='new-opening'),
-    pytest.param((0, 0), 1.0, id='both-new'),
-    pytest.param((2, 2), 1.0, id='both-established'),
-    pytest.param((2, 1), 0.5, id='extended-opening'),
-))
-def test_new_openings_cannot_override_an_established_retry(backend, established, expected):
-    assert _share(backend, [1, -1], [1, -1], [16, -8.4], -1, -3, J=7.6, established=established) == expected
+def test_retry_when_an_inclusive_clamp_starts_at_the_threshold(backend):
+    column = _column(backend, dict(X=16384.0, Y=1.0),
+                     dict(A='0.5 - t', B='t - 0.5', C='where(X >= 16384, t, 0)', D='where(X > 16384, t, 0)'),
+                     dict(X='1', Y='A - B + C - D - 0.5 + t**2 * (1 - t)'), {}, n=3, immobile=('X', 'Y'))
+    column.functions['t'] = 'X - 16384'
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RuntimeWarning)
+        _run(column)
+    expected = 0.5827954444449767 if backend == 'numpy' else 0.5827954444449687
+    assert_array_equal(column.profiles['Y'], np.full(column.N, expected))
+    assert column.monolithic_solver_stats.attempts == 11
+    assert column.monolithic_solver_stats.backend == backend
+
+
+def test_retry_uses_the_original_feeds_after_tangent_projection(backend):
+    species = ('A', 'B', 'C', 'M', 'S')
+    constants = dict(K=0.5, T=5e-16, q=1e14)
+    rates = dict(P='A - K', O='K - B', Q='q * where(M < T, 2 * (T - M), 0)')
+    rhs = dict(A='-0.3', B='-0.3', C='-0.18', M='1.5e-15', S='-P + 2 * O - Q')
+    program = reaction_ir.compile_reactions(
+        species, {}, constants, rates, rhs, N=1, non_negative_rates=True, one_list=True, zero_floor=('M',))
+    y = np.array([[0.6], [0.6], [0.55], [-1e-8], [1.0]])
+    delta = np.array([[-0.3], [-0.3], [-0.15], [1.5e-15], [0.0]])
+    atol = np.full(len(species), 1e-6)
+    band = _monolithic._tangent_band(np.full(len(species), np.nan), atol)
+    band[0][3, 0] = -1e-7
+    tangent = _monolithic._tangent_state(y, delta, band)
+    trial = y + delta
+    pinned = np.zeros_like(y, dtype=bool)
+    if backend == 'numpy':
+        watch = _monolithic_checks.Watch(program, SimpleNamespace(pinned_eff=pinned, res_idx=()))
+        watch.rhs_jac(y, constants, np.arange(1))
+        _, jac = watch.rhs_jac(tangent, constants, np.arange(1), tangent=True)
+        with np.errstate(all='ignore'):
+            share = watch.share(1.0, y, trial, delta, delta, jac, 1e-3, atol)
+    else:
+        numba = pytest.importorskip('numba')
+        lowered = reaction_lowering.lower(program, include_rates=True)
+        run, _, _ = reaction_backend._monolithic_dispatcher(numba, lowered)
+        kernels = run.py_func.__globals__
+        watch = kernels['_new_watch'](1, len(species), pinned, np.empty(0, np.int64), np.empty(0))
+        params = tuple(a[:, 0].copy() for a in lowered.params(constants, 1))
+        f, jac = np.empty(len(species)), np.empty((1, len(species), len(species)))
+        evaluate = kernels['_rhs_jac_crossings']
+        evaluate(y[:, 0].copy(), *params, f, jac[0], watch[1][0], watch[2][0], watch[3][0])
+        evaluate(tangent[:, 0].copy(), *params, f, jac[0], watch[4], watch[2][0], watch[3][0])
+        share = kernels['_crossing_share'](1.0, y.T, trial.T, delta.T, delta.T, jac, watch, 1e-3, atol)
+    assert share == pytest.approx(1 / 6, abs=1e-15, rel=0)
 
 
 STEEP = (dict(A=32768.0, B=32768.0, X=32768.0, P=1.0), dict(R='a * (B - A) + c - d * (X - x)'),
