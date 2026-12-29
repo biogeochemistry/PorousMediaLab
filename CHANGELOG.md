@@ -5,6 +5,19 @@ All notable changes to PorousMediaLab will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.36.2] - 2026-12-29
+
+### Fixed
+- `change_concentration_profile()` now replaces the stored profile for an immobile column species and uses it from the next step.
+- `change_concentration_profile()` now works in a `Batch` and broadcasts a scalar to every cell.
+- Profile replacement checks the species, time index, and shape before applying the change.
+- `reset()` clears a scheduled boundary end value left over from a failed step.
+- Fixed-step run-out warnings name the species with the largest fall even with a tiny explicit negative tolerance.
+
+### Changed
+- The export guide documents rate reconstruction, stored rate expressions and string constants, and the omission of depth coordinates from HDF5.
+- The numerical checks guide states when grid spacing and stretch are reported and clarifies the rule for regular power exponents.
+
 ## [4.36.1] - 2026-12-29
 
 ### Changed

@@ -95,13 +95,16 @@ chk_df = column.check().to_dataframe()
 column.save_results_in_hdf5("results.h5")
 ```
 
-The HDF5 archive stores:
+Saving calls `reconstruct_rates()` before writing the archive. The archive stores the following entries.
 
-- `time` (and `x` for columns)
+- `time` (the time coordinate)
 - `concentrations` (all species)
-- `estimated_rates` (calculated or reconstructed rates)
-- `parameters` (model constants)
+- `estimated_rates` (reconstructed rates)
+- `rates` (rate expressions)
+- `parameters` (model constants as strings)
 - Root attributes `units_length`, `units_time`, and `units_concentration` when units are declared
+
+The archive omits the column depth coordinate `x`. Use `to_xarray()` or `to_netcdf()` to export it.
 
 Read unit metadata back with:
 

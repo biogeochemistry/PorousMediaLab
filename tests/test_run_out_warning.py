@@ -356,3 +356,33 @@ def test_transport_undershoot_consumed_warns_with_reaction_fall_only(method, mon
     ) in msg
     assert f'The reactions took {fall[node]:.6g} too much' in msg
     assert f'{-raw[node]:.6g}' not in msg
+
+
+@pytest.mark.parametrize('method', EXPLICIT)
+def test_run_out_names_largest_fall_with_tiny_explicit_tolerance(method):
+    model = Batch(0.125, 0.125, method, negative_tol=1e-320)
+    model.add_species('A', 0.125)
+    model.add_species('B', 0.125)
+    model.dcdt.update(A='-2', B='-9')
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        model.solve(verbose=False)
+
+    assert [entry.category for entry in caught] == [ReactionStepWarning]
+    assert "'B' ran out" in str(caught[0].message)
+
+
+@pytest.mark.parametrize('method', EXPLICIT)
+def test_negative_start_with_sub_tolerance_reaction_fall_stays_silent(method):
+    model = Batch(0.125, 0.125, method, negative_tol=1 / 128)
+    model.add_species('A', -1.0)
+    model.dcdt['A'] = '-1/32'  # 1/256 further fall, about 1 unit clipped in total.
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        model.solve(verbose=False)
+
+    assert model.clamp_count.beyond_tolerance == 1
+    assert model.clamp_count.max_correction == pytest.approx(1 + 1 / 256)
+    assert not caught

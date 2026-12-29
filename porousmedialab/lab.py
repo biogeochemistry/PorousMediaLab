@@ -3075,20 +3075,27 @@ class Lab:
         Args:
             element (str): Name of the species.
             i (int): Time-step index.
-            new_profile (numpy.ndarray): Vector of new concentrations.
+            new_profile (float or array-like): Scalar or vector of new concentrations.
         """
 
         self._require_history("change_concentration_profile")
         species = self.species[element]
+        history = species['concentration'][:, i]
         if self._negative_policies()[element] == 'raise':
-            candidate = np.broadcast_to(np.asarray(new_profile, dtype=float), (self.N,))
+            candidate = np.broadcast_to(np.asarray(new_profile, dtype=float), history.shape)
             self._check_negative('input', i, {element: candidate}, self.profiles)
-        if species['int_transport'] and self._is_equilibrium_species(element):
-            species['concentration'][:, i] = new_profile
-            self.profiles[element] = species['concentration'][:, i]
-            self._update_transport_rhs(element)
+
+        if species.get('bc_top_type') is None or (
+                species['int_transport'] and self._is_equilibrium_species(element)):
+            history[:] = np.asarray(new_profile, dtype=history.dtype)
+            self.profiles[element] = history
+            if species['int_transport']:
+                self._update_transport_rhs(element)
         else:
-            self.profiles[element] = new_profile
+            candidate = np.asarray(new_profile)
+            if candidate.shape != history.shape:
+                candidate = np.broadcast_to(candidate, history.shape).copy()
+            self.profiles[element] = candidate
             self.update_matrices_due_to_bc(element, i)
 
     def _is_equilibrium_species(self, element):
@@ -3566,8 +3573,13 @@ class Lab:
         beyond = fall > tol
         if not beyond.any():
             return None
-        with np.errstate(divide='ignore', invalid='ignore'):
-            score = np.where(beyond, fall / tol if np.all(tol > 0) else fall, -np.inf)
+        # An explicit tolerance is shared by all species, so division cannot
+        # improve their ranking and can overflow for a tiny tolerance.
+        score = fall
+        if self._negative_tol is None and np.all(tol > 0):
+            with np.errstate(divide='ignore', invalid='ignore'):
+                score = fall / tol
+        score = np.where(beyond, score, -np.inf)
         row, node = np.unravel_index(int(np.argmax(score)), score.shape)
         return names[active[row]], int(node), float(fall[row, node])
 
