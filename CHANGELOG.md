@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `change_concentration_profile()` now replaces the stored profile for an immobile column species and uses it from the next step.
 - `change_concentration_profile()` now works in a `Batch` and broadcasts a scalar to every cell.
-- Profile replacement checks the species, time index, and shape before applying the change.
+- Profile replacement checks the species, time index, shape, and numeric type before applying the change.
+- Changing a mobile column species to an integer profile preserves fractional boundary concentrations.
 - `reset()` clears a scheduled boundary end value left over from a failed step.
 - Fixed-step run-out warnings name the species with the largest fall even with a tiny explicit negative tolerance.
 

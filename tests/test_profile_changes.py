@@ -4,7 +4,7 @@ import numpy as np
 from numpy.testing import assert_array_equal
 import pytest
 
-from porousmedialab import Batch, Column
+from porousmedialab import Batch, Column, Fixed
 
 
 def _model(kind):
@@ -38,8 +38,24 @@ def test_replacement_is_stored_and_used_in_the_next_step(kind, i):
     assert_array_equal(model.profiles['A'], expected + 0.25)
 
 
+def test_integer_mobile_profile_matches_float_with_fractional_boundary():
+    profiles = []
+    for dtype in (int, float):
+        model = Column(1.0, 0.25, 0.5, 0.1, ode_method='rk4')
+        model.add_species('A', theta=1.0, D=0.1, init_conc=1.0, top=Fixed(0.5))
+        model.dcdt['A'] = '-A'
+        model.integrate_one_timestep(1)
+        model.change_concentration_profile('A', 1, np.array([3, 1, 2, 3, 4], dtype=dtype))
+
+        assert model.profiles['A'][0] == 0.5
+        model.integrate_one_timestep(2)
+        profiles.append(model.profiles['A'].tobytes())
+
+    assert profiles[0] == profiles[1]
+
+
 @pytest.mark.parametrize('kind', ['batch', 'immobile', 'mobile'])
-@pytest.mark.parametrize('case', ['shape', 'name', 'index'])
+@pytest.mark.parametrize('case', ['shape', 'name', 'index', 'text', 'none'])
 def test_rejected_replacement_preserves_profile_and_history(kind, case):
     model = _model(kind)
     model.integrate_one_timestep(1)
@@ -54,9 +70,12 @@ def test_rejected_replacement_preserves_profile_and_history(kind, case):
     elif case == 'name':
         args = ('missing', 1, np.full(model.N, 4.0))
         error = KeyError
-    else:
+    elif case == 'index':
         args = ('A', len(model.time), np.full(model.N, 4.0))
         error = IndexError
+    else:
+        args = ('A', 1, 'invalid' if case == 'text' else None)
+        error = TypeError
 
     with pytest.raises(error):
         model.change_concentration_profile(*args)
