@@ -69,6 +69,8 @@ class ReactionIR:
     rate_jac: MappingProxyType = field(default_factory=_empty_mapping)
     crossings: tuple = ()
     curved: tuple = ()  # rows of crossings whose argument is not linear in the state
+    # Eligibility in the original watch list: 0 = neither, 1 = stop, 2 = stop or open.
+    established_crossings: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -679,14 +681,15 @@ class _Tangents:
         reachable = _reachable(nodes, outputs)
         automatic = self._automatic_clamps(reachable)
         if (automatic and not one_list) or not any(nodes[i][0] == 'where' for i in reachable):
-            return automatic
+            return automatic, (2,) * len(automatic)
         legacy = self.crossing_rates(outputs, rates, automatic=())
         if legacy and not one_list:
-            return legacy
+            return legacy, (2,) * len(legacy)
         new = self._new_clamps(reachable, rates, legacy, automatic)
         if automatic:
             return self._monolithic_crossings(automatic, legacy, new, reachable, rates)
-        return legacy + self._new_crossing_entries(new)
+        added = self._new_crossing_entries(new)
+        return legacy + added, (2,) * len(legacy) + (0,) * len(added)
 
     def _monolithic_crossings(self, automatic, legacy, new, reachable, rates):
         nodes = self.graph.nodes
@@ -699,12 +702,13 @@ class _Tangents:
         legacy = [entry for entry in legacy if independent(entry[0])]
         new = {index: watch for index, watch in new.items() if independent(index)}
         chains = self._new_clamps(reachable, rates, (), automatic)
-        automatic = [self._closed_argument(entry, chains.get(entry[1])) for entry in automatic]
-        return automatic + legacy + self._new_crossing_entries(new)
+        extended, established = zip(*(self._closed_argument(entry, chains.get(entry[1])) for entry in automatic))
+        added = legacy + self._new_crossing_entries(new)
+        return (*extended, *added), established + (0,) * len(added)
 
     def _closed_argument(self, entry, watch):
         if watch is None or watch.sign <= 0:
-            return entry
+            return entry, 2
         index, arg, sign, inside = entry
         z = self._new_argument(watch)
         if watch.named:
@@ -712,7 +716,9 @@ class _Tangents:
         # Preserve the automatic argument and its slope unless the new argument
         # can describe an opening from below.
         closed = self.add('where', self.add('lt', z, self.zero), z, arg)
-        return index, self.add('where', self.add('gt', arg, self.zero), arg, closed), sign, inside
+        argument = self.add('where', self.add('gt', arg, self.zero), arg, closed)
+        # This row keeps the original stop and can predict a new opening.
+        return (index, argument, sign, inside), 1
 
     def _form_match(self, sides, signs):
         """Find a scaled threshold difference or a power of it in the active arm."""
@@ -1623,7 +1629,7 @@ def _lower_rates(graph, bindings, assigned, plan, rates, non_negative_rates):
 
 def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, closed, one_list):
     tangents = _Tangents(graph, closed)
-    clamps = tangents._crossing_plan(outputs, rate_ids, one_list) if _CROSSING_CONTROL else []
+    clamps, established = tangents._crossing_plan(outputs, rate_ids, one_list) if _CROSSING_CONTROL else ((), ())
     arguments = [clamp[1] for clamp in clamps]
     # Share the Jacobian's derivative operations and kink decisions. Casting
     # a seed early can change integer arithmetic before the binary64 store.
@@ -1636,14 +1642,22 @@ def _crossing_jacobians(graph, seeds, outputs, rate_ids, ph_root, raw, closed, o
         else:
             gradients.setdefault(row - offset, []).append((column, derivative))
     if not gradients:
-        return jacobian, rate_jac, ()
+        return jacobian, rate_jac, (), ()
     # A clamp without a gradient cannot switch in the linear model.
     watched = tuple(clamps[row] for row in gradients)
     feeds = _Tangents(graph).crossing_feeds(outputs, watched, raw[0])
     # Predicate-only uses have no feed derivative.
-    crossings = tuple((arguments[row], tuple(gradients[row]), tuple(feed))
-                      for row, feed in zip(gradients, feeds) if feed)
-    return jacobian, rate_jac, crossings
+    active = [(row, feed) for row, feed in zip(gradients, feeds) if feed]
+    crossings = tuple((arguments[row], tuple(gradients[row]), tuple(feed)) for row, feed in active)
+    return jacobian, rate_jac, crossings, _established_crossings(active, established, one_list)
+
+
+def _established_crossings(active, established, one_list):
+    if not one_list:
+        return ()
+    eligible = tuple(established[row] for row, _ in active)
+    # A second check is only needed when the original list is nonempty and differs.
+    return eligible if any(eligible) and min(eligible) < 2 else ()
 
 
 def _curved_rows(nodes, crossings):
@@ -1684,12 +1698,12 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
         _lower(graph, bindings, assigned, 'dcdt', name, plan.dcdt[name],
                display=dcdt[name], origins=plan.origins)
         for name in species)
-    jacobian, rate_jac, crossings = _crossing_jacobians(
+    jacobian, rate_jac, crossings, established = _crossing_jacobians(
         graph, seeds, outputs, rate_ids, ph_root, raw,
         {i for i, name in enumerate(species) if name in closed}, one_list)
     return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs,
                       MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac), crossings,
-                      _curved_rows(graph.nodes, crossings))
+                      _curved_rows(graph.nodes, crossings), established)
 
 
 def compile_reactions(species, functions, constants, rates, dcdt, *, N,
