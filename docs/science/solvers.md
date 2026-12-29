@@ -50,6 +50,8 @@ Integrates the coupled spatial-chemical system over each outer `step(dt)` with a
 - Both NumPy (LAPACK banded) and compiled Numba (`reaction_backend='compiled'`) engines are available with zero warm recompilations across forcing updates.
 - Unlike operator-split `'batched_stiff'`, monolithic mode never falls back to another solver; step failures raise `MonolithicSolverError` and roll back to the pre-step state. In a model with reacting `'clip'` or `'raise'` species or with clamped rates that the solver checks, the solver first repeats a failed column step with fewer or without checks. The first repeat that succeeds gives a `RuntimeWarning` ([details](../how-to/checks-and-mass-balance.md)).
 
+The solver counts successive side changes of a watched rate threshold while its distance is smaller than one tolerance unit, using the threshold gradient and the tolerances of the running solve. A tenth counted change starts the outer step over at smaller tolerances, with up to four levels and the user's original positivity check on the result. If no level succeeds, the solver runs at the original tolerances and warns if that solve returns a result.
+
 ## Acid-base equilibrium solver
 
 Charge balance is monotonic in $\text{pH}$. PorousMediaLab brackets the root automatically and solves for $[\text{H}^+]$ to machine precision, reusing the exact analytical derivative of the charge-balance equation both for Newton polishing and for implicit pH Jacobian coupling.

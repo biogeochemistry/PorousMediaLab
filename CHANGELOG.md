@@ -5,6 +5,15 @@ All notable changes to PorousMediaLab will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.37.0] - 2026-12-29
+
+### Added
+- The monolithic solver repeats a column step at smaller tolerances when a watched clamped rate keeps crossing its threshold within one tolerance unit. The solver warns if the repeats leave the cycle unresolved and a result is returned.
+- `MonolithicSolverStats` reports `discarded_solves`, `discarded_attempts`, `discarded_accepted_steps`, and `unresolved_cycles` on step reports, model totals, and recorder exports.
+
+### Changed
+- Compiled monolithic models with watched clamped rates recompile once for the updated solver.
+
 ## [4.36.2] - 2026-12-29
 
 ### Fixed

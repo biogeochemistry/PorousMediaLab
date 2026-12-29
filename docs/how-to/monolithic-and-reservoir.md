@@ -35,16 +35,44 @@ column = Column.from_grid(
 
 Check the report after each step if your application requires all solver
 checks to pass, even when the model has already warned about an earlier
-repeat or unresolved crossing.
+repeat with fewer checks, an unresolved crossing, or an unresolved cycle.
 
 ```python
 stats = column.step(dt).monolithic_solver_stats
-if stats.failed_solves or stats.unresolved_crossings:
-    raise RuntimeError("The monolithic step repeated a solve or accepted an unresolved crossing")
+if stats.failed_solves or stats.unresolved_crossings or stats.unresolved_cycles:
+    raise RuntimeError("The monolithic step used fewer checks or left an unresolved crossing or cycle")
 ```
 
 The check runs after the step commits. To discard that step, save a checkpoint
 before calling `step()` and restore it with `set_state()` before raising.
+
+### Fast rates that hold a species at a threshold
+
+A fast clamped rate such as `k * where(Ca > K, Ca - K, 0)` keeps `Ca` close to `K`, for example at a mineral in equilibrium. The solver can then cross the threshold in every internal step. Each step stays inside the tolerance, but the errors can add up. `coupling='monolithic'` notices this: if a rate switches more than 10 times in a row close to its threshold, the column step is solved again from its start with smaller tolerances. You do not have to set anything.
+
+The counters of the step show what happened:
+
+```python
+s = column.step(dt).monolithic_solver_stats
+s.discarded_solves    # solves that were thrown away; above 0 if the step was repeated
+s.unresolved_cycles   # 1 if the repeats did not settle it and the result can be wrong
+```
+
+The solver tries up to four levels with smaller tolerances. If none finishes, it runs the original solve and warns once per model if that solve finishes. This pays for the smaller-tolerance attempts as well as the original solve. Follow the warning's advice to increase `ode_max_substeps` or use smaller `rtol` and `atol`. If the step stops with `attempt_limit`, try increasing `ode_max_substeps`, for example tenfold.
+
+The solver watches recognised thresholds with a non-negative threshold constant. For example, it does not watch `where(Ca + Km > 0, Ca + Km, 0)` when `Km < 0`. Write the rate with the same difference as the condition: `where(Ca > K, Ca - K, 0)`, not `where(Ca > K, Ca/K - 1, 0)`. With `non_negative_rates=True`, the default, a rate in the model that can change its sign switches this off for all hand-written thresholds. Check such models with `rtol=1e-5` and `atol=1e-8`.
+
+We tested this with 700 random columns with diffusion: one mineral that only precipitates, 21 nodes, `k * dt` from 10 to 1e8, three column steps, and an independent stiff integration as the reference. "Wrong" means more than 5 times the tolerance `1e-6 + 1e-3 * M` at some node.
+
+| Setting | Finished | Wrong | Largest error, in tolerances |
+|---|---|---|---|
+| 4.36.0, default | 514 | 69 | 163 |
+| With the repeat, default | 700 | 1, with the warning | 8.6 |
+| With the repeat, `rtol=1e-5`, `atol=1e-8` | 699 | 0 | 0.009 |
+
+With `ode_max_substeps=40960` the one wrong column finished without a warning and was right.
+
+**Flux through a boundary with a fixed concentration.** The repeat does not help where the solver takes few, long steps. The amount that leaves through the top can then be far off in relative terms if it is small compared with `rtol` times the concentration. In 503 columns with a fixed concentration at the top it was wrong in 23. If you need this flux, repeat the run with `rtol=1e-5` and `atol=1e-8` and compare.
 
 ## Finite well-mixed top reservoir (`Reservoir`)
 

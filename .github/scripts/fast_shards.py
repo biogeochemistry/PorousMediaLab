@@ -13,6 +13,7 @@ HEAVY_FILES = (
         ("tests/test_ros3_crossing.py", 1, 2),
         "tests/test_argument_floor.py",
         "tests/test_streaming_step.py",
+        ("tests/test_monolithic_cycles.py", 0, 2),
     },
     {
         ("tests/test_monolithic_depletion.py", 2, 3),
@@ -48,6 +49,7 @@ HEAVY_FILES = (
         ("tests/test_monolithic_depletion.py", 1, 3),
         "tests/test_monolithic_reservoir.py",
         "tests/test_monolithic_crossing.py",
+        ("tests/test_monolithic_cycles.py", 1, 2),
     },
 )
 SHARDS = range(1, len(HEAVY_FILES) + 2)

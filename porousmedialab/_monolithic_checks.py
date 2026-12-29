@@ -50,6 +50,8 @@ CLIP_TANGENT = 1e-9   # in units of atol: far below any half-saturation constant
 CLIP_HOLD = 0.1       # in units of atol: a species below this refills first, its later growth starts from there
 CLIP_GROWTH = 0.25    # in tolerance units: growth that one step may hold back, or supply that it may send to the wrong partner
 CROSSING_LIMIT = 24   # consecutive rejections, then the step is accepted
+CYCLE_TURNS = 9       # the tenth counted change ends the solve
+_CARRIES = 4.0        # minimum contribution of a species relative to the distance
 _TAKEOVER = 2.0       # tolerance units
 _MIN_SHARE = 1e-4
 _MAX_SHARE = 0.98
@@ -78,6 +80,32 @@ class Watch:
         if not tangent:
             self.g = g
         return f, J
+
+    def start_turns(self, time_row, rtol, atol):
+        self.side = self.g > 0.0
+        self.near = np.zeros_like(self.side)
+        self.turns = np.zeros(self.side.shape, dtype=np.int64)
+        self.most_turns = 0
+        self.time_row, self.rtol, self.atol = time_row, rtol, atol
+
+    def count_turns(self, Y):
+        """Count consecutive crossings that stay within one tolerance unit."""
+        side = self.g > 0.0
+        turned = side != self.side
+        self.side = side
+        if not (turned | self.near).any():
+            return self.most_turns
+        distance, slope, size = np.abs(self.g), np.abs(self.G), np.abs(Y)
+        carries = slope * size > _CARRIES * distance[:, None]
+        if self.time_row >= 0:
+            carries[:, self.time_row] = False
+        unit = np.where(carries, slope * (self.atol[:, None] + self.rtol * size), 0.0).sum(axis=1)
+        inside = (distance < unit) & (unit < np.inf) & np.isfinite(slope).all(axis=1)
+        self.turns += turned & self.near & inside
+        self.near = (self.near | turned) & inside
+        self.turns[~self.near] = 0
+        self.most_turns = max(self.most_turns, int(self.turns.max()))
+        return self.most_turns
 
     def share(self, h, Y, Ynew, K0, K1, J_chem, rtol, atol):
         """Return 1 to accept the step, or the share of it to retry."""
@@ -380,6 +408,41 @@ _CLIP_EDITS = (
 _CROSSING_SOURCE = r"""
 
 @jit
+def _cycle_unit(distance, Y, gradient, time_row, rtol, atol):
+    unit = 0.0
+    for j in range(len(Y)):
+        slope = abs(gradient[j])
+        if not np.isfinite(slope):
+            return np.inf
+        size = abs(Y[j])
+        if j != time_row and slope * size > _CARRIES * distance:
+            unit += slope * (atol[j] + rtol * size)
+    return unit
+
+
+@jit
+def _count_turns(Y, g, G, side, near, turns, time_row, rtol, atol):
+    most = 0
+    for n in range(g.shape[0]):
+        for r in range(g.shape[1]):
+            now = g[n, r] > 0.0
+            turned = now != side[n, r]
+            side[n, r] = now
+            if not (turned or near[n, r]):
+                continue
+            distance = abs(g[n, r])
+            unit = _cycle_unit(distance, Y[n], G[n, r], time_row, rtol, atol)
+            if not distance < unit < np.inf:
+                near[n, r] = False
+                turns[n, r] = 0
+            elif turned:
+                turns[n, r] += int(near[n, r])
+                near[n, r] = True
+                most = max(most, turns[n, r])
+    return most
+
+
+@jit
 def _path(g, slope, K0, K1):
     mid = end = 0.0
     for j in range(len(slope)):
@@ -523,7 +586,20 @@ _CROSSING_EDITS = (
      '_rhs_jac_crossings(Y_tan[n], P[n], PG[n], ftmp, J_chem[n], watch[4], watch[2][n], watch[3][n])\n'),
     ('    ftmp = np.empty(Y.shape[1])\n',
      '    ftmp = _new_watch(Y.shape[0], Y.shape[1], pinned_eff, res_idx, res_eps)\n'
-     '    crossing_limit, crossed = counters[12], 0\n'),
+     '    crossing_limit, crossed = counters[12], 0\n'
+     '    cycle_limit, time_row = counters[14], counters[16]\n'
+     '    turns = np.zeros((Y.shape[0], _CROSSINGS), dtype=np.int64)\n'
+     '    near = np.zeros((Y.shape[0], _CROSSINGS), dtype=np.bool_)\n'),
+    ('    t = 0.0\n    fresh_jac = False\n',
+     '    side = ftmp[1] > 0.0\n    t = 0.0\n    fresh_jac = False\n'),
+    ('        fresh_jac = False\n        stage_rc, err = _attempt_step(\n',
+     '        if fresh_jac and cycle_limit >= 0:\n'
+     '            most = _count_turns(Y, ftmp[1], ftmp[2], side, near, turns, time_row, rtol, atol)\n'
+     '            counters[15] = max(counters[15], most)\n'
+     '            if 0 < cycle_limit < most:\n'
+     '                _set_failure(counters, step_info, 6, t0 + t, step, -1, -1)\n'
+     '                return\n'
+     '        fresh_jac = False\n        stage_rc, err = _attempt_step(\n'),
     ('            prev_rejected, last_vs, last_vn, h = True, vs, vn, 0.5 * step\n            continue\n',
      '            prev_rejected, last_vs, last_vn, h = True, vs, vn, 0.5 * step\n            continue\n'
      '        if crossing_limit >= 0:\n'
@@ -561,6 +637,7 @@ def driver(clipped, crossings):
     if crossings:
         source = _edit(source, _CROSSING_EDITS) + f"""
 _TAKEOVER = {_TAKEOVER!r}
+_CARRIES = {_CARRIES!r}
 _MIN_SHARE = {_MIN_SHARE!r}
 _MAX_SHARE = {_MAX_SHARE!r}
 """ + _CROSSING_SOURCE

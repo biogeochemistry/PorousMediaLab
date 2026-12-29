@@ -30,6 +30,8 @@ from porousmedialab.richardsmodel import ColumnWaterFlow, _column_faces
 _DIRICHLET = desolver.BoundaryConditionType.DIRICHLET
 _ZERO_BOUNDARY_BUDGET = (0.0,) * 5
 _ZERO_DCDT = '0'
+# Minimum user rtol keeps the scaled relative tolerance at or above 1e-11.
+_REPEAT_FACTORS = ((1e-2, 1e-9), (1e-4, 1e-7), (1e-6, 1e-5), (1e-8, 1e-3))
 _MISSING = object()
 _BOUNDARY_FIELDS = ('bc_top_value', 'bc_top_type', 'bc_bot_value', 'bc_bot_type')
 _BOUNDARY_ARGS = ('bc_top_type', 'bc_top_value', 'bc_bot_type', 'bc_bot_value')
@@ -2434,7 +2436,7 @@ class Column(ColumnPlottingMixin, Lab):
         return cached[1]
 
     def _monolithic_run_compiled(self, tr, res, prog, consts, rate_theta, Y0, width, t0,
-                                 atol, floor, res_floor, crossing_limit):
+                                 rtol, atol, floor, res_floor, crossing_limit, cycle_limit):
         clipped = len(floor) > tr.S_tot
         try:
             numba = reaction_backend._import_numba()
@@ -2447,13 +2449,14 @@ class Column(ColumnPlottingMixin, Lab):
         P, PG = reaction_backend._live_params(self, low, consts, tr.N)
         plan, ws = self._monolithic_scc_and_workspace(tr, prog, rate_theta.shape[0])
         sig_before = len(run.signatures)
+        self._monolithic_last_dispatcher_key = key
         out = _monolithic.integrate_compiled(
             run, ws, plan, tr, res, Y0, width, t0, self.max_step,
             np.ascontiguousarray(P.T), np.ascontiguousarray(PG.T),
-            rate_theta, float(self.rtol), atol, floor, res_floor,
-            int(self.ode_max_substeps), recomp_pre, MonolithicSolverError, crossing_limit)
+            rate_theta, rtol, atol, floor, res_floor,
+            int(self.ode_max_substeps), recomp_pre, MonolithicSolverError, crossing_limit,
+            cycle_limit=cycle_limit)
         sig_delta = max(0, len(run.signatures) - sig_before)
-        self._monolithic_last_dispatcher_key = key
         if sig_delta:
             out = replace(out, stats=replace(out.stats, recompiles=out.stats.recompiles + sig_delta))
         return out
@@ -2480,6 +2483,10 @@ class Column(ColumnPlottingMixin, Lab):
                 out = advance(checked, crossing_limit)
                 break
             except MonolithicSolverError as error:
+                if error.reason == 'cycle':
+                    error._work = _monolithic.discard_solves(
+                        _monolithic.merge_monolithic_stats(spent, error._work))
+                    raise
                 if checked is passes[-1][0]:
                     raise
                 failed = failed or error
@@ -2490,6 +2497,91 @@ class Column(ColumnPlottingMixin, Lab):
         kept = replace(out.stats, unresolved_crossings=out.unresolved_crossings)
         out = replace(out, stats=_monolithic.merge_monolithic_stats(spent, kept))
         return out, failed, crossing_limit
+
+    @staticmethod
+    def _monolithic_repeat_levels(prog, rtol, atol):
+        if prog is None or not prog.crossings:
+            return ()
+        smallest_atol = float(atol.min())
+        return tuple(factor for factor, minimum_rtol in _REPEAT_FACTORS
+                     if rtol >= minimum_rtol and smallest_atol * factor > 0.0)
+
+    def _monolithic_level(self, tr, res, prog, consts, rate_theta, Y0, width, t0, policies, rtol, atol):
+        floor, commit_floor, ntols = _monolithic.positivity_floor(
+            self, tr, Y0, policies, rtol=rtol, atol=atol)
+        res_floor, commit_res_floor = _monolithic.reservoir_floor(self, tr, Y0, res, policies, ntols, atol)
+        passes, check_species = self._monolithic_passes(tr, prog, atol)
+
+        def advance(checked, crossing_limit, cycle_limit):
+            lower = np.concatenate((floor, checked)) if check_species else floor
+            if crossing_limit < 0:
+                cycle_limit = -1
+            if self.reaction_backend == 'compiled':
+                return self._monolithic_run_compiled(
+                    tr, res, prog, consts, rate_theta, Y0, width, t0, rtol, atol, lower, res_floor,
+                    crossing_limit, cycle_limit)
+            return _monolithic.integrate_numpy(
+                tr, res, prog, consts, rate_theta, Y0, width, t0, self.max_step,
+                rtol, atol, lower, res_floor, int(self.ode_max_substeps),
+                MonolithicSolverError, backend='numpy', solver=self._monolithic_banded_solver(tr),
+                crossing_limit=crossing_limit, cycle_limit=cycle_limit)
+
+        return advance, passes, (commit_floor, commit_res_floor, ntols)
+
+    @staticmethod
+    def _monolithic_repeat_trial(level, factor, cycle_limit, check_result):
+        advance, passes, _ = level(factor)
+        try:
+            trial = advance(*passes[0], cycle_limit)
+        except MonolithicSolverError as error:
+            return None, _monolithic.discard_solves(error._work), error.reason == 'attempt_limit'
+        try:
+            check_result(trial)
+        except NegativeConcentrationError:
+            return None, _monolithic.discard_solves(trial.stats), False
+        unsettled = (trial.cycle_turns > _monolithic_checks.CYCLE_TURNS
+                     and trial.stats.accepted_steps * factor > 1.0)
+        kept = replace(trial.stats, unresolved_crossings=trial.unresolved_crossings,
+                       unresolved_cycles=int(unsettled))
+        return trial, kept, False
+
+    def _monolithic_last_resort(self, advance, passes, spent, check_result):
+        try:
+            out, failed, crossing_limit = self._solve_monolithic_passes(
+                lambda checked, limit: advance(checked, limit, -1), passes)
+            check_result(out)
+        except (MonolithicSolverError, NegativeConcentrationError) as error:
+            text = error.args[0] + '. The repeats with smaller tolerances did not finish either.'
+            if getattr(error, 'reason', None) == 'attempt_limit':
+                text += ' Increase ode_max_substeps, for example tenfold.'
+            error.args = (text,)
+            raise
+        kept = replace(out.stats, unresolved_cycles=1)
+        return replace(out, stats=_monolithic.merge_monolithic_stats(spent, kept)), failed, crossing_limit
+
+    def _monolithic_solve_step(self, advance, passes, levels, level, check_result):
+        cycle_limit = _monolithic_checks.CYCLE_TURNS if levels else -1
+        try:
+            out, failed, crossing_limit = self._solve_monolithic_passes(
+                lambda checked, limit: advance(checked, limit, cycle_limit), passes)
+        except MonolithicSolverError as error:
+            if error.reason != 'cycle':
+                raise
+            spent = error._work
+        else:
+            return out, failed, crossing_limit, False
+
+        capped = False
+        for idx, factor in enumerate(levels):
+            limit = cycle_limit if idx + 1 < len(levels) else 0
+            trial, work, capped = self._monolithic_repeat_trial(level, factor, limit, check_result)
+            spent = _monolithic.merge_monolithic_stats(spent, work)
+            if trial is not None:
+                return replace(trial, stats=spent), None, _monolithic_checks.CROSSING_LIMIT, False
+            if capped:
+                break
+        out, failed, crossing_limit = self._monolithic_last_resort(advance, passes, spent, check_result)
+        return out, failed, crossing_limit, capped
 
     def _monolithic_step(self, width):
         if not self.species:
@@ -2509,29 +2601,38 @@ class Column(ColumnPlottingMixin, Lab):
         rate_names, rate_theta = _monolithic.build_rate_weights(self)
         Y0 = np.asarray([self.profiles[name] for name in tr.names], dtype=np.float64)
         Y0 = Y0.reshape(tr.S_tot, tr.N).copy()
-        atol = self._reaction_atol()
-        floor, commit_floor, ntols = _monolithic.positivity_floor(self, tr, Y0, policies)
-        res_floor, commit_res_floor = _monolithic.reservoir_floor(self, tr, Y0, res, policies, ntols)
-        passes, check_species = self._monolithic_passes(tr, prog, atol)
+        rtol, atol = float(self.rtol), self._reaction_atol()
 
-        def advance(checked, crossing_limit):
-            lower = np.concatenate((floor, checked)) if check_species else floor
-            if self.reaction_backend == 'compiled':
-                return self._monolithic_run_compiled(
-                    tr, res, prog, consts, rate_theta, Y0, width, t0, atol, lower, res_floor,
-                    crossing_limit)
-            return _monolithic.integrate_numpy(
-                tr, res, prog, consts, rate_theta, Y0, width, t0, self.max_step,
-                float(self.rtol), atol, lower, res_floor, int(self.ode_max_substeps),
-                MonolithicSolverError, backend='numpy', solver=self._monolithic_banded_solver(tr),
-                crossing_limit=crossing_limit)
+        def level(factor):
+            scaled_atol = atol if factor == 1.0 else atol * factor
+            return self._monolithic_level(
+                tr, res, prog, consts, rate_theta, Y0, width, t0, policies, rtol * factor, scaled_atol)
 
-        out, failed, crossing_limit = self._solve_monolithic_passes(advance, passes)
+        advance, passes, (commit_floor, commit_res_floor, ntols) = level(1.0)
+
+        def check_result(trial):
+            self._check_monolithic_raise_policies(
+                tr, trial.Y_end, policies, commit_floor, ntols, res, commit_res_floor)
+
+        levels = self._monolithic_repeat_levels(prog, rtol, atol)
+        out, failed, crossing_limit, capped = self._monolithic_solve_step(advance, passes, levels, level, check_result)
         self._commit_monolithic_result(tr, res, out, policies, commit_floor, commit_res_floor, ntols, rate_names)
+        if out.stats.unresolved_cycles:
+            self._warn_monolithic_cycle(capped)
         if failed is not None:
             self._warn_monolithic_repeat(failed, unchecked=crossing_limit < 0)
         if out.unresolved_crossings:
             self._warn_monolithic_crossing(out.unresolved_crossings)
+
+    def _warn_monolithic_cycle(self, capped):
+        if self.__dict__.get('_monolithic_cycle_warned', False):
+            return
+        self._monolithic_cycle_warned = True
+        advice = 'Increase ode_max_substeps, for example tenfold.' if capped else 'Use a smaller rtol and atol.'
+        warnings.warn(
+            'monolithic solver: a rate crossed its threshold more than 10 times in one column step, and the repeats '
+            'with smaller tolerances did not settle it. The amounts in this step can be wrong. ' + advice,
+            RuntimeWarning, stacklevel=_reaction_warning_stacklevel())
 
     def _warn_monolithic_repeat(self, error, unchecked):
         flag = '_monolithic_repeat_warned' if unchecked else '_monolithic_raise_repeat_warned'

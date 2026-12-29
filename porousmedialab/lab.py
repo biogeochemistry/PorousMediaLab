@@ -2840,14 +2840,14 @@ class Lab:
             return self.atol
         return np.tile(atol, points)
 
-    def _negative_tolerance(self, rows, refs, atol):
+    def _negative_tolerance(self, rows, refs, atol, *, rtol=None):
         if self._negative_tol is not None:
             return self._negative_tol
         scale = np.max(np.abs(rows), axis=-1, where=np.isfinite(rows), initial=0)
         if refs is not None:
             ref_scale = np.max(np.abs(refs), axis=-1, where=np.isfinite(refs), initial=0)
             scale = np.maximum(scale, ref_scale)
-        return atol + self.rtol * scale
+        return atol + (self.rtol if rtol is None else rtol) * scale
 
     def _negative_error(self, stage, i, name, node, value, tolerance, entries):
         i, time = self._negative_cursor(i)

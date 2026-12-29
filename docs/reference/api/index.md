@@ -52,10 +52,18 @@ Public classes, functions, exceptions, and submodules of PorousMediaLab.
 | Statistics field | Meaning |
 | --- | --- |
 | `MonolithicSolverStats.failed_solves` | Number of failed solves before the solve whose result was kept. A positive count means the step was solved again with fewer checks. |
-| `MonolithicSolverStats.failed_attempts` | Internal attempts spent in those failed solves. Subtract this from `attempts` for the kept solve's attempts. |
-| `MonolithicSolverStats.failed_accepted_steps` | Internal steps accepted in those failed solves. Subtract this from `accepted_steps` for the kept solve's accepted steps. |
+| `MonolithicSolverStats.failed_attempts` | Internal attempts spent in those failed solves. |
+| `MonolithicSolverStats.failed_accepted_steps` | Internal steps accepted in those failed solves. |
 | `MonolithicSolverStats.unresolved_crossings` | Internal steps in the kept solve accepted even though a rate that switches off ran in reverse beyond tolerance. |
+| `MonolithicSolverStats.discarded_solves` | Original solves discarded when a threshold cycle triggered a repeat, plus smaller-tolerance solves that were discarded. |
+| `MonolithicSolverStats.discarded_attempts` | Internal attempts in discarded solves. |
+| `MonolithicSolverStats.discarded_accepted_steps` | Internal steps accepted in discarded solves. |
+| `MonolithicSolverStats.unresolved_cycles` | Outer steps that kept the original solve after the repeats failed, or kept a smaller-tolerance solve whose remaining cycles may affect accuracy. |
 | `ReactionSolverStats.node_repeated` | Number of cell restarts with a check disabled in batched ROS3, including in discarded passes. A whole-call repeat adds one per cell. |
+
+For monolithic statistics, subtract the failed and discarded counts from the
+total attempts or accepted steps to obtain the kept solve's work.
+`unresolved_crossings` uses the tolerances of the kept solve.
 
 A cell can restart more than once. Both ROS3 backends count actual restarts
 across all passes, so the count can be positive even when SciPy delivers

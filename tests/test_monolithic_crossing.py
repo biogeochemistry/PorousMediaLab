@@ -434,6 +434,8 @@ def test_the_tangent_keeps_the_opening_argument(backend):
 
 
 def test_a_takeover_by_the_opposed_clamp_is_not_rejected(backend, monkeypatch):
+    # Measure the crossing check alone. A threshold cycle can spend extra attempts at finer tolerances.
+    monkeypatch.setattr(Column, '_monolithic_repeat_levels', staticmethod(lambda *args: ()))
     new, old = _run(_pair(backend), 10), _without_check(monkeypatch, lambda: _pair(backend), 10)
     assert _work(new)[0] <= 1.05 * _work(old)[0]
 
