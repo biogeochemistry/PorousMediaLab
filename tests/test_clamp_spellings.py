@@ -89,18 +89,24 @@ def test_monolithic_watches_automatic_and_written_clamps_together():
 
 
 # 3. The same in one cell with ROS3. 4.37.0 ends 9 to 11 units off.
-@pytest.mark.parametrize('rate, expected', (
-    ('k * K * where(Ca > K, Ca / K - 1, 0)', (0.47910266, 0.19050004)),
-    ('k * where(Ca + Km > 0, Ca + Km, 0)', (0.47910266, 0.19050004)),
-    ('k * where(Ca > K, (Ca - K)**1.5, 0)', (0.47910551, 0.19047666))))
-def test_clamp_spellings_in_a_batch(rate, expected):
-    batch = Batch(10.0, 1.0, streaming=True, ode_method='batched_stiff', non_negative_rates=False)
+@pytest.mark.parametrize('rate, expected, backend', (
+    ('k * K * where(Ca > K, Ca / K - 1, 0)', (0.47910266, 0.19050004), 'numpy'),
+    ('k * K * where(Ca > K, Ca / K - 1, 0)', (0.47910266, 0.19050004), 'compiled'),
+    ('k * where(Ca + Km > 0, Ca + Km, 0)', (0.47910266, 0.19050004), 'numpy'),
+    ('k * where(Ca > K, (Ca - K)**1.5, 0)', (0.47910551, 0.19047666), 'numpy')))
+def test_clamp_spellings_in_a_batch(rate, expected, backend):
+    if backend == 'compiled' and not reaction_backend.available():
+        pytest.skip('compiled backend unavailable')
+    batch = Batch(10.0, 1.0, streaming=True, ode_method='batched_stiff', non_negative_rates=False,
+                  reaction_backend=backend)
     for name, value in dict(Ca=0.4, M=0.1, O=1.0).items():
         batch.add_species(name, value)
     batch.constants.update(k=1e5, K=0.5, Km=-0.5)
     batch.rates['B'] = rate
     batch.dcdt.update(Ca='O - 0.3 * Ca - B', M='B', O='-3 * O')
     batch.step(1.0)
+    assert batch.reaction_solver_stats.last_backend == backend
+    assert batch.reaction_solver_stats.fallback_calls == 0
     _within(np.array([batch.profiles[name][0] for name in ('Ca', 'M')]), np.array(expected), 1.0)
 
 
@@ -375,7 +381,7 @@ def test_distributed_outer_clamp_is_not_watched():
     np.testing.assert_allclose(z, [[0.8, 0.8], [1.12, 0.64]], rtol=1e-14)
 
 
-def test_named_exponent_does_not_add_a_crossing_to_a_clamp_product():
+def test_surviving_crossing_in_a_clamp_product_with_a_named_exponent():
     first = 'where(Co > K, Co - K, 0)'
     named = 'where(Ca > K, (Ca / K - 1)**n, 0)'
     program = _program({'B': f'{first} * {named}'}, two_lists=True)
