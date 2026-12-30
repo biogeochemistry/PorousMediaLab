@@ -29,7 +29,7 @@ Common numerical and configuration issues and how to resolve them.
 
 ## `MonolithicSolverError` during `step()`
 
-- **Cause:** Internal Rodas3 substep failure (`attempt_limit`, `underflow`, `nonfinite`, `singular`, or `ph_root`). The model is automatically rolled back to its pre-step state.
+- **Cause:** Internal Rodas3 substep failure (`attempt_limit`, `underflow`, `nonfinite`, or `ph_root`). The model is automatically rolled back to its pre-step state.
 - **Fix:** Check for depleted reservoir underflow (negative `Reservoir(..., source=S)` draining below zero), tighten or cap `max_step`, inspect `check()` for unscaled parameters, or verify acid-base electroneutrality with `background_charge_for_ph()`.
 
 ## `Calibrator` stops near the starting value

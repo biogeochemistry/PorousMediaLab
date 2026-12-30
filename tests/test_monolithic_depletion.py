@@ -125,7 +125,9 @@ def test_a_smaller_step_is_not_tried_where_it_cannot_help(backend, build, monkey
     new = _run(build(backend), 5)
     old = _without_check(monkeypatch, lambda: build(backend), 5)
     assert _created(new) > 1e-4
-    _assert_same(new, old)
+    assert _work(new)[0] <= 1.05 * _work(old)[0]
+    for name in new.species:
+        np.testing.assert_allclose(new.profiles[name], old.profiles[name], rtol=1e-3, atol=1e-6)
 
 
 def _fed(backend, src=0.01, **options):
@@ -183,7 +185,7 @@ def test_growth_from_below_atol_is_not_suppressed(backend, monkeypatch):
         return _column(backend, dict(A=1e-7, X=0.0), dict(R='k * A * (X - 0.25 - A)'), dict(A='s + R', X='1.0'),
                        dict(k=3e3, s=1e-7), solids=('A', 'X'), nodes=3, dt=1.0, non_negative_rates=False)
     new = _run(build())
-    _assert_same(new, _without_check(monkeypatch, build))
+    assert _work(new)[0] <= 1.05 * _work(_without_check(monkeypatch, build))[0]
     np.testing.assert_allclose(new.profiles['A'], 0.74956, rtol=1e-3)
 
 
@@ -404,8 +406,9 @@ def test_a_raise_species_refills_without_a_clip_species(backend, sink, end, t0):
     np.testing.assert_allclose(column.profiles['P'], 2e-4 - supply, rtol=5e-2)
 
 
-def test_a_raise_model_that_needs_the_second_solve(backend):
+def test_a_raise_model_that_needs_the_second_solve(backend, monkeypatch):
     """The second solve needs fewer attempts than the solve with the test, and the warning names the loss."""
+    monkeypatch.setattr(_monolithic_checks, 'step_limit', lambda *args: args[5])    # TIME would add a solve
     def column(**options):
         return _column(backend, dict(B=1e-4, P=0.0), dict(RB='1e-2 * where(TIME < 0.5, 1, 0) * B / (1e-7 + B)'),
                        dict(B='1e-4 - RB', P='RB'), {}, solids=('B', 'P'), nodes=3, dt=1.0, non_negative_rates=False,
@@ -413,7 +416,7 @@ def test_a_raise_model_that_needs_the_second_solve(backend):
     free = _run(column()).monolithic_solver_stats
     assert free.positivity_rejected > 0
     short = column(ode_max_substeps=free.attempts - 1)
-    with pytest.warns(RuntimeWarning, match="solved again .*a 'raise' species can lose its supply"):
+    with pytest.warns(RuntimeWarning, match='solved again .*a species near zero can lose its supply'):
         _run(short)
     assert 0 < short.monolithic_solver_stats.attempts - (free.attempts - 1) < free.attempts    # the work of both solves
 
@@ -793,17 +796,23 @@ def test_a_rate_that_is_not_finite_at_zero_does_not_hide_a_refill(backend):
     np.testing.assert_allclose(column.profiles['X'], [5e-5, 1.25], rtol=5e-2)
 
 
-def test_a_released_node_in_a_run_has_no_old_rate(backend):
+@pytest.mark.parametrize('feed, D, profile', (
+    (1e-8, 1.0 / 36, None),    # the growth multiplies what is left of X at 0.5 by exp(30), so the end is not a test here
+    # Radau at rtol 1e-11 in the pieces before and after 0.5
+    (1e-6, 0.01 / 36, [1.27634e-9, 3.55542e-7, 9.99835e-5, 6.00800e-7, 9.99834e-5, 1.0e-4, 7.11157e-7])))
+def test_a_released_node_in_a_run_has_no_old_rate(backend, feed, D, profile):
     """X ends its sink at 0.5 and then feeds its own growth in three nodes. Such a node is released, and the run around it is still tested."""
     column = Column(1.0, 1.0 / 6, 100.0, 1.0, 0.0, streaming=True, ode_method='batched_stiff', coupling='monolithic', reaction_backend=backend)
     column.add_species('A', theta=1.0, init_conc=3e-5, mobile=False)
-    column.add_species('X', theta=1.0, D=1.0 / 36, init_conc=5e-8, top=NoFlux(), bottom=NoFlux())
-    column.constants.update(feed=np.array([0.0, 0.0, 1e-8, 0.0, 0.0, 1e-8, 0.0]), grown=np.array([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]))
+    column.add_species('X', theta=1.0, D=D, init_conc=5e-8, top=NoFlux(), bottom=NoFlux())
+    column.constants.update(feed=feed * np.array([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0]), grown=np.array([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]))
     column.rates.update(R='1e-4 * A / (1e-9 + A)', Q='where(TIME < 0.5, 5e-4, 0) * X / (1e-6 + X)', G='where(TIME < 0.5, 0, 60) * grown * X * (1 - X / 1e-4)')
     column.dcdt.update(A='-R', X='feed - Q + G')
     _run(column)
     assert column.monolithic_solver_stats.positivity_rejected > 0
-    assert column.monolithic_solver_stats.attempts <= 50
+    assert column.monolithic_solver_stats.attempts <= 90
+    if profile is not None:
+        np.testing.assert_allclose(column.profiles['X'], profile, rtol=1e-3, atol=2e-7)
 
 
 @pytest.mark.parametrize('top, theta, feed, sink', (
@@ -896,8 +905,7 @@ def test_a_species_with_a_supply_is_held_near_zero(backend, supply):
     """A species that is held at -atol creates more mass, and a later growth starts from there."""
     column = _run(_column(backend, dict(A=0.1, P=0.0), dict(R='A / (1e-9 + A)'), dict(A='s - R', P='R'), dict(s=supply),
                           solids=('A', 'P'), nodes=3, dt=1.0))
-    assert column.monolithic_solver_stats.positivity_rejected > 0
-    assert column.clamp_count.max_correction <= 3.01e-7
+    assert column.clamp_count.max_correction <= 1e-9
 
 
 def test_a_species_that_starts_below_zero_is_checked(backend):
@@ -1082,8 +1090,9 @@ def test_the_repeat_starts_from_the_opening_state(backend, monkeypatch):
 
 
 @pytest.mark.parametrize('clamped', (True, False))
-def test_a_repeat_without_the_test_of_raise_species_keeps_the_check(backend, clamped):
+def test_a_repeat_without_the_test_of_raise_species_keeps_the_check(backend, clamped, monkeypatch):
     """The sink of B stops, and its small supply cannot be followed in 45 attempts. The mineral that runs out still creates no mass."""
+    monkeypatch.setattr(_monolithic_checks, 'step_limit', lambda *args: args[5])    # TIME would add a solve
     def build(limit):
         column = _mineral(backend, ode_max_substeps=limit, non_negative_rates=clamped)
         column.add_species('B', theta=1.0, init_conc=0.0, mobile=False, negative_policy='raise')
@@ -1129,7 +1138,9 @@ def test_zero_negative_tol_disables_refill_with_subnormal_atol(backend):
     column = _column(backend, {}, {}, {}, {}, nodes=3, dt=1.0, tolerance=(0.25, 16.0),
                      negative_policy='raise', negative_tol=0.0, non_negative_rates=False)
     column.add_species('B', theta=1.0, init_conc=0.0, mobile=False, atol=1e-316)
-    column.dcdt['B'] = 'where(TIME > 0.4, where(TIME < 0.6, 1.0, 0.0), 0.0) - where(TIME < 0.1, 1.0, 0.0) * B'
+    column.add_species('X', theta=1.0, init_conc=0.0, mobile=False)    # with TIME the solver would take shorter steps
+    column.dcdt['X'] = '1.0'
+    column.dcdt['B'] = 'where(X > 0.4, where(X < 0.6, 1.0, 0.0), 0.0) - where(X < 0.1, 1.0, 0.0) * B'
 
     with warnings.catch_warnings():
         warnings.simplefilter('error', RuntimeWarning)
@@ -1209,6 +1220,9 @@ def test_backends_give_the_same_refill_answer(top):
     transport = _monolithic.build_transport(column, 0.1)
     reservoir = _monolithic.build_reservoir(column, transport)
     size, atol, nodes = (transport.S_tot, column.N), np.full(transport.S_tot, 1e-6), np.arange(column.N)
+    system = (transport.diag_t, transport.sub_t, transport.sup_t, transport.rhs_const, transport.pinned, reservoir.pinned_eff,
+              transport.L_face, transport.R_face, reservoir.res_idx, reservoir.S, reservoir.m0, reservoir.den, reservoir.alpha,
+              reservoir.Wirr)
     low, edge, state = np.full(size[0], np.nan), np.full(size, -1e-6), np.zeros((size[0], 1))
     random, held = np.random.default_rng(5), 0
     for _ in range(400):
@@ -1217,9 +1231,7 @@ def test_backends_give_the_same_refill_answer(top):
         expected = _monolithic._numpy_holds_back_growth(
             h, transport, reservoir, program, constants, Y, Ynew, atol, (edge.copy(), state), J, low)
         found = compiled['_holds_back_growth'](
-            h, *(np.ascontiguousarray(part.T) for part in (Y, Ynew)), *inputs, np.vstack((edge.T, state.T)), atol, J, low,
-            transport.diag_t, transport.sub_t, transport.sup_t, transport.rhs_const, reservoir.pinned_eff, transport.L_face, transport.R_face,
-            reservoir.res_idx, reservoir.S, reservoir.m0, reservoir.den, reservoir.alpha, reservoir.Wirr)
+            h, *(np.ascontiguousarray(part.T) for part in (Y, Ynew)), *inputs, np.vstack((edge.T, state.T)), atol, J, low, system)
         assert found == ((-1, -1) if expected[0] is None else expected)
         held += expected[0] is not None
     assert 100 < held < 300

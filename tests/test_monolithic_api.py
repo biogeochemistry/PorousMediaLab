@@ -281,7 +281,7 @@ def test_failure_modes_and_rollback_d8(backend):
         for name, arr in before_state.items():
             np.testing.assert_array_equal(col.state[name], arr)
 
-    # 1. Singular matrix: immobile A=0 (allow negative so no clip) => F=0 => h0=dt => M = 2/dt - k = 0
+    # 1. Singular matrix: immobile A=0 (allow negative so no clip) => F=0 => h0=dt => M = 2/dt - k = 0. A shorter step finishes.
     x = np.linspace(0.0, 1.0, 5)
     dt = 0.01
     col_sing = Column.from_grid(x, 0.1, dt, streaming=True, ode_method='batched_stiff',
@@ -290,7 +290,8 @@ def test_failure_modes_and_rollback_d8(backend):
     col_sing.add_species('A', theta=1.0, init_conc=0.0, mobile=False, negative_policy='allow')
     col_sing.constants['k'] = 2.0 / dt
     col_sing.dcdt['A'] = 'k * A'
-    _assert_rollback(col_sing, 'singular', dt)
+    assert col_sing.step(dt).monolithic_solver_stats.rejected_steps == 1
+    np.testing.assert_array_equal(col_sing.state['A'], 0.0)
 
     # 2. NaN constant (after 1 committed step to verify mid-run rollback too)
     col_nan = _simple_column(backend=backend)

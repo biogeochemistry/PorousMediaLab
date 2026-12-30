@@ -5,6 +5,20 @@ All notable changes to PorousMediaLab will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.37.3] - 2026-12-31
+
+### Fixed
+- With `coupling='monolithic'`, a species that rests far below its `atol` between a supply and a fast sink could stop the run with `attempt_limit`, create mass, or send its supply to the wrong product or the wrong depth without a message. The solver now keeps the slope of such a sink at zero. If the species ends a step slightly below zero, its next supply fills this deficit before it feeds the sinks. The solver also repeats an internal step if the supply of such a species went to the wrong partner. It does not check this in the water of a `Reservoir`. In 2,516 random models with a species near zero that does not grow by its own rate, stops fell from 77 to 0, finished results more than five tolerance units off fell from 198 to 4, and results within one unit rose from 1,879 to 2,421. In 173 random columns with a `Reservoir` and `'clip'`, stops fell from 43 to 0, and results within one unit rose from 100 to 167.
+- The monolithic solver loses a species that grows by its own rate from below `atol` less often, because it repeats a step that is too long for the growth. In 428 random growth models, results more than 5 % off fell from 182 to 83 with `'clip'` and from 269 to 119 with `'raise'`; eight results that were within 5 % are not any more. Such a growth can still be lost without a message: in 34 runs with `'clip'` and 81 with `'raise'`, the species ended near zero (92 and 207 before). With an `atol` of a tenth of the level at the start, all 428 models were within 3 %.
+- The monolithic solver loses a supply that depends on `TIME` less often. In 600 single pulses of three shapes, it recovered at least half of the supply in all 240 that lasted 0.3 or 0.5 of the column step, and 238 of these results were within five tolerance units. It can still lose a pulse, above all a shorter one, or if the step finished only without the new limit (it warns then). Set `max_step` to at most a third of the length of the pulse.
+- The monolithic solver does not stop with `singular` any more if a species grows by its own rate and an internal step has exactly the length at which the matrix of the step has no solution. It repeats the step with a shorter one.
+
+### Changed
+- If a part of a rate that depends only on `TIME` bends by more than a tenth of its largest size inside a column step, the monolithic solver takes internal steps of at most a tenth of this column step. It does the same if a whole rate, or a factor that meets a species, changes by more than half of its largest size. `TIME` inside a switch, such as `where(TIME > 5, 1, 0)`, does not count for this second threshold. The solver uses the smaller of this limit and `max_step`. If the step does not finish with this limit, the solver starts it again without the limit. If that succeeds, it gives one `RuntimeWarning` per model.
+- A `'clip'` species now costs the monolithic solver as much per internal step as a `'raise'` species. In a lake model with 200 nodes (compiled, 60 days), the CPU time per internal step rose by 14 % with a flux at the top and by 8 % with a `Reservoir`, and the whole run took 1 % less and 8 % more time. With the NumPy backend, the run took a third more time with `'clip'` and a third less with `'raise'`.
+- Compiled monolithic models with reacting `'clip'` or `'raise'` species recompile once. The compilation takes longer: about 155 s instead of 102 s with `'clip'` and 110 s with `'raise'` for the first column step of a lake model with 200 nodes (CPU time with an empty cache).
+- Results of monolithic models with a species near zero can change by some tolerance units, also where they were right. Operator-split and `Batch` runs do not change. There, a species that rests below its `atol` can still send its supply to the wrong product if a switch changes its sinks.
+
 ## [4.37.2] - 2026-12-29
 
 ### Fixed

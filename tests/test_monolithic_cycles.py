@@ -395,9 +395,10 @@ def test_repeat_dispatches_scaled_floors(backend, monkeypatch):
     else:
         original = model._monolithic_run_compiled
 
-        def run(tr, res, prog, consts, theta, initial, width, time, rtol, atol, floor, res_floor, *args):
+        def run(tr, res, prog, consts, theta, initial, width, time, max_step, rtol, atol, floor, res_floor, *args):
             observe(rtol, atol, floor, res_floor)
-            return original(tr, res, prog, consts, theta, initial, width, time, rtol, atol, floor, res_floor, *args)
+            return original(tr, res, prog, consts, theta, initial, width, time, max_step, rtol, atol, floor, res_floor,
+                            *args)
 
         monkeypatch.setattr(model, '_monolithic_run_compiled', run)
 
@@ -423,7 +424,7 @@ def _zero_negative_tolerance_column(backend, opening, **kw):
 
 
 def test_rejected_endpoint_does_not_contribute_step_sizes(backend, monkeypatch):
-    opening = 2.5028e-13
+    opening = 2.50035e-13
     model = _zero_negative_tolerance_column(backend, opening)
     solves = _record_stats(model, monkeypatch)
     s = model.step(1.).monolithic_solver_stats
@@ -558,7 +559,7 @@ def test_cycle_in_a_rate_with_a_species_and_time(backend, monkeypatch):
     model.step(1.)
     limit, reason, work = solves[0]
     assert (limit, reason) == (9, 'cycle')
-    assert (work.attempts, work.accepted_steps) == (37, 21)
+    assert (work.attempts, work.accepted_steps) == (36, 22)
 
 
 @pytest.mark.parametrize('policy,top', list(product(('raise', 'clip'), ('flux', 'reservoir'))))

@@ -44,7 +44,7 @@ _LEGACY_ODE_FUNCTION_KEYS = ('dydt_str', 'dydt', 'solver', 'depth_constants',
 _BATCHED_FUNCTION_KEYS = (
     'batched_stiff', 'batched_stiff_fallback', 'stored_floors', 'reaction_lowering', 'reaction_params',
     'monolithic_lowering', 'monolithic_workspace', 'monolithic_scc',
-    'monolithic_banded_solver', 'monolithic_uniform_grid',
+    'monolithic_banded_solver', 'monolithic_uniform_grid', 'monolithic_time_functions',
 )
 _ODE_FUNCTION_KEYS = _LEGACY_ODE_FUNCTION_KEYS + _BATCHED_FUNCTION_KEYS
 _ACID_BASE_CONSTANT_KEYS = frozenset(('pKa', 'pKw', 'conc_to_molar'))
@@ -2987,13 +2987,15 @@ class Lab:
             self._validate_acid_base_names()
             self._refresh_implicit_ph_bindings()
             implicit = self._implicit_ph_structure()
+        monolithic = getattr(self, 'coupling', 'operator_split') == 'monolithic'
+        # The monolithic solver holds a used-up 'clip' species in place itself. It needs the slope of its rates at zero for that.
+        closed = [] if monolithic else [name for name, policy in self._negative_policies().items() if policy == 'clip']
         return reaction_ir.compile_reactions(
             self.species, self._expression_functions(), self._reaction_constants(), self.rates, dcdt,
             N=self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species(), implicit_ph=implicit,
             zero_floor=self._zero_floor_species(),
-            two_lists=getattr(self, 'coupling', 'operator_split') == 'monolithic',
-            closed=[name for name, policy in self._negative_policies().items() if policy == 'clip'])
+            two_lists=monolithic, closed=closed)
 
     def _compile_batched(self):
         dcdt = self._reaction_dcdt()

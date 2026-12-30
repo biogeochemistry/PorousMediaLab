@@ -1,11 +1,13 @@
 """Monolithic implicit coupled transport-reaction-pH solver for Column."""
 
+import copy
 from dataclasses import dataclass, replace
+from functools import partial
 import math
 import time
 
 import numpy as np
-from scipy.linalg import lapack, lu_factor, lu_solve
+from scipy.linalg import lapack, lu_solve
 from scipy.sparse import csc_matrix
 from scipy.sparse.linalg import splu
 
@@ -44,7 +46,6 @@ _FAILURE_REASONS = {
     1: 'attempt_limit',
     2: 'underflow',
     3: 'nonfinite',
-    4: 'singular',
     5: 'ph_root',
     6: 'cycle',
 }
@@ -115,6 +116,11 @@ def merge_monolithic_stats(previous, step):
         discarded_accepted_steps=previous.discarded_accepted_steps + step.discarded_accepted_steps,
         unresolved_cycles=previous.unresolved_cycles + step.unresolved_cycles,
     )
+
+
+def fail_solve(work):
+    """Count a solve that stopped as failed work."""
+    return replace(work, failed_solves=1, failed_attempts=work.attempts, failed_accepted_steps=work.accepted_steps)
 
 
 def discard_solves(work):
@@ -633,12 +639,13 @@ class BandedLinearSolver:
         D[:, diag_idx, diag_idx] += inv_hg - dt_act
         if np.any(pin_act):
             rows_n, rows_s = np.nonzero(pin_act)
-            D[rows_n, rows_s, :] = 0.0
+            # A fixed value does not change, so nothing in the matrix depends on it. Round-off there would run its reactions backwards.
+            D[rows_n, rows_s, :] = D[rows_n, :, rows_s] = 0.0
             D[rows_n, rows_s, rows_s] = inv_hg
         lo = (-self.sub_t[act].T).copy()  # (N-1, S), couples row n+1 to n
         up = (-self.sup_t[act].T).copy()  # (N-1, S), couples row n to n+1
-        lo[pin_act[1:]] = 0.0
-        up[pin_act[:-1]] = 0.0
+        lo[pin_act[1:] | pin_act[:-1]] = 0.0
+        up[pin_act[1:] | pin_act[:-1]] = 0.0
         ab = self._ab
         ab[:] = 0.0
         ab[self._rD, self._cD] = D
@@ -686,11 +693,8 @@ class BandedLinearSolver:
         Sc = Dz - np.einsum('mns,nsk->mk', C, W)
         if not np.isfinite(Sc).all():
             return False
-        try:
-            lu_s, piv_s = lu_factor(Sc, check_finite=False)
-        except np.linalg.LinAlgError:
-            return False
-        if not np.isfinite(lu_s).all() or np.any(np.diag(lu_s) == 0.0):
+        lu_s, piv_s, info = lapack.dgetrf(Sc)
+        if info != 0 or not np.isfinite(lu_s).all():
             return False
         self._W = W
         self._C = np.array(C, dtype=np.float64, copy=True)
@@ -1118,13 +1122,117 @@ def _numpy_eval_rhs(tr, res, program, constants, nodes, Y_sn):
 _TANGENT_ROUNDOFF = 1e-3
 
 
-def _tangent_band(floor, atol, nodes=1):
+def _numpy_total_rate(tr, res, Y, Fc):
+    """Return the rates of the state Y with these reaction rates."""
+    F = Fc + _numpy_transport_rhs(tr, Y)
+    F[tr.pinned] = 0.0
+    _numpy_res_add_rhs(tr, res, Y, Fc, F)
+    return F
+
+
+def _numpy_covered(h, tr, res, program, constants, s, Y, start, low):
+    """Return the nodes at or below zero (``low``) in which a step of size h covers the deficit of species s and feeds its sinks.
+
+    This is one implicit step of the species alone, with its transport and without its sinks in these nodes. Where it would
+    end above zero, the sinks take the rest of the supply and keep the species at zero. Elsewhere they would run backwards.
+    A node that drops out takes supply from the nodes beside it, so others can follow.
+    """
+    _, Fc0, J_chem, _ = start
+    rate, sink = Fc0[s].copy(), np.where(low | res.pinned_eff[s], 0.0, np.minimum(J_chem[:, s, s], 0.0))
+    above = np.flatnonzero(low & (Y[s] > 0.0))
+    if len(above):
+        state = Y[:, above]
+        state[s] = 0.0
+        rate[above] = program.own_rate(s, state, constants, above)
+    begin = Y[s] + h * np.where(res.pinned_eff[s], 0.0, _numpy_net_rate(tr, res, Y, s, np.zeros(tr.N), rate - sink * Y[s]))
+    covered = low
+    for _ in range(_monolithic_checks.COVER_ROUNDS):
+        solve = _numpy_species_solver(h, tr, res, s, np.where(covered, _monolithic_checks.AT_ZERO, sink))
+        if solve is None:
+            break
+        end = solve(begin)
+        left = Y[s] + h * _numpy_net_rate(tr, res, Y, s, np.where(covered, 0.0, end), rate)
+        last, covered = covered, covered & (left >= 0.0)
+        if (covered == last).all():
+            return covered
+    return np.zeros_like(low)
+
+
+def _numpy_cover(h, tr, res, program, constants, nodes, Y, start, deep, band, watch):
+    """Switch the sinks on where the supply covers the deficit of a species, and off elsewhere.
+
+    Return the deficits that are covered, those of them that the step fills, and the slopes.
+    """
+    F0, Fc0, J_chem, (Y_read, Y_tan) = start
+    low = deep.any(axis=1)[:, None] & (Y < -_TANGENT_ROUNDOFF * band[0]) & (Y >= band[0]) & ~res.pinned_eff
+    covered = np.zeros_like(low)
+    for s in np.flatnonzero(deep.any(axis=1)):
+        covered[s] = _numpy_covered(h, tr, res, program, constants, s, Y, start, low[s])
+    old = Y_read if Y_tan is None else Y_tan
+    off = np.minimum(Y_read, _monolithic_checks.CLIP_TANGENT * band[0])
+    new = np.where(low, np.where(covered, np.where(deep, band[1], Y_read), off), old)
+    slopes = program.rhs_jac if watch is None else partial(watch.rhs_jac, tangent=True)
+    if (new != old).any():
+        J_chem = slopes(new, constants, nodes)[1]
+    # A sink such as V * C**2 / (K**2 + C**2) has no slope at zero. A species that starts there would jump over it, so its deficit
+    # stays, with the slopes a little further up.
+    covered = covered & deep
+    flat = covered & (np.abs(np.einsum('nss->sn', J_chem)) < _monolithic_checks.FLAT)
+    if flat.any():
+        up = -1e-9 * band[0]
+        J_chem = slopes(np.where(flat, up, new), constants, nodes)[1]
+        sink = flat & (np.einsum('nss->sn', J_chem) < -_monolithic_checks.FLAT)
+        new, covered = np.where(sink, up, new), covered & ~sink
+        if (sink != flat).any():
+            J_chem = slopes(new, constants, nodes)[1]
+    # With a slow sink, or none, the partners feel when the species passes zero. Only a step that starts at the deficit knows that.
+    # The water shares its sink with the reservoir, so there only a part of it empties the species.
+    own = np.einsum('nss->sn', J_chem).copy()
+    if res.m:
+        own[res.res_idx, 0] *= res.eps
+    slow = covered & (h * own > -_monolithic_checks.FAST_SINK)
+    if slow.any():
+        new = np.where(slow, off, new)
+        J_chem = slopes(new, constants, nodes)[1]
+    return covered, covered & ~slow, (F0, Fc0, J_chem, (Y_read, new))
+
+
+def _numpy_fill(h, tr, res, program, constants, nodes, Y, start, band, watch, checks):
+    """Let the supply of the step fill the held deficits first. Return the transport, the state and its rates for this step, and
+    the covered deficits, which are tested when the step is finished.
+
+    The step starts at zero, and a constant loss as large as the deficit is a part of its transport, so the sinks share only the
+    rest of the supply. Round-off is filled only if the species feeds its own growth, which cannot start below zero.
+    """
+    F0, own = start[0], np.einsum('nss->sn', start[2])
+    trace, free = _TANGENT_ROUNDOFF * band[0], checks & (Y < 0.0) & (Y >= band[0]) & ~res.pinned_eff
+    deep, grown = free & (Y < trace), free & (Y >= trace) & (own > 0.0) & (F0 > 0.0)
+    fill = np.where(grown, np.minimum(-Y, h * F0), 0.0)
+    covered = deep
+    if deep.any():
+        covered, fast, start = _numpy_cover(h, tr, res, program, constants, nodes, Y, start, deep, band, watch)
+        fill = np.where(fast, -Y, fill)
+    if not fill.any():
+        return tr, res, Y, start, covered
+    tr = replace(tr, rhs_const=tr.rhs_const - fill / h)
+    if res.m:
+        res = replace(res, S=res.S - res.den * fill[res.res_idx, 0] / h)
+    Y = Y + fill
+    return tr, res, Y, (_numpy_total_rate(tr, res, Y, start[1]), *start[1:]), covered
+
+
+def _tangent_band(floor, atol, nodes=1, clip=None):
     """Per species and node: lower edge -atol of the kink band (NaN if not guarded). Per species: the new state."""
-    atol, guarded = np.asarray(atol, dtype=np.float64)[:, None], np.isfinite(floor)[:, None]
-    # A 'clip' entry is guarded after it ran out. Its rates have no slope at or below zero,
-    # so its tangent is taken above zero.
+    atol, raised = np.asarray(atol, dtype=np.float64)[:, None], np.isfinite(floor)[:, None]
+    guarded = raised if clip is None else raised | np.isfinite(clip)[:, None]
+    # The slopes of a 'clip' species are taken just above zero.
     return (np.repeat(np.where(guarded, -atol, np.nan), nodes, axis=1),
-            np.where(guarded, 0.0, _monolithic_checks.CLIP_TANGENT * atol))
+            np.where(raised, 0.0, _monolithic_checks.CLIP_TANGENT * atol))
+
+
+def _without_traces(Y, band):
+    """Return Y with deficits below 1e-3 of the band edge read as zero. They are round-off, but they would switch a sink off."""
+    return np.where((Y < 0.0) & (Y >= _TANGENT_ROUNDOFF * band[0]), 0.0, Y)
 
 
 def _tangent_state(Y, F, band):
@@ -1140,14 +1248,18 @@ def _tangent_state(Y, F, band):
 
 
 def _numpy_eval_jac(tr, res, program, constants, nodes, Y_sn, band, watch):
-    """Evaluate (F_total, F_chem, J_chem, ok, ph_fail, Y_tan)."""
+    """Evaluate (F_total, F_chem, J_chem, ok, ph_fail, states).
+
+    The states are the one at which the rates are read, and the one at which the slopes are taken, or None if that is the same.
+    """
+    Y_read = _without_traces(Y_sn, band)
     if program is None:
         Fc = np.zeros_like(Y_sn)
         J_chem = np.zeros((tr.N, tr.S_tot, tr.S_tot), dtype=np.float64)
         ph_fail = False
     else:
         source = program if watch is None else watch
-        Fc, J_chem = source.rhs_jac(Y_sn, constants, nodes)
+        Fc, J_chem = source.rhs_jac(Y_read, constants, nodes)
         ph_fail = tr.ph_row >= 0 and bool(np.isnan(Fc[tr.ph_row]).any())
     if ph_fail:
         return None, Fc, J_chem, False, True, None
@@ -1161,7 +1273,7 @@ def _numpy_eval_jac(tr, res, program, constants, nodes, Y_sn, band, watch):
     _numpy_res_add_rhs(tr, res, Y_sn, Fc, F)
     if not np.isfinite(F).all():
         return None, Fc, J_chem, False, False, None
-    Y_tan = None if program is None else _tangent_state(Y_sn, F, band)
+    Y_tan = None if program is None else _tangent_state(Y_read, F, band)
     if Y_tan is not None:
         if watch is None:
             Fc_tan, J_chem = program.rhs_jac(Y_tan, constants, nodes)
@@ -1170,7 +1282,7 @@ def _numpy_eval_jac(tr, res, program, constants, nodes, Y_sn, band, watch):
         if (not np.isfinite(Fc_tan).all()
                 or not np.isfinite(J_chem[:, act][:, :, act]).all()):
             return None, Fc, J_chem, False, False, None
-    return F, Fc, J_chem, True, False, Y_tan
+    return F, Fc, J_chem, True, False, (Y_read, Y_tan)
 
 
 def _numpy_book_species_fluxes(tr, h, s, Cbar, Fc_bar,
@@ -1200,15 +1312,31 @@ def _numpy_book_species_fluxes(tr, h, s, Cbar, Fc_bar,
         nonlocal_out[s] += h * float(tr.exch_weight[s] @ (Cbar[s] - c0))
 
 
+def _numpy_booked(start, second, third, change):
+    """Return the mean rate that a step books, from the rates of its three evaluations and what their slopes add."""
+    return _B12 * start + B_VEC[2] * second + B_VEC[3] * third + change
+
+
+def _numpy_named_rates(program, constants, nodes, states, w, Y2, Y3):
+    """Return the named rates at the three evaluations of a step, and what their slopes add."""
+    Y_read, Y_tan = states
+    R0, dRw = program.rates_jvp(Y_read, w, constants, nodes)
+    if Y_tan is not None:
+        # The ledger's rate and species derivatives use the same tangent state.
+        dRw = program.rates_jvp(Y_tan, w, constants, nodes)[1]
+    R2, R3 = (np.asarray(program.rates(Y, constants, nodes), dtype=np.float64) for Y in (Y2, Y3))
+    return R0, R2, R3, dRw
+
+
 def _numpy_book_step(tr, res, h, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
                      program, constants, nodes, rate_theta, Y2, Y3,
                      top_flux, top_adv, bot_flux, bot_adv, nonlocal_out,
-                     rxn_amounts, rate_amounts, dz_accum, *, Y_tan):
+                     rxn_amounts, rate_amounts, dz_accum, *, states, filled):
     """Book exact discrete conservation functionals for one accepted NumPy step."""
     w = B_VEC[0] * K0 + B_VEC[1] * K1 + B_VEC[2] * K2 + B_VEC[3] * K3
     Cbar = Y + _CBAR_K0 * K0 + _CBAR_K2 * K2 + w
     Jw = np.einsum('nij,jn->in', J_chem, w)
-    Fc_bar = _B12 * Fc0 + B_VEC[2] * Fc2 + B_VEC[3] * Fc3 + Jw
+    Fc_bar = _numpy_booked(Fc0, Fc2, Fc3, Jw)
     rxn_amounts += h * np.einsum('sn,sn->s', tr.masses, Fc_bar)
     for s in range(tr.S_tot):
         if tr.is_transported[s]:
@@ -1223,17 +1351,11 @@ def _numpy_book_step(tr, res, h, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
         j2 = L0 * (Y2[idx, 0] - Y2[idx, 1]) + sLR * Y2[idx, 1]
         j3 = L0 * (Y3[idx, 0] - Y3[idx, 1]) + sLR * Y3[idx, 1]
         j_half = _B12 * j0 + B_VEC[2] * j2 + B_VEC[3] * j3 + L0 * w[idx, 0] + R0 * w[idx, 1]
-        dz = M_VEC[0] * K0[idx, 0] + M_VEC[2] * K2[idx, 0] + M_VEC[3] * K3[idx, 0]
+        dz = M_VEC[0] * K0[idx, 0] + M_VEC[2] * K2[idx, 0] + M_VEC[3] * K3[idx, 0] + filled[idx, 0]
         top_flux[idx] += -h * j_half - res.m0 * dz
         dz_accum += dz
     if program is not None and rate_amounts.size > 0:
-        R0, dRw = program.rates_jvp(Y, w, constants, nodes)
-        if Y_tan is not None:
-            # The ledger's rate and species derivatives use the same tangent state.
-            dRw = program.rates_jvp(Y_tan, w, constants, nodes)[1]
-        R2 = np.asarray(program.rates(Y2, constants, nodes), dtype=np.float64)
-        R3 = np.asarray(program.rates(Y3, constants, nodes), dtype=np.float64)
-        Rbar = _B12 * R0 + B_VEC[2] * R2 + B_VEC[3] * R3 + dRw
+        Rbar = _numpy_booked(*_numpy_named_rates(program, constants, nodes, states, w, Y2, Y3))
         rate_amounts += h * np.einsum('n,rn,rn->r', tr.volumes, rate_theta, Rbar)
 
 
@@ -1279,7 +1401,7 @@ def _numpy_initial_step(tr, res, program, constants, nodes, Y, dt, t0, ms, rtol,
                         band, watch, cycle_limit):
     c[4] += 1
     c[5] += 1
-    F0, Fc0, J_chem, ok, ph_fail, Y_tan = _numpy_eval_jac(tr, res, program, constants, nodes, Y, band, watch)
+    F0, Fc0, J_chem, ok, ph_fail, states = _numpy_eval_jac(tr, res, program, constants, nodes, Y, band, watch)
     if not ok:
         c[8] += int(ph_fail)
         _raise_solver_error(err_cls, 'ph_root' if ph_fail else 'nonfinite', t0, dt)
@@ -1292,7 +1414,7 @@ def _numpy_initial_step(tr, res, program, constants, nodes, Y, dt, t0, ms, rtol,
         _raise_solver_error(err_cls, 'nonfinite', t0, dt)
     h_cap = min(dt, ms)
     h = h_cap if d1 == 0.0 else min(h_cap, max(1e-8 * dt, 0.1 / d1))
-    return F0, Fc0, J_chem, h, Y_tan
+    return (F0, Fc0, J_chem, states), h
 
 
 def _numpy_trial_error(tr, active_mask, Y, stage_out, stage_rc, rtol, atol):
@@ -1317,19 +1439,21 @@ def _numpy_check_limits(step, is_final, t0, t, dt, attempts, max_attempts, err_c
         _raise_solver_error(err_cls, 'underflow', t0 + t, step, species=sp_name, node=node_idx)
 
 
-def _numpy_refresh_jac(tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls, band, watch,
-                       cycle_limit):
+def _numpy_refresh_jac(tr, res, program, constants, nodes, Y, t, step, c, err_cls, band, watch):
     c[4] += 1
     c[5] += 1
-    F0, Fc0, J_chem, ok, ph_fail, Y_tan = _numpy_eval_jac(tr, res, program, constants, nodes, Y, band, watch)
+    F0, Fc0, J_chem, ok, ph_fail, states = _numpy_eval_jac(tr, res, program, constants, nodes, Y, band, watch)
     if not ok:
         c[8] += int(ph_fail)
-        _raise_solver_error(err_cls, 'ph_root' if ph_fail else 'nonfinite', t0 + t, step)
+        _raise_solver_error(err_cls, 'ph_root' if ph_fail else 'nonfinite', t, step)
+    return F0, Fc0, J_chem, states
+
+
+def _numpy_count_turns(watch, Y, cycle_limit, c, err_cls, t, step):
     if watch is not None and cycle_limit >= 0:
         c[10] = watch.count_turns(Y)
         if 0 < cycle_limit < c[10]:
-            _raise_solver_error(err_cls, 'cycle', t0 + t, step)
-    return F0, Fc0, J_chem, Y_tan
+            _raise_solver_error(err_cls, 'cycle', t, step)
 
 
 def _numpy_next_step(remaining, h, ms):
@@ -1378,62 +1502,85 @@ def _numpy_violates_clip(h, Y, Ynew, stages, Fc0, J_chem, low, program, constant
     return None, None
 
 
-def _numpy_growth(h, tr, res, s, rates, sink):
-    """Return the growth of species s in two implicit half steps from each of these rates, plus what its own sink takes back."""
+def _numpy_species_solver(h, tr, res, s, sink):
+    """Return the solver of an implicit step of species s alone with these sinks, or None if its matrix is singular.
+
+    The water above shares the sink of node 0 with the reservoir, so this entry becomes the smaller one of the water.
+    """
     n, own, above, below = np.arange(tr.N), tr.diag_t[s].copy(), tr.sup_t[s].copy(), tr.sub_t[s].copy()
     move = []
     for k in np.flatnonzero(res.res_idx == s):
         # The terms of _numpy_res_add_rhs. The water and node 1 share their entries with the transport, which can cancel them.
         own[0], above[0] = -(tr.L_face[s, 0] + res.Wsum[k]) / res.den[k], (res.Wirr[k, 1] - tr.R_face[s, 0]) / res.den[k]
         below[0] += res.alpha[k, 1]
-        sink[0] = sink[0] * res.m0[k] / res.den[k]
+        sink[0] *= res.m0[k] / res.den[k]
         move += [(res.alpha[k, 2:], n[2:], 0 * n[2:]), (res.Wirr[k, 2:] / res.den[k], 0 * n[2:], n[2:])]
-    rates[:, res.pinned_eff[s]] = 0.0
     move += [(own + sink, n, n), (above, n[:-1], n[1:]), (below, n[1:], n[:-1])]
     value, row, column = (np.concatenate(part) for part in zip(*move))
     try:
-        solve = splu(csc_matrix(((row == column) - 0.5 * h * value, (row, column)))).solve
+        return splu(csc_matrix(((row == column) - h * value, (row, column)))).solve
     except RuntimeError:
         # The matrix is singular, for example with strong flow into a node. A shorter step has an answer.
+        return None
+
+
+def _numpy_growth(h, tr, res, s, rates, sink):
+    """Return the growth of species s in two implicit half steps from each of these rates, plus what its own sink takes back."""
+    solve = _numpy_species_solver(0.5 * h, tr, res, s, sink)
+    if solve is None:
         return np.full_like(rates, np.inf)
+    rates[:, res.pinned_eff[s]] = 0.0
     first = solve(0.5 * h * rates.T)
     return (first + solve(first)).T * (1.0 - h * sink)
 
 
+def _numpy_net_rate(tr, res, others, s, profile, rate):
+    """Return the net rate of species s with this profile and this reaction rate, if all others are as given."""
+    Y, Fc = others.copy(), np.zeros_like(others)
+    Y[s], Fc[s] = profile, rate
+    F = Fc + _numpy_transport_rhs(tr, Y)
+    _numpy_res_add_rhs(tr, res, Y, Fc, F)
+    return F[s]
+
+
+def _numpy_can_grow(tr, res, program, constants, s, small, Y, Ynew, atol):
+    """Return False if species s would not grow from one atol at any part of the step. Then there is no refill to hold back."""
+    nodes, rate = np.flatnonzero(small), np.zeros(tr.N)
+    for part in (0.25, 0.5, 1.0):
+        now = (1.0 - part) * Y + part * Ynew
+        state = now[:, nodes]
+        state[s] = atol
+        rate[nodes] = program.own_rate(s, state, constants, nodes)
+        if not (_numpy_net_rate(tr, res, now, s, np.where(small, atol, Y[s]), rate)[nodes] <= 0.0).all():
+            return True
+    return False
+
+
 def _numpy_holds_back_growth(h, tr, res, program, constants, Y, Ynew, atol, band, J_chem, low):
     """Return (row, node) of a small held entry that would refill in such a step. Release a 'clip' entry that feeds itself."""
-    edge, state = band
-    clip = state > 0.0
-    ran_out = clip & ~np.isnan(edge)
+    edge, clip = band[0], np.isfinite(low)[:, None]
     # An entry within one atol of zero is too small for the error test. A released one below zero follows its own rate.
     small = (Y >= -atol[:, None]) & (Y < atol[:, None]) & ~res.pinned_eff
     # The tangent holds a 'raise' species in all nodes in which it has a sink of its own.
-    tested = small & np.where(clip, ran_out & ((Y > 0.0) | np.isfinite(edge)),
-                              (edge < 0.0) & (np.einsum('nss->sn', J_chem) < 0.0))
-    tested &= clip | ran_out.any() | np.isnan(low)[:, None]
-    # A species that ran out in one node is small in others too, and the refill can start there.
-    tested |= small & np.isnan(edge) & tested.any(axis=1)[:, None]
+    tested = small & ~np.isinf(low)[:, None] & np.where(
+        clip, (Y > 0.0) | np.isfinite(edge), (edge < 0.0) & (np.einsum('nss->sn', J_chem) < 0.0))
+    for s in np.flatnonzero(tested.any(axis=1)):
+        tested[s] &= _numpy_can_grow(tr, res, program, constants, s, small[s], Y, Ynew, atol[s])
     if not tested.any():
         return None, None
     release, nodes = [], np.tile(np.arange(tr.N), 3)
     # An entry that starts below zero sees no sink, so the end of its step proves nothing.
     reached = np.where(Y < 0.0, 0.0, np.maximum(Ynew, 0.0))
-    for part in (0.25, 0.5, 1.0):
-        now = (1.0 - part) * Y + part * Ynew
-        for s in np.flatnonzero(tested.any(axis=1)):
+    for s in np.flatnonzero(tested.any(axis=1)):
+        for part in (0.25, 0.5, 1.0):
+            now = (1.0 - part) * Y + part * Ynew
             # Where would this species go from its start, if all others were as they are at this part of the step?
             flat, state = np.where(small[s], atol[s], Y[s]), np.tile(now, 3)
             state[s] = np.concatenate((Y[s], flat, np.zeros(tr.N)))
             at_start, at_flat, bare = program.own_rate(s, state, constants, nodes).reshape(3, tr.N)
             # The end of a sink shows only at one atol. A profile at rest can grow there, but not from its own values,
             # as long as the others keep it at rest.
-            rates = []
-            for start, rate in ((Y[s], at_start), (flat, at_flat)):
-                profile, Fc = now.copy(), np.zeros_like(now)
-                profile[s], Fc[s] = start, rate
-                F = Fc + _numpy_transport_rhs(tr, profile)
-                _numpy_res_add_rhs(tr, res, profile, Fc, F)
-                rates.append(F[s])
+            rates = [_numpy_net_rate(tr, res, now, s, *start) for start in ((Y[s], at_start), (flat, at_flat))]
             # Its own sink is a line through zero, so it takes less where the supply does not reach.
             slope = at_flat - bare
             sink = np.fmin(0.0, slope / np.where(flat > 0.0, flat, np.inf))
@@ -1466,10 +1613,15 @@ def _numpy_supplied_level(program, constants, nodes, h, low, held, supply):
     return level
 
 
-def _numpy_misdirects(h, program, constants, Y, Ynew, Y_tan, stages, J_chem, atol, rtol, band, low):
+def _numpy_held(Y, states):
+    """Deficits of the nodes in which the tangent holds a species."""
+    Y_read, Y_tan = states
+    return (Y_tan != Y) & (Y_tan != Y_read).any(axis=0)
+
+
+def _numpy_misdirects(h, program, constants, Y, Ynew, states, stages, J_chem, atol, rtol, low):
     """Return (row, node) of a held entry whose sinks change their shares in such a step."""
-    edge, state = band
-    held = (Y_tan != Y) & (((state > 0.0) & ~np.isnan(edge)).any() | np.isnan(low)[:, None])
+    held = _numpy_held(Y, states) & ~np.isinf(low)[:, None]
     nodes = np.flatnonzero(held.any(axis=0))
     if not len(nodes):
         return None, None
@@ -1478,15 +1630,169 @@ def _numpy_misdirects(h, program, constants, Y, Ynew, Y_tan, stages, J_chem, ato
     supply = -h * w * np.einsum('nss->sn', J0)
     most = _monolithic_checks.CLIP_GROWTH * (atol[:, None] + rtol * np.abs(Y[:, nodes]))
     for part in (0.5, 1.0):
-        now = np.where(held, Y_tan[:, nodes], (1.0 - part) * Y[:, nodes] + part * Ynew[:, nodes])
+        now = np.where(held, states[1][:, nodes], (1.0 - part) * Y[:, nodes] + part * Ynew[:, nodes])
         now = _numpy_supplied_level(program, constants, nodes, h, now, held, supply)
         J = program.rhs_jac(now, constants, nodes)[1]
-        for s, i in zip(*np.nonzero(held & (np.einsum('nss->sn', J) < 0.0))):
-            # The step books J0[i, :, s] * w for the partners, with the sinks of this state it would be the other term.
-            miss = np.abs(h * w[s, i] * (J[i, :, s] * J0[i, s, s] / J[i, s, s] - J0[i, :, s]))
-            if (miss > most[:, i]).any():
-                return int(s), int(nodes[i])
+        s, i = _first(_numpy_moved_shares(np.where(held, np.abs(supply), 0.0), J0, J, most))
+        if s is not None:
+            return s, int(nodes[i])
     return None, None
+
+
+def _numpy_loses_supply(h, tr, res, program, constants, Y, Ynew, start, stages, atol, rtol, band, clip):
+    """Return (name, node) of an entry that is overdrawn, or whose supply is held back or goes to the wrong partner in such a step."""
+    _, Fc0, J_chem, states = start
+    s, n = _numpy_violates_clip(h, Y, Ynew, stages, Fc0, J_chem, clip, program, constants)
+    if s is not None:
+        # All checked species of these nodes are held again: the hold of one makes the steps longer for the others.
+        checked = np.isfinite(clip)
+        band[0][np.ix_(checked, Ynew[s] < clip[s])] = -atol[checked, None]
+        return tr.names[s], n
+    if states[1] is not None:
+        s, n = _numpy_misdirects(h, program, constants, Y, Ynew, states, stages, J_chem, atol, rtol, clip)
+    if s is None:
+        s, n = _numpy_holds_back_growth(h, tr, res, program, constants, Y, Ynew, atol, band, J_chem, clip)
+    return (None, None) if s is None else (tr.names[s], n)
+
+
+def _first(*masks):
+    """Return (row, node) of the first true entry in the first of the masks that has one, or (None, None)."""
+    found = [np.argwhere(mask)[0] for mask in masks if mask.any()]
+    return tuple(int(k) for k in found[0]) if found else (None, None)
+
+
+def _numpy_feeds_itself(h, tr, s, own):
+    """Return True if species s, alone in the column with its transport, would grow faster than such a step can follow.
+
+    The matrix 1 - h (J + transport) of this species loses its positive pivots at the first h at which that is so. Transport that
+    carries the species away faster than it grows keeps them positive. Flow with little mixing on a coarse grid can give two
+    neighbours couplings of different signs, and then a negative pivot can also come from a stable oscillation. Two proofs of growth
+    are left: an odd number of negative pivots (the determinant is negative, so there is a real eigenvalue above 1 / h), and a mean of
+    the diagonal above 1 / h (it is also the mean of the eigenvalues). Growth in a small part of the column can be missed if an even
+    number of its rates is too fast for the step.
+    """
+    mixed = (np.sign(tr.sub_t[s]) * np.sign(tr.sup_t[s]) < 0.0).any()
+    while h * own.max() > 1.0:
+        pivot, lower, turns, excess = math.inf, 0.0, 0, 0.0
+        for n, pinned in enumerate(tr.pinned[s].tolist()):
+            if n > 0:
+                lower = h * float(tr.sub_t[s, n - 1]) * (h * float(tr.sup_t[s, n - 1]))
+            gain = 1.0 if pinned else h * float(own[n] + tr.diag_t[s, n])
+            excess += gain - 1.0
+            # A zero counts as a negative pivot, so the next one has to see it as negative too.
+            pivot = math.inf if pinned else 1.0 - gain - lower / pivot or -1e-300
+            turns += not pivot > 0.0
+        if turns % 2 or excess > 0.0:
+            return True
+        if not mixed:
+            return turns > 0
+        h *= 0.5
+    return False
+
+
+def _numpy_turns_around(h, tr, Y, Ynew, F0, J_chem, atol):
+    """Entries below one atol with a net gain that such a step can turn into a loss, where the error test does not see it.
+
+    The matrix of the step changes its sign near h J = 2. A species that feeds its own growth would then shrink. A sink without
+    a slope at zero, such as k * C**2, is not in the matrix: a step that ends below zero took more than there was.
+    """
+    low, own = -_TANGENT_ROUNDOFF * atol[:, None], np.einsum('nss->sn', J_chem)
+    # A deficit that the step cannot fill has the rates of zero until the end of the step.
+    gains = (Y >= low) & (Y < atol[:, None]) & (F0 > 0.0) & ~tr.pinned
+    grows = gains & (h * own > 1.0)
+    for s in np.flatnonzero(grows.any(axis=1)):
+        grows[s] &= _numpy_feeds_itself(h, tr, s, own[s])
+    return grows | gains & (Ynew < low)
+
+
+def _numpy_moved_shares(lost, J0, J1, most):
+    """Entries whose sinks would pass this amount on to the partners in other shares with J1 than with J0."""
+    own0, own1 = np.einsum('nss->ns', J0), np.einsum('nss->ns', J1)
+    miss = lost.T[:, None] * np.abs(J1 / own1[:, None] - J0 / own0[:, None])
+    return ((miss > most.T[:, :, None]).any(axis=1) & (own1 < 0.0)).T
+
+
+def _numpy_misfeeds(h, rest, program, constants, Y, Ynew, F1, J0, J1, atol, rtol):
+    """Return (row, node) of a species at rest whose supply went to its partners in the wrong shares.
+
+    At rest the net rate of a species is near zero at the end of the step. If it is not, the step did not follow a change of
+    its sinks. The partners then got this rate in the shares of the start instead of those of the end.
+    """
+    share = _monolithic_checks.CLIP_GROWTH
+    lost, most = h * np.abs(F1), share * (atol[:, None] + rtol * np.abs(Y))
+    lost = np.where(rest & (lost > share * atol.min()), lost, 0.0)
+    found = _first(_numpy_moved_shares(lost, J0, J1, most))
+    lost = np.where(F1 > 0.0, lost, 0.0)
+    nodes = np.flatnonzero(lost.any(axis=0))
+    if found[0] is not None or not len(nodes):
+        return found
+    # The supply lifts the species from this end value, and its sinks can have other shares there.
+    low, lost = np.where(rest, np.maximum(Ynew, 0.0), Ynew)[:, nodes], lost[:, nodes]
+    level = _numpy_supplied_level(program, constants, nodes, h, low, lost > 0.0, lost)
+    s, i = _first(_numpy_moved_shares(lost, J0[nodes], program.rhs_jac(level, constants, nodes)[1], most[:, nodes]))
+    return s, None if s is None else int(nodes[i])
+
+
+def _numpy_misses_forecast(h, Y, Ynew, Fc0, Fc1, J0, J1, band, atol, rtol):
+    """Entries whose reaction rate at the end of the step differs from the forecast by more than two tolerance units.
+
+    A sink that ends inside a step leaves this trace, but the error estimate hardly sees it. The mean of the slopes at both ends
+    is exact for a product of two species, so such a rate is no reason for a shorter step.
+    """
+    change, most = _without_traces(Ynew, band) - _without_traces(Y, band), _monolithic_checks.FORECAST_MISS * (atol[:, None] + rtol * np.abs(Y))
+    forecasts = (np.einsum('njk,kn->jn', J, change) for J in (J0, 0.5 * (J0 + J1)))
+    return np.logical_and.reduce([h * np.abs(Fc1 - Fc0 - forecast) > most for forecast in forecasts])
+
+
+def _numpy_runs_back(program, constants, start, stages, covered):
+    """Covered deficits in nodes in which a reaction runs backwards, because the supply was too small in the end.
+
+    The amount that the step would book for this reaction has the other sign than all the rates that it is made of.
+    """
+    back, nodes = np.zeros_like(covered), np.flatnonzero(covered.any(axis=0))
+    if not len(nodes):
+        return back
+    (_, Fc0, J_chem, states), (Y2, Y3, Fc2, Fc3) = start, stages[4:]
+    w = sum(b * K[:, nodes] for b, K in zip(B_VEC, stages))
+    parts = [(Fc0[:, nodes], Fc2[:, nodes], Fc3[:, nodes], np.einsum('nij,jn->in', J_chem[nodes], w))]
+    if program.ir.rates:
+        states = [None if state is None else state[:, nodes] for state in states]
+        parts.append(_numpy_named_rates(program, constants, nodes, states, w, Y2[:, nodes], Y3[:, nodes]))
+    for *rates, change in parts:
+        booked, lowest, highest = _numpy_booked(*rates, change), np.min(rates, axis=0), np.max(rates, axis=0)
+        back[:, nodes] |= ((booked < 0.0) & (lowest >= 0.0) | (booked > 0.0) & (highest <= 0.0)).any(axis=0)
+    return back & covered
+
+
+def _numpy_end_checks(h, tr, res, program, constants, nodes, Y, Ynew, start, stages, covered, band, watch, atol, rtol, c):
+    """Check the end of a step for the species that start it below one atol, where the error test sees nothing.
+
+    Return (name, node) of an entry that needs a shorter step, or (None, None), and the slopes at the end of the step for the next one.
+    """
+    F0, Fc0, J0, _ = start
+    # The fill of round-off is never more than the net rate brings, so only a real deficit can run a reaction backwards.
+    # A washout fills round-off in every step: 8 attempts, and 4,161 if it counts too.
+    s, n = _first(_numpy_runs_back(program, constants, start, stages, covered), _numpy_turns_around(h, tr, Y, Ynew, F0, J0, atol))
+    # Their own sinks are faster than the step, so they follow their supply.
+    fast = (np.abs(Y) < atol[:, None]) & (-h * np.einsum('nss->sn', J0) > 1.0) & ~tr.pinned
+    if s is not None or not fast.any():
+        return (None if s is None else tr.names[s], n), None
+    watch = copy.copy(watch)
+    F1, Fc1, J1, finite, _, states = _numpy_eval_jac(tr, res, program, constants, nodes, Ynew, band, watch)
+    if not finite:
+        return (None, None), None
+    rest = fast & (np.abs(Ynew) < atol[:, None])
+    # A species outside the band has no slopes below zero. Where one passes zero, the shares of its partners change with it, and
+    # a shorter step may not settle them.
+    loose = rest & (np.isnan(band[0]) & ((Y < 0.0) != (Ynew < 0.0))).any(axis=0)
+    s, n = _numpy_misfeeds(h, rest & ~loose, program, constants, Y, Ynew, F1, J0, J1, atol, rtol)
+    if s is None and c[11] < _monolithic_checks.FORECAST_LIMIT:
+        off = _numpy_misses_forecast(h, Y, Ynew, Fc0, Fc1, J0, J1, band, atol, rtol)
+        s, n = _first(off & fast.any(axis=0) & ~rest & ~tr.pinned)
+        if s is None and loose.any():
+            s, n = _numpy_misfeeds(h, loose, program, constants, Y, Ynew, F1, J0, J1, atol, rtol)
+        c[11] += s is not None
+    return (None if s is None else tr.names[s], n), ((F1, Fc1, J1, states), watch)
 
 
 def _numpy_grow_step(err, step, ms, prev_rejected):
@@ -1497,15 +1803,15 @@ def _numpy_grow_step(err, step, ms, prev_rejected):
 
 
 def _numpy_eval_attempt(tr, res, solver, program, constants, nodes, step, Y, F0, J_chem,
-                        active_mask, rtol, atol, c, t0, t, err_cls):
+                        active_mask, rtol, atol, c):
     c[3] += 1
     c[6] += 1
-    if not solver.factor(J_chem, step):
-        _raise_solver_error(err_cls, 'singular', t0 + t, step)
-    if res.m > 0:
-        B, C_mat, Dz = _numpy_build_border(tr, res, J_chem, step)
-        if not solver.factor_bordered(B, C_mat, Dz):
-            _raise_solver_error(err_cls, 'singular', t0 + t, step)
+    regular = solver.factor(J_chem, step)
+    if regular and res.m > 0:
+        regular = solver.factor_bordered(*_numpy_build_border(tr, res, J_chem, step))
+    if not regular:
+        # The matrix is singular: the step is as long as the time of a growth. A large error asks for a shorter one.
+        return None, 0, None, 1e3
     stage_out, stage_rc = _numpy_stages(tr, res, solver, program, constants, nodes, step, Y, F0, c)
     Ynew, err = _numpy_trial_error(tr, active_mask, Y, stage_out, stage_rc, rtol, atol)
     return stage_out, stage_rc, Ynew, err
@@ -1520,14 +1826,16 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
     nodes = np.arange(tr.N)
     base_active = ~tr.pinned
     active_mask = ~res.pinned_eff
-    band = _tangent_band(floor, atol, tr.N)
+    band = _tangent_band(floor, atol, tr.N, clip)
+    # The last solve of a column step runs without the checks.
+    checks = clip is not None and crossing_limit >= 0
     watch = None
     if crossing_limit >= 0 and program is not None and program.crossings:
         watch = _monolithic_checks.Watch(program, res)
     crossed = 0
-    F0, Fc0, J_chem, h, Y_tan = _numpy_initial_step(
+    start, h = _numpy_initial_step(
         tr, res, program, constants, nodes, Y, dt, t0, ms, rtol, atol, c, err_cls, band, watch, cycle_limit)
-    t, min_step, max_step_taken = 0.0, math.inf, 0.0
+    t, min_step, max_step_taken, ahead = 0.0, math.inf, 0.0, None
     fresh_jac = prev_rejected = False
     consec_nonfinite = 0
     last_viol = (None, None)
@@ -1536,12 +1844,21 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
         step, is_final = _numpy_next_step(dt - t, h, ms)
         _numpy_check_limits(step, is_final, t0, t, dt, c[3], max_attempts, err_cls, last_viol, any_step)
         if fresh_jac:
-            F0, Fc0, J_chem, Y_tan = _numpy_refresh_jac(
-                tr, res, program, constants, nodes, Y, t0, t, step, c, err_cls, band, watch, cycle_limit)
+            if ahead is None:
+                start = _numpy_refresh_jac(tr, res, program, constants, nodes, Y, t0 + t, step, c, err_cls, band, watch)
+            else:
+                # The checks at the end of the last step have the rates and slopes already.
+                start, watch = ahead
+                c[4] += 1
+                c[5] += 1
+            _numpy_count_turns(watch, Y, cycle_limit, c, err_cls, t0 + t, step)
             fresh_jac = False
+        seen = copy.copy(watch)  # the fill can change the slopes of the clamps, and a repeated step begins without them
+        filled = _numpy_fill(step, tr, res, program, constants, nodes, Y, start, band, seen, checks)
+        Y0, begin, covered = filled[2:]
+        F0, Fc0, J_chem, states = begin
         stage_out, stage_rc, Ynew, err = _numpy_eval_attempt(
-            tr, res, solver, program, constants, nodes, step, Y, F0, J_chem,
-            active_mask, rtol, atol, c, t0, t, err_cls)
+            *filled[:2], solver, program, constants, nodes, step, Y0, F0, J_chem, active_mask, rtol, atol, c)
         if not math.isfinite(err):
             c[1] += 1
             consec_nonfinite += 1
@@ -1559,20 +1876,7 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
         edge = band[0].copy()
         viol = _numpy_violates_floor(tr, res, Ynew, guarded, floor, res_floor, base_active)
         if viol[0] is None and clip is not None:
-            s, n = _numpy_violates_clip(step, Y, Ynew, stage_out, Fc0, J_chem, clip, program, constants)
-            if s is not None:
-                # All checked species of these nodes: the hold of one makes the steps longer for the others.
-                checked = np.isfinite(clip)
-                band[0][np.ix_(checked, Ynew[s] < clip[s])] = -_monolithic_checks.CLIP_HOLD * atol[checked, None]
-            else:
-                if Y_tan is not None:
-                    s, n = _numpy_misdirects(
-                        step, program, constants, Y, Ynew, Y_tan, stage_out, J_chem, atol, rtol, band, clip)
-                if s is None:
-                    s, n = _numpy_holds_back_growth(
-                        step, tr, res, program, constants, Y, Ynew, atol, band, J_chem, clip)
-            if s is not None:
-                viol = tr.names[s], n
+            viol = _numpy_loses_supply(step, tr, res, program, constants, Y0, Ynew, begin, stage_out, atol, rtol, band, clip)
         if viol[0] is not None:
             c[1] += 1
             c[2] += 1
@@ -1581,7 +1885,7 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
             continue
         K0, K1, K2, K3, Y2, Y3, Fc2, Fc3 = stage_out
         if watch is not None:
-            share = watch.share(step, Y, Ynew, K0, K1, J_chem, rtol, atol)
+            share = seen.share(step, Y0, Ynew, K0, K1, J_chem, rtol, atol)
             if share < 1.0:
                 if crossed < crossing_limit:
                     crossed += 1
@@ -1592,9 +1896,19 @@ def _numpy_loop(tr, res, solver, program, constants, rate_theta, Y, buffers, c,
                     continue
                 c[9] += 1
             crossed = 0
+        if checks:
+            viol, ahead = _numpy_end_checks(
+                step, tr, res, program, constants, nodes, Y0, Ynew, begin, stage_out, covered, band, watch, atol, rtol, c)
+            if viol[0] is not None:
+                c[1] += 1
+                c[2] += 1
+                band[0][:] = edge
+                prev_rejected, last_viol = True, viol
+                h = 0.5 * step
+                continue
         _numpy_book_step(
-            tr, res, step, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
-            program, constants, nodes, rate_theta, Y2, Y3, *buffers, Y_tan=Y_tan)
+            tr, res, step, Y0, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
+            program, constants, nodes, rate_theta, Y2, Y3, *buffers, states=states, filled=Y0 - Y)
         c[0] += 1
         min_step, max_step_taken = min(min_step, step), max(max_step_taken, step)
         Y = Ynew
@@ -1623,7 +1937,7 @@ def integrate_numpy(tr, res, program, constants, rate_theta, Y0, dt, t0, max_ste
         np.zeros(rate_theta.shape[0], dtype=np.float64),
         dz_accum[:res.m],
     )
-    c = [0] * 11
+    c = [0] * 12
     ms = math.inf if max_step is None else float(max_step)
     with np.errstate(all='ignore'):
         try:

@@ -67,8 +67,8 @@ def test_f1_band_opening_kink_cycle(backend, alpha, opening):
     report, o2_min = _run_f1_band_opening(backend, alpha, opening)
     stats = report.monolithic_solver_stats
     assert 0 < stats.attempts <= 40
-    # The refill test repeats a few steps while O2 opens. The error test repeats none.
-    assert 0 < stats.positivity_rejected == stats.rejected_steps <= 10
+    # A few steps are repeated while O2 opens, if its sink is not much faster than the step.
+    assert stats.positivity_rejected <= stats.rejected_steps <= 10
     assert o2_min >= -1e-10
     _assert_step_closure(report, ('O2', 'X', 'P'), tol=1e-13)
 

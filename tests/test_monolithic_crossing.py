@@ -123,7 +123,9 @@ def test_a_release_ends_with_the_step_that_is_rejected(backend):
 
 
 def test_an_accepted_step_keeps_its_release(backend, monkeypatch):
-    old = _without_check(monkeypatch, lambda: _held(backend))
+    with monkeypatch.context() as patch:
+        patch.setattr(reaction_ir, '_CROSSING_CONTROL', False)
+        old = _run(_held(backend))
     monkeypatch.setattr(_monolithic_checks, 'CROSSING_LIMIT', 0)
     with pytest.warns(RuntimeWarning, match='in reverse'):
         new = _run(_held(backend))
@@ -162,11 +164,11 @@ def _supplied_beside_a_ramp(backend, sink, supply, limit, X=0.52):
 ENDS = 'where(TIME < 0.52, 1, 0) * B / (1e-7 + B)', '1e-2'
 INHIBITED = '1e4 * B / (1e-9 + B) * 1e-9 / (1e-9 + B)', '100 * (1 + TIME)'
 WITHOUT_RAISE_CHECKS = (
-    "refill and direction checks of the 'raise' species, until a 'clip' species runs out. "
+    "refill and direction checks of the 'raise' species. "
     "Such a species can lose its supply there or give it to the wrong product.")
 WITHOUT_CHECKS = (
     "depletion, refill, direction and rate-crossing checks. Clamped rates can run in reverse there, "
-    "clipping can create mass, and a 'raise' species can lose its supply or give it to the wrong product.")
+    "clipping can create mass, and a species near zero can lose its supply or give it to the wrong product.")
 
 
 @pytest.mark.parametrize('sink, limit, message', (
@@ -175,6 +177,8 @@ WITHOUT_CHECKS = (
     ids=('all checks', 'as before', 'no check', 'inhibited, as before', 'inhibited, no check'))
 def test_each_pass_of_a_step(backend, monkeypatch, sink, limit, message):
     """The first pass has all checks, the next one no test of B on its own, the last one none. Each starts from the opening state."""
+    # TIME would add a solve (test_a_step_that_the_limit_stops_is_solved_as_if_there_were_none).
+    monkeypatch.setattr(_monolithic_checks, 'step_limit', lambda *args: args[5])
     column = _supplied_beside_a_ramp(backend, *sink, limit)
     if message is None:
         _run(column)
@@ -402,6 +406,7 @@ def test_retry_uses_the_original_feeds_after_tangent_projection(backend):
     atol = np.full(len(species), 1e-6)
     band = _monolithic._tangent_band(np.full(len(species), np.nan), atol)
     band[0][3, 0] = -1e-7
+    band[1][3] = 1e-15   # beyond T: the original list then has no slope there
     tangent = _monolithic._tangent_state(y, delta, band)
     trial = y + delta
     pinned = np.zeros_like(y, dtype=bool)
@@ -521,7 +526,7 @@ def test_the_tangent_keeps_the_opening_argument(backend):
     watch[1][:] = 7.0
     assert names['_project_tangent'](
         below, *(np.ascontiguousarray(p.T) for p in params), -1, np.ones((3, 3)), np.full(3, -1.0),
-        np.empty((3, 3, 3)), at_zero, np.zeros(3, bool), watch) == 0
+        np.empty((3, 3, 3)), at_zero, np.zeros(3, bool), np.zeros(3, np.int64), watch) == 0
     assert_array_equal(watch[1], 7.0)
 
 
