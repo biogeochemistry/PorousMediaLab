@@ -32,6 +32,16 @@ _ZERO_BOUNDARY_BUDGET = (0.0,) * 5
 _ZERO_DCDT = '0'
 # Minimum user rtol keeps the scaled relative tolerance at or above 1e-11.
 _REPEAT_FACTORS = ((1e-2, 1e-9), (1e-4, 1e-7), (1e-6, 1e-5), (1e-8, 1e-3))
+# What a repeated solve of a monolithic column step leaves out, what can go wrong there, and what helps.
+_REPEAT_ADVICE = ' Set atol at or below the smallest half-saturation constant, use a smaller dt, or refine the grid.'
+_REPEAT_WARNINGS = {
+    'limit': "limit of dt / 10 for its internal steps while a rate changes with TIME. A short pulse can be lost there. "
+             "Increase ode_max_substeps or use a smaller dt.",
+    'raise': "refill and direction checks of the 'raise' species. "
+             "Such a species can lose its supply there or give it to the wrong product." + _REPEAT_ADVICE,
+    'all': "depletion, refill, direction and rate-crossing checks. Clamped rates can run in reverse there, "
+           "clipping can create mass, and a species near zero can lose its supply or give it to the wrong product." + _REPEAT_ADVICE,
+}
 _MISSING = object()
 _BOUNDARY_FIELDS = ('bc_top_value', 'bc_top_type', 'bc_bot_value', 'bc_bot_type')
 _BOUNDARY_ARGS = ('bc_top_type', 'bc_top_value', 'bc_bot_type', 'bc_bot_value')
@@ -270,6 +280,16 @@ class Column(ColumnPlottingMixin, Lab):
                 ``ode_method='batched_stiff'``.
             max_step (float or None): Optional maximum internal sub-step width
                 in model time units for ``coupling='monolithic'``.
+                If a part of a rate that depends only on ``TIME`` bends by more than a
+                tenth of its largest size inside a column step, the solver takes
+                internal steps of at most a tenth of this column step. It does the same
+                if a whole rate, or a factor that meets a species, changes by more than
+                half of its largest size. ``TIME`` inside a switch, such as ``where(TIME
+                > 5, 1, 0)``, does not count for this second threshold. The solver uses
+                the smaller of this limit and ``max_step``. If the step does not finish
+                like that, the solver starts it again without this limit. If that
+                succeeds, it warns once per model. For a pulse shorter than a third of
+                the column step, set ``max_step`` to at most a third of its length.
         """
         self._init_column(length, dx, tend, dt, w, ode_method, numexpr_threads,
                           tstart=tstart, splitting=splitting, rtol=rtol, atol=atol,
@@ -2435,7 +2455,7 @@ class Column(ColumnPlottingMixin, Lab):
             return solver
         return cached[1]
 
-    def _monolithic_run_compiled(self, tr, res, prog, consts, rate_theta, Y0, width, t0,
+    def _monolithic_run_compiled(self, tr, res, prog, consts, rate_theta, Y0, width, t0, max_step,
                                  rtol, atol, floor, res_floor, crossing_limit, cycle_limit):
         clipped = len(floor) > tr.S_tot
         try:
@@ -2451,7 +2471,7 @@ class Column(ColumnPlottingMixin, Lab):
         sig_before = len(run.signatures)
         self._monolithic_last_dispatcher_key = key
         out = _monolithic.integrate_compiled(
-            run, ws, plan, tr, res, Y0, width, t0, self.max_step,
+            run, ws, plan, tr, res, Y0, width, t0, max_step,
             np.ascontiguousarray(P.T), np.ascontiguousarray(PG.T),
             rate_theta, rtol, atol, floor, res_floor,
             int(self.ode_max_substeps), recomp_pre, MonolithicSolverError, crossing_limit,
@@ -2490,10 +2510,7 @@ class Column(ColumnPlottingMixin, Lab):
                 if checked is passes[-1][0]:
                     raise
                 failed = failed or error
-                work = error._work
-                spent = _monolithic.merge_monolithic_stats(spent, replace(
-                    work, failed_solves=1, failed_attempts=work.attempts,
-                    failed_accepted_steps=work.accepted_steps))
+                spent = _monolithic.merge_monolithic_stats(spent, _monolithic.fail_solve(error._work))
         kept = replace(out.stats, unresolved_crossings=out.unresolved_crossings)
         out = replace(out, stats=_monolithic.merge_monolithic_stats(spent, kept))
         return out, failed, crossing_limit
@@ -2506,7 +2523,7 @@ class Column(ColumnPlottingMixin, Lab):
         return tuple(factor for factor, minimum_rtol in _REPEAT_FACTORS
                      if rtol >= minimum_rtol and smallest_atol * factor > 0.0)
 
-    def _monolithic_level(self, tr, res, prog, consts, rate_theta, Y0, width, t0, policies, rtol, atol):
+    def _monolithic_level(self, tr, res, prog, consts, rate_theta, Y0, width, t0, max_step, policies, rtol, atol):
         floor, commit_floor, ntols = _monolithic.positivity_floor(
             self, tr, Y0, policies, rtol=rtol, atol=atol)
         res_floor, commit_res_floor = _monolithic.reservoir_floor(self, tr, Y0, res, policies, ntols, atol)
@@ -2518,10 +2535,10 @@ class Column(ColumnPlottingMixin, Lab):
                 cycle_limit = -1
             if self.reaction_backend == 'compiled':
                 return self._monolithic_run_compiled(
-                    tr, res, prog, consts, rate_theta, Y0, width, t0, rtol, atol, lower, res_floor,
+                    tr, res, prog, consts, rate_theta, Y0, width, t0, max_step, rtol, atol, lower, res_floor,
                     crossing_limit, cycle_limit)
             return _monolithic.integrate_numpy(
-                tr, res, prog, consts, rate_theta, Y0, width, t0, self.max_step,
+                tr, res, prog, consts, rate_theta, Y0, width, t0, max_step,
                 rtol, atol, lower, res_floor, int(self.ode_max_substeps),
                 MonolithicSolverError, backend='numpy', solver=self._monolithic_banded_solver(tr),
                 crossing_limit=crossing_limit, cycle_limit=cycle_limit)
@@ -2560,6 +2577,18 @@ class Column(ColumnPlottingMixin, Lab):
         kept = replace(out.stats, unresolved_cycles=1)
         return replace(out, stats=_monolithic.merge_monolithic_stats(spent, kept)), failed, crossing_limit
 
+    def _monolithic_repeats(self, spent, levels, level, check_result):
+        capped = False
+        for idx, factor in enumerate(levels):
+            limit = _monolithic_checks.CYCLE_TURNS if idx + 1 < len(levels) else 0
+            trial, work, capped = self._monolithic_repeat_trial(level, factor, limit, check_result)
+            spent = _monolithic.merge_monolithic_stats(spent, work)
+            if trial is not None:
+                return replace(trial, stats=spent), spent, False
+            if capped:
+                break
+        return None, spent, capped
+
     def _monolithic_solve_step(self, advance, passes, levels, level, check_result):
         cycle_limit = _monolithic_checks.CYCLE_TURNS if levels else -1
         try:
@@ -2572,17 +2601,53 @@ class Column(ColumnPlottingMixin, Lab):
         else:
             return out, failed, crossing_limit, False
 
-        capped = False
-        for idx, factor in enumerate(levels):
-            limit = cycle_limit if idx + 1 < len(levels) else 0
-            trial, work, capped = self._monolithic_repeat_trial(level, factor, limit, check_result)
-            spent = _monolithic.merge_monolithic_stats(spent, work)
-            if trial is not None:
-                return replace(trial, stats=spent), None, _monolithic_checks.CROSSING_LIMIT, False
-            if capped:
-                break
+        out, spent, capped = self._monolithic_repeats(spent, levels, level, check_result)
+        if out is not None:
+            return out, None, _monolithic_checks.CROSSING_LIMIT, False
         out, failed, crossing_limit = self._monolithic_last_resort(advance, passes, spent, check_result)
         return out, failed, crossing_limit, capped
+
+    def _monolithic_solve_limited(self, levels, level, check_result):
+        """Try the column step with the limit for TIME: the first pass and its repeats after a cycle, nothing else.
+
+        Return the result, or None with the error and the work of the solves that are given up.
+        """
+        advance, passes, _ = level(1.0)
+        out = None
+        try:
+            out = advance(*passes[0], _monolithic_checks.CYCLE_TURNS if levels else -1)
+            check_result(out)
+        except NegativeConcentrationError as error:
+            return None, error, _monolithic.discard_solves(out.stats)
+        except MonolithicSolverError as error:
+            if error.reason != 'cycle':
+                return None, error, _monolithic.fail_solve(error._work)
+            failed = error
+        else:
+            kept = replace(out.stats, unresolved_crossings=out.unresolved_crossings)
+            return replace(out, stats=kept), None, None
+
+        out, spent, _ = self._monolithic_repeats(
+            _monolithic.discard_solves(failed._work), levels, level, check_result)
+        if out is not None and spent.unresolved_cycles == 0:
+            return out, None, None
+        if out is not None:
+            # The last repeat finished, but its cycle stays open.
+            solves = spent.discarded_solves + 1
+            spent = replace(_monolithic.discard_solves(spent), discarded_solves=solves, unresolved_cycles=0)
+        return None, failed, spent
+
+    def _monolithic_solve(self, limit, advance, passes, levels, level, check_result):
+        """Solve a column step, first with the step limit for TIME, then, if that does not finish, as if there were none."""
+        given_up = spent = None
+        if limit != self.max_step:
+            out, given_up, spent = self._monolithic_solve_limited(
+                levels, lambda factor: level(factor, limit), check_result)
+            if out is not None:
+                return out, None, None, _monolithic_checks.CROSSING_LIMIT, False
+        out, failed, crossing_limit, capped = self._monolithic_solve_step(advance, passes, levels, level, check_result)
+        out = replace(out, stats=_monolithic.merge_monolithic_stats(spent, out.stats))
+        return out, given_up, failed, crossing_limit, capped
 
     def _monolithic_step(self, width):
         if not self.species:
@@ -2604,10 +2669,10 @@ class Column(ColumnPlottingMixin, Lab):
         Y0 = Y0.reshape(tr.S_tot, tr.N).copy()
         rtol, atol = float(self.rtol), self._reaction_atol()
 
-        def level(factor):
+        def level(factor, max_step=self.max_step):
             scaled_atol = atol if factor == 1.0 else atol * factor
             return self._monolithic_level(
-                tr, res, prog, consts, rate_theta, Y0, width, t0, policies, rtol * factor, scaled_atol)
+                tr, res, prog, consts, rate_theta, Y0, width, t0, max_step, policies, rtol * factor, scaled_atol)
 
         advance, passes, (commit_floor, commit_res_floor, ntols) = level(1.0)
 
@@ -2616,12 +2681,16 @@ class Column(ColumnPlottingMixin, Lab):
                 tr, trial.Y_end, policies, commit_floor, ntols, res, commit_res_floor)
 
         levels = self._monolithic_repeat_levels(prog, rtol, atol)
-        out, failed, crossing_limit, capped = self._monolithic_solve_step(advance, passes, levels, level, check_result)
+        limit = _monolithic_checks.step_limit(prog, consts, tr.names, t0, width, self.max_step, self.dynamic_functions)
+        out, given_up, failed, crossing_limit, capped = self._monolithic_solve(
+            limit, advance, passes, levels, level, check_result)
         self._commit_monolithic_result(tr, res, out, policies, commit_floor, commit_res_floor, ntols, rate_names)
+        if given_up is not None:
+            self._warn_monolithic_repeat(given_up, 'limit')
         if out.stats.unresolved_cycles:
             self._warn_monolithic_cycle(capped)
         if failed is not None:
-            self._warn_monolithic_repeat(failed, unchecked=crossing_limit < 0)
+            self._warn_monolithic_repeat(failed, 'all' if crossing_limit < 0 else 'raise')
         if out.unresolved_crossings:
             self._warn_monolithic_crossing(out.unresolved_crossings)
 
@@ -2635,21 +2704,17 @@ class Column(ColumnPlottingMixin, Lab):
             'with smaller tolerances did not settle it. The amounts in this step can be wrong. ' + advice,
             RuntimeWarning, stacklevel=_reaction_warning_stacklevel())
 
-    def _warn_monolithic_repeat(self, error, unchecked):
-        flag = '_monolithic_repeat_warned' if unchecked else '_monolithic_raise_repeat_warned'
+    def _warn_monolithic_repeat(self, error, left_out):
+        flag = f'_monolithic_repeat_warned_{left_out}'
         if self.__dict__.get(flag, False):
             return
         setattr(self, flag, True)
-        lost = (
-            "depletion, refill, direction and rate-crossing checks. Clamped rates can run in reverse there, "
-            "clipping can create mass, and a 'raise' species can lose its supply or give it to the wrong product."
-            if unchecked else
-            "refill and direction checks of the 'raise' species, until a 'clip' species runs out. "
-            "Such a species can lose its supply there or give it to the wrong product.")
+        lost = _REPEAT_WARNINGS[left_out]
         where = '' if error.species is None else f' ({error.species} at node {error.node})'
+        reason = getattr(error, 'reason', 'negative concentration')
+        reason = 'a rate kept crossing its threshold' if reason == 'cycle' else reason
         warnings.warn(
-            f'monolithic solver: {error.reason}{where}. The step was solved again without the {lost} '
-            'Set atol at or below the smallest half-saturation constant, use a smaller dt, or refine the grid.',
+            f'monolithic solver: {reason}{where}. The step was solved again without the {lost}',
             RuntimeWarning, stacklevel=_reaction_warning_stacklevel())
 
     def _warn_monolithic_crossing(self, count):

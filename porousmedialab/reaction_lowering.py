@@ -583,7 +583,7 @@ class _Source:
         return '\n'.join(lines)
 
     def own_rates_kernel(self, species, root, ph_root=None):
-        """Emit the rate of one species at a value of its own and at zero, from the nodes that this rate reads."""
+        """Emit the rate of one species at a value of its own, with and without its rate at zero, from the nodes that this rate reads."""
         reachable = ir._reachable(self.nodes, (root,))
         own = set()
         for index in reachable:
@@ -597,7 +597,8 @@ class _Source:
         lines = [line.replace(f'= y[{species}]', '= value') for line in lines]
         bare = [self._at_zero(line, own) for line in lines if int(_TARGET.match(line)[1]) in own]
         result = f'f{root}, {self._at_zero(f"f{root}", own)}'
-        return '\n'.join([f'def _own_rates_{species}(y, p, pg, value):', *lines, *bare, f'    return {result}'])
+        return '\n'.join([f'def _own_rates_{species}(y, p, pg, value):', *lines, *bare, f'    return {result}', '', '',
+                          '@jit', f'def _own_rate_{species}(y, p, pg, value):', *lines, f'    return f{root}'])
 
     @staticmethod
     def _at_zero(line, own):
@@ -719,7 +720,9 @@ def _own_rates_source(graph, emitter):
             if wanted[n]:
                 at_value[n], at_zero[n] = _own_rates_{species}(Y[n], P[n], PG[n], value[n])""")
     calls = '\n'.join(calls) or '    pass'
-    return '\n\n\n'.join(('', *kernels, f'@jit\ndef _own_rates(s, value, Y, P, PG, wanted, at_value, at_zero):\n{calls}\n'))
+    one = calls.replace('at_value[n], at_zero[n] = _own_rates_', 'at_value[n] = _own_rate_')
+    return '\n\n\n'.join(('', *kernels, f'@jit\ndef _own_rates(s, value, Y, P, PG, wanted, at_value, at_zero):\n{calls}\n',
+                          f'@jit\ndef _own_rate(s, value, Y, P, PG, wanted, at_value):\n{one}\n'))
 
 
 def _sparse_topology(size, entries):

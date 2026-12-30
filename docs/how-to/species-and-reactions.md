@@ -67,7 +67,7 @@ In addition to all `Batch` solver, tolerance, policy, streaming, backend, and `p
 - `numexpr_threads` (int or None): Optional process-wide numexpr thread count for `'rk4'`, `'butcher5'`, and their rate reconstruction.
 - `splitting` (str): `'lie'` (default) or `'strang'`. Ignored under `coupling='monolithic'`.
 - `coupling` (str): `'operator_split'` (default) or `'monolithic'` coupled transport-reaction-pH integration. Requires `streaming=True` and `ode_method='batched_stiff'`.
-- `max_step` (float or None): Optional maximum internal sub-step width in model time units for `coupling='monolithic'`.
+- `max_step` (float or None): Optional maximum internal sub-step width in model time units for `coupling='monolithic'`. If a part of a rate that depends only on `TIME` bends by more than a tenth of its largest size inside a column step, the solver takes internal steps of at most a tenth of this column step. It does the same if a whole rate, or a factor that meets a species, changes by more than half of its largest size. `TIME` inside a switch, such as `where(TIME > 5, 1, 0)`, does not count for this second threshold. The solver uses the smaller of this limit and `max_step`. If the step does not finish like that, the solver starts it again without this limit. If that succeeds, it warns once per model. For a pulse shorter than a third of the column step, set `max_step` to at most a third of its length.
 - `units` (mapping or None): Declared `length`, `time`, and `concentration` units.
 
 ## Adding species

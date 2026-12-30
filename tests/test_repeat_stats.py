@@ -6,7 +6,8 @@ import warnings
 import numpy as np
 import pytest
 
-from porousmedialab import Batch, Column, MonolithicSolverError, MonolithicSolverStats, Recorder, _ros3_numba, rosenbrock
+from porousmedialab import (
+    Batch, Column, MonolithicSolverError, MonolithicSolverStats, Recorder, _monolithic_checks, _ros3_numba, rosenbrock)
 from porousmedialab._monolithic import MonolithicResult
 from tests.test_monolithic_crossing import ENDS, _ramp, _supplied_beside_a_ramp
 from tests.test_ros3_curvature import FAR_OFF, _batch
@@ -18,6 +19,12 @@ def backend(request):
     if request.param == 'compiled':
         pytest.importorskip('numba')
     return request.param
+
+
+@pytest.fixture(autouse=True)
+def _no_limit_for_time(monkeypatch):
+    """The counts are those of the checks. A limit of the steps for TIME would add a solve."""
+    monkeypatch.setattr(_monolithic_checks, 'step_limit', lambda *args: args[5])
 
 
 def _pulse(backend):

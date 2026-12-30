@@ -1105,12 +1105,25 @@ def _node_jac_finite(Fc_n, J_n, ph_row):
 
 
 @jit
-def _eval_all_jac(Y, P, PG, Fc, J_chem, ph_row):
+def _node_slopes(n, Y, P, PG, Fc, J_chem, ftmp):
+    _rhs_jac(Y[n], P[n], PG[n], Fc[n], J_chem[n])
+
+
+@jit
+def _tangent_slopes(n, Y, P, PG, ph_row, J_chem, ftmp):
+    _rhs_jac(Y[n], P[n], PG[n], ftmp, J_chem[n])
+    return (ph_row < 0 or np.isfinite(ftmp[ph_row])) and _node_jac_finite(ftmp, J_chem[n], ph_row)
+
+
+@jit
+def _eval_all_jac(Y, P, PG, Fc, J_chem, ph_row, known, ftmp):
     N = Y.shape[0]
     ph_fail = False
     ok = True
     for n in range(N):
-        _rhs_jac(Y[n], P[n], PG[n], Fc[n], J_chem[n])
+        if known[n] > 0:
+            continue
+        _node_slopes(n, Y, P, PG, Fc, J_chem, ftmp)
         if ph_row >= 0 and np.isnan(Fc[n, ph_row]):
             ph_fail = True
             ok = False
@@ -1120,9 +1133,8 @@ def _eval_all_jac(Y, P, PG, Fc, J_chem, ph_row):
 
 
 @jit
-def _eval_all_rates_jvp(Y, w_vec, P, PG, R0, dRw, Y_tan, tan_flag, rtmp):
-    N = Y.shape[0]
-    for n in range(N):
+def _node_rates_jvp(n, Y, w_vec, P, PG, R0, dRw, Y_tan, tan_flag, rtmp):
+    if len(rtmp) > 0:
         _rates_jvp(Y[n], w_vec[n], P[n], PG[n], R0[n], dRw[n])
         if tan_flag[n]:
             # Match the species Jacobian's tangent state while keeping R0 at Y.
@@ -1130,25 +1142,34 @@ def _eval_all_rates_jvp(Y, w_vec, P, PG, R0, dRw, Y_tan, tan_flag, rtmp):
 
 
 @jit
-def _project_tangent(Y, P, PG, ph_row, F0, band, J_chem, Y_tan, tan_flag, ftmp):
-    # Guarded entries in [-atol, -1e-3 atol) that move up (F0 > 0) read the 0+ side of the kink.
-    N = Y.shape[0]
-    S = Y.shape[1]
-    for n in range(N):
-        flag = False
-        for s in range(S):
+def _without_traces(Y, band, Y_read):
+    # Deficits below 1e-3 atol are round-off, but they would switch a sink off. The rates read them as zero.
+    for n in range(Y.shape[0]):
+        for s in range(Y.shape[1]):
             v = Y[n, s]
-            if v >= band[s] and v < 1e-3 * band[s] and F0[n, s] > 0.0:
-                Y_tan[n, s] = 0.0
-                flag = True
-            else:
-                Y_tan[n, s] = v
-        tan_flag[n] = flag
-        if flag:
-            _rhs_jac(Y_tan[n], P[n], PG[n], ftmp, J_chem[n])
-            if ((ph_row >= 0 and not np.isfinite(ftmp[ph_row]))
-                    or not _node_jac_finite(ftmp, J_chem[n], ph_row)):
-                return 3
+            Y_read[n, s] = 0.0 if v < 0.0 and v >= 1e-3 * band[s] else v
+
+
+@jit
+def _hold(n, Y, F0, band, Y_tan):
+    # Guarded entries in [-atol, -1e-3 atol) that move up (F0 > 0) read the 0+ side of the kink.
+    flag = False
+    for s in range(Y.shape[1]):
+        v = Y[n, s]
+        if v >= band[s] and v < 1e-3 * band[s] and F0[n, s] > 0.0:
+            Y_tan[n, s] = 0.0
+            flag = True
+        else:
+            Y_tan[n, s] = v
+    return flag
+
+
+@jit
+def _project_tangent(Y, P, PG, ph_row, F0, band, J_chem, Y_tan, tan_flag, known, ftmp):
+    for n in range(Y.shape[0]):
+        tan_flag[n] = _hold(n, Y, F0, band, Y_tan)
+        if tan_flag[n] and known[n] < 2 and not _tangent_slopes(n, Y_tan, P, PG, ph_row, J_chem, ftmp):
+            return 3
     return 0
 
 
@@ -1308,10 +1329,12 @@ def _set_failure(counters, step_info, code, t_val, h_val, vs, vn):
 @jit
 def _eval_jac_and_rhs(Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, L_face, R_face,
                       res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
-                      B_res, C_node0, Fc0, J_chem, F0, counters, band, Y_tan, tan_flag, ftmp):
+                      B_res, C_node0, Fc0, J_chem, F0, counters, band, Y_read, Y_tan, tan_flag, known, ftmp):
+    # Nodes with known = 1 have their rates and slopes already, those with known = 2 also the slopes of the tangent.
     counters[4] += 1
     counters[5] += 1
-    ok, ph_fail = _eval_all_jac(Y, P, PG, Fc0, J_chem, ph_row)
+    _without_traces(Y, band, Y_read)
+    ok, ph_fail = _eval_all_jac(Y_read, P, PG, Fc0, J_chem, ph_row, known, ftmp)
     if not ok:
         if ph_fail:
             counters[8] += 1
@@ -1321,7 +1344,7 @@ def _eval_jac_and_rhs(Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned,
     if res_idx.shape[0] > 0:
         res_add_rhs(Y, Fc0, pinned, res_idx, res_S, res_m0, res_den,
                     res_alpha, res_Wirr, L_face, R_face, F0)
-    rc = _project_tangent(Y, P, PG, ph_row, F0, band, J_chem, Y_tan, tan_flag, ftmp)
+    rc = _project_tangent(Y_read, P, PG, ph_row, F0, band, J_chem, Y_tan, tan_flag, known, ftmp)
     if rc != 0:
         return rc
     if res_idx.shape[0] > 0:
@@ -1405,10 +1428,10 @@ def _accept_step(step, Y, Y2, Y3, Ynew, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem, P
                  L_face, R_face, q_top, q_bot, exch_weight, exch_c0,
                  res_idx, res_m0, dz_accum,
                  w_vec, Cbar, top_flux, top_adv, bot_flux, bot_adv, nonlocal_out,
-                 rxn_amounts, rate_amounts, counters, step_info, Y_tan, tan_flag, rtmp):
+                 rxn_amounts, rate_amounts, counters, step_info, Y_read, Y_tan, tan_flag, rtmp):
     _compute_w_vec(K0, K1, K2, K3, w_vec)
-    if rate_amounts.shape[0] > 0:
-        _eval_all_rates_jvp(Y, w_vec, P, PG, R0, dRw, Y_tan, tan_flag, rtmp)
+    for n in range(Y.shape[0]):
+        _node_rates_jvp(n, Y_read, w_vec, P, PG, R0, dRw, Y_tan, tan_flag, rtmp)
     book_accepted_step(
         step, Y, K0, K1, K2, K3, Fc0, Fc2, Fc3, J_chem,
         masses, volumes, rate_theta, R0, R2, R3, dRw,
@@ -1447,7 +1470,7 @@ def _attempt_step(step, Y, P, PG, ph_row, F0, Fc2, Fc3, F2, F3, Y2, Y3, Ynew, R2
         perm_y, comp_starts, comp_sizes, blk_offsets, single_idx,
         LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, Up_blk,
     ):
-        return 4, np.inf
+        return 0, 1e3    # The step is as long as the time of a growth. A large error asks for a shorter one.
     if res_idx.shape[0] > 0:
         res_fill_Dz(J_chem, res_idx, res_eps, res_den, L_face, res_Wsum, inv_hg, Dz_res)
         if not schur_factor_sparse_c(
@@ -1456,7 +1479,7 @@ def _attempt_step(step, Y, P, PG, ph_row, F0, Fc2, Fc3, F2, F3, Y2, Y3, Ynew, R2
             LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, W_perm, B_res,
             res_idx, C_node0, C_diag, Dz_res, Sc_res, scpiv_res,
         ):
-            return 4, np.inf
+            return 0, 1e3    # The step is as long as the time of a growth. A large error asks for a shorter one.
     rc = _rodas3_stages(
         step, Y, P, PG, ph_row, F0, Fc2, Fc3, F2, F3, Y2, Y3, R2, R3,
         diag_t, sub_t, sup_t, rhs_const, pinned, pinned_eff, L_face, R_face,
@@ -1478,7 +1501,7 @@ def _init_driver(Y, dt, t0, max_step, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_c
                  pinned, pinned_eff, L_face, R_face,
                  res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
                  B_res, C_node0, C_diag,
-                 rtol, atol, Fc0, J_chem, F0, counters, step_info, band, Y_tan, tan_flag, ftmp):
+                 rtol, atol, Fc0, J_chem, F0, counters, step_info, band, Y_read, Y_tan, tan_flag, known, ftmp):
     counters[:] = 0
     counters[10] = -1
     counters[11] = -1
@@ -1491,7 +1514,7 @@ def _init_driver(Y, dt, t0, max_step, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_c
     rc = _eval_jac_and_rhs(
         Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, L_face, R_face,
         res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
-        B_res, C_node0, Fc0, J_chem, F0, counters, band, Y_tan, tan_flag, ftmp)
+        B_res, C_node0, Fc0, J_chem, F0, counters, band, Y_read, Y_tan, tan_flag, known, ftmp)
     if rc != 0:
         _set_failure(counters, step_info, rc, t0, dt, -1, -1)
         return 0.0, False
@@ -1505,13 +1528,15 @@ def _init_driver(Y, dt, t0, max_step, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_c
 @jit
 def _prepare_jac(fresh_jac, Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, L_face, R_face,
                  res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
-                 B_res, C_node0, Fc0, J_chem, F0, counters, band, Y_tan, tan_flag, ftmp):
+                 B_res, C_node0, Fc0, J_chem, F0, counters, band, Y_read, Y_tan, tan_flag, known, ftmp):
     if not fresh_jac:
         return 0
-    return _eval_jac_and_rhs(
+    rc = _eval_jac_and_rhs(
         Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, L_face, R_face,
         res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
-        B_res, C_node0, Fc0, J_chem, F0, counters, band, Y_tan, tan_flag, ftmp)
+        B_res, C_node0, Fc0, J_chem, F0, counters, band, Y_read, Y_tan, tan_flag, known, ftmp)
+    known[:] = 0
+    return rc
 
 
 @jit
@@ -1559,8 +1584,9 @@ def monolithic_integrate(
     top_flux, top_adv, bot_flux, bot_adv, nonlocal_out, rxn_amounts, rate_amounts,
     counters, step_info,
 ):
-    Y_tan = np.empty_like(Y)
+    Y_read, Y_tan = np.empty_like(Y), np.empty_like(Y)
     tan_flag = np.zeros(Y.shape[0], dtype=np.bool_)
+    known = np.zeros(Y.shape[0], dtype=np.int64)
     ftmp = np.empty(Y.shape[1])
     rtmp = np.empty(R0.shape[1])
     band = np.empty(Y.shape[1])
@@ -1571,7 +1597,7 @@ def monolithic_integrate(
         pinned, pinned_eff, L_face, R_face,
         res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
         B_res, C_node0, C_diag,
-        rtol, atol, Fc0, J_chem, F0, counters, step_info, band, Y_tan, tan_flag, ftmp)
+        rtol, atol, Fc0, J_chem, F0, counters, step_info, band, Y_read, Y_tan, tan_flag, known, ftmp)
     if not ok:
         return
     t = 0.0
@@ -1589,7 +1615,7 @@ def monolithic_integrate(
         jrc = _prepare_jac(
             fresh_jac, Y, P, PG, ph_row, diag_t, sub_t, sup_t, rhs_const, pinned, L_face, R_face,
             res_idx, res_S, res_m0, res_den, res_eps, res_alpha, res_Wirr,
-            B_res, C_node0, Fc0, J_chem, F0, counters, band, Y_tan, tan_flag, ftmp)
+            B_res, C_node0, Fc0, J_chem, F0, counters, band, Y_read, Y_tan, tan_flag, known, ftmp)
         if jrc != 0:
             _set_failure(counters, step_info, jrc, t0 + t, step, -1, -1)
             return
@@ -1603,9 +1629,6 @@ def monolithic_integrate(
             up_comp_starts, up_row_local, up_col_perm, up_row_orig, up_col_orig,
             LU_buf, G_buf, P_buf, td_d, td_l, td_u, Lo_blk, Up_blk, x_perm,
             rhs_tmp, K0, K1, K2, K3, counters)
-        if stage_rc == 4:
-            _set_failure(counters, step_info, 4, t0 + t, step, -1, -1)
-            return
         if not np.isfinite(err):
             consec_nonfinite, failed = _handle_nonfinite(
                 stage_rc, consec_nonfinite, t0 + t, step, counters, step_info)
@@ -1631,7 +1654,7 @@ def monolithic_integrate(
             L_face, R_face, q_top, q_bot, exch_weight, exch_c0,
             res_idx, res_m0, dz_accum,
             w_vec, Cbar, top_flux, top_adv, bot_flux, bot_adv, nonlocal_out,
-            rxn_amounts, rate_amounts, counters, step_info, Y_tan, tan_flag, rtmp)
+            rxn_amounts, rate_amounts, counters, step_info, Y_read, Y_tan, tan_flag, rtmp)
         t = _advance_time(t, step, dt, is_final)
         h = min(_step_factor_accept(err, prev_rejected) * step, max_step)
         fresh_jac, prev_rejected, last_vs, last_vn = True, False, -1, -1
