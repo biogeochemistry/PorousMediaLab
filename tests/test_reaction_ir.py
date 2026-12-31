@@ -465,3 +465,129 @@ def test_t7_transient_unsupported_constant_recovers_with_the_same_program():
     assert model._batched_program()[1] is program
     assert model.reaction_solver_stats.last_route == 'ros3'
     assert model.reaction_solver_stats.last_fallback_reason is None
+
+
+@pytest.mark.parametrize('rate, constants, expected', [
+    ('10 ** where(A < 2, -1, 0)', {}, 0.1),
+    ('K ** where(A < 2, -1, 0)', dict(K=10), 0.1),
+    ('K ** where(A < 2, m, n)', dict(K=10, m=-1, n=2), 0.1),
+    ('where(A < 2, K, 1) ** m', dict(K=10, m=-1), 0.1),
+    ('10 ** ((A < 2) - 2)', {}, 0.1),
+    ('K ** (-where(K > 2, 1, 0))', dict(K=10), 0.1),  # a NumPy number and not an array
+    ('K ** m * A', dict(K=np.array([10, 10]), m=np.array([-1, -1])), 0.1),
+    ('where((A > 0)**2 * 100 * 2 < 0, 0.1, 0.0)', {}, 0.1),  # a truth value keeps the short type of NumPy
+])
+def test_t8_powers_of_whole_numbers(rate, constants, expected):
+    program = reaction_ir.compile_reactions({'A': {}, 'B': {}}, {}, constants, {'Q': rate}, {'A': '0', 'B': 'Q'}, N=2)
+    y, nodes = np.ones((2, 2)), np.arange(2)
+    rates, slopes = program.rhs_jac(y, constants, nodes)
+    assert_allclose(rates[1], expected, rtol=1e-15)
+    assert_allclose(slopes[:, 1], [[expected if rate.endswith('A') else 0.0, 0.0]] * 2, rtol=1e-15)
+    assert_allclose(program.rates(y, constants, nodes)[0], expected, rtol=1e-15)
+
+
+@pytest.mark.parametrize('rate, constants', [
+    ('K ** 2 - (K - 1) * (K + 1)', dict(K=np.full(2, 100000001))),  # 1, and 0 in binary64
+    ('1 / (1 - K ** n)', dict(K=np.full(2, -1), n=np.array([2**53 + 1, 2**53 + 3]))),  # 0.5, and 1 / 0 in binary64
+    ('where(K ** 0.5 < 54.909015653169384, 1, 0)', dict(K=np.full(2, 3015))),
+    ('1e6 * (K ** n - K * K)', dict(K=np.full(2, 1.1, np.float32), n=np.full(2, 2, np.int8))),
+    ('where((A > 0) ** n * 100 * 2 < 0, 1, 0)', dict(n=np.full(2, 2, np.int8))),
+], ids=['large', 'odd', 'root', 'float32', 'truth'])
+def test_t8_a_rate_that_numpy_can_evaluate_keeps_its_value(rate, constants):
+    expected = eval(rate, dict(constants, A=np.ones(2), where=np.where))
+    program = reaction_ir.compile_reactions({'A': {}, 'B': {}}, {}, constants, {'Q': rate}, {'A': '0', 'B': 'Q'}, N=2)
+    y, nodes = np.ones((2, 2)), np.arange(2)
+    assert_array_equal(program.rhs_jac(y, constants, nodes)[0][1], expected)
+    assert_array_equal(program.rates(y, constants, nodes)[0], expected)
+
+
+@pytest.mark.parametrize('base, exponent, kind', [
+    (np.full(2, 100000001), 2, np.int64),
+    (np.full(2, -1), np.array([2**53 + 1, 2**53 + 3]), np.int64),
+    (np.full(2, 3015), 0.5, np.float64),
+    (np.full(2, 1.1, np.float32), np.full(2, 2, np.int8), np.float32),
+    (np.ones(2, bool), np.full(2, 2, np.int8), np.int8),
+])
+def test_t8_a_power_has_the_type_of_numpy(base, exponent, kind):
+    power = reaction_ir._power(base, exponent)
+    assert power.dtype == (base ** exponent).dtype == kind
+    assert_array_equal(power, base ** exponent)
+
+
+@pytest.mark.parametrize('backend', ['numpy', 'compiled'])
+def test_t8_powers_of_constants_stay_exact(backend):
+    if backend == 'compiled':
+        pytest.importorskip('numba')
+    batch = Batch(1.0, 1.0, N=2, ode_method='batched_stiff', reaction_backend=backend)
+    batch.constants.update(K=np.full(2, 100000001), J=np.full(2, -1), n=np.array([2**53 + 1, 2**53 + 3]))
+    for name, rate in (('A', 'K ** 2 - (K - 1) * (K + 1)'), ('B', '1 / (1 - J ** n)')):
+        batch.add_species(name, init_conc=0.0)
+        batch.dcdt[name] = rate
+    batch.solve(verbose=False)
+    assert batch.reaction_solver_stats.last_backend == backend
+    assert_allclose([batch.A.concentration[:, -1], batch.B.concentration[:, -1]], [[1.0] * 2, [0.5] * 2], rtol=1e-12)
+
+
+@pytest.mark.parametrize('backend', ['numpy', 'compiled'])
+def test_t8_a_model_with_a_negative_whole_power_runs(backend):
+    if backend == 'compiled':  # the compiled reactions evaluate K ** m with NumPy first
+        pytest.importorskip('numba')
+    rate = 'K ** m * A' if backend == 'compiled' else '10 ** where(A < 2, -1, 0)'
+    options = dict(ode_method='batched_stiff', streaming=True)
+    batch = Batch(1.0, 1.0, N=2, reaction_backend=backend, **options)
+    column = Column(1.0, 0.5, 1.0, 1.0, reaction_backend='numpy', coupling='monolithic', **options)
+    for model in (batch, column):
+        model.constants.update(K=np.full(model.N, 10), m=np.full(model.N, -1))
+        start = {} if model is batch else dict(theta=1.0, mobile=False)
+        model.add_species('A', init_conc=1.0, **start)
+        model.add_species('B', init_conc=0.0, **start)
+        model.rates['Q'] = rate
+        model.dcdt.update(A='0', B='Q')
+        model.step(1.0)
+        assert_allclose(model.state['B'], 0.1, rtol=1e-12)
+    assert batch.reaction_solver_stats.last_backend == backend
+
+
+@pytest.mark.parametrize('dt', [1.0, 0.5])
+@pytest.mark.parametrize('rate, base, exponents, k', [
+    ('K ** n - (K - 1) * (K + 1)', [100000001, 1], [2, -1], 6.0),
+    ('where(n > 0, K ** n - (K - 1) * (K + 1), K ** n)', [100000001, 10], [2, -1], 100.0),
+    ('(1 - K ** n) / 2', [-1, -1], [2**53 + 1, -1], 100.0),
+    ('K ** n', [10, 10], [0, -1], 100.0),
+], ids=['smooth', 'where', 'odd', 'small'])
+def test_t8_exponents_of_both_signs_run_on_numpy(rate, base, exponents, k, dt):
+    """The type of NumPy depends on the nodes in a call. The compiled reactions take the power of all nodes at once."""
+    pytest.importorskip('numba')
+    results = []
+    for backend in ('numpy', 'compiled'):
+        batch = Batch(1.0, dt, N=2, ode_method='batched_stiff', reaction_backend=backend)
+        batch.add_species('A', init_conc=1.0)
+        batch.add_species('P', init_conc=0.0)
+        batch.constants.update(K=np.array(base), n=np.array(exponents), k=np.array([k, 0.0]))
+        batch.dcdt.update(A='-k * A', P=rate)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', desolver.ReactionFallbackWarning)
+            batch.solve(verbose=False)
+        stats = batch.reaction_solver_stats
+        reason = 'unsupported_compiled_binding at invariant reaction expression' if backend == 'compiled' else None
+        assert (stats.last_backend, stats.last_backend_fallback, stats.fallback_calls) == ('numpy', reason, 0)
+        results.append([batch.A.concentration, batch.P.concentration, stats.node_attempts])
+    for ours, theirs in zip(*results):
+        assert_array_equal(ours, theirs)
+
+
+@pytest.mark.parametrize('backend', ['numpy', 'compiled'])
+def test_t8_a_compiled_monolithic_column_refuses_exponents_of_both_signs(backend):
+    if backend == 'compiled':
+        pytest.importorskip('numba')
+    column = Column(1.0, 0.5, 1.0, 1.0, ode_method='batched_stiff', streaming=True, coupling='monolithic',
+                    reaction_backend=backend)
+    column.constants.update(K=np.full(3, 10), n=np.array([2, 2, -1]))
+    column.add_species('B', theta=1.0, init_conc=0.0, mobile=False)
+    column.dcdt['B'] = 'K ** n'
+    if backend == 'compiled':
+        with pytest.raises(reaction_ir.UnsupportedReaction, match='unsupported_compiled_binding'):
+            column.step(1.0)
+    else:
+        column.step(1.0)
+        assert_allclose(column.state['B'], [100.0, 100.0, 0.1], rtol=1e-12)

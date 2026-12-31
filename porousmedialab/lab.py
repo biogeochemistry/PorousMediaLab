@@ -2791,6 +2791,12 @@ class Lab:
                 lower[idx] = -max(self._atol_of(name), round_off)
         return lower
 
+    def _reaction_marks(self, program):
+        """What ROS3 must know about each species, see rosenbrock.reaction_marks."""
+        kept = [policy != 'allow' for policy in self._negative_policies().values()]
+        moved = [bool(species.get('int_transport')) for species in self.species.values()]
+        return rosenbrock.reaction_marks(program, kept, moved)
+
     def _zero_floor_species(self, policies=None):
         """Species that reactions read at max(y, 0)."""
         if not _argument_floor._ZERO_FLOOR:
@@ -3462,7 +3468,7 @@ class Lab:
                     program, initial, self.dt, constants, rtol=self.rtol,
                     atol=self._reaction_atol(), max_attempts=self.ode_max_substeps, counts=work,
                     lower=self._positivity_floor(initial) if clip else legacy_floor,
-                    repeat_lower=legacy_floor if clip else None)
+                    repeat_lower=legacy_floor if clip else None, marks=self._reaction_marks(program))
                 return result, work, 'ros3', None
             except reaction_ir.UnsupportedReaction as exc:
                 if self.ph_coupling == 'implicit':

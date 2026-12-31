@@ -38,7 +38,7 @@ _ALWAYS_NONNEG = _PREDICATES | frozenset(('exp', 'abs', 'relu', 'sqrt', 'ph_alph
 _PRESERVE_NONNEG = frozenset(('add', 'mul', 'div', 'pos'))
 _SOURCE = {
     'add': '{0} + {1}', 'sub': '{0} - {1}', 'mul': '{0} * {1}', 'div': '{0} / {1}',
-    'pow': '{0} ** {1}', 'neg': '-{0}', 'pos': '+{0}',
+    'pow': '_power({0}, {1})', 'neg': '-{0}', 'pos': '+{0}',
     'gt': '{0} > {1}', 'ge': '{0} >= {1}', 'lt': '{0} < {1}', 'le': '{0} <= {1}',
     'eq': '{0} == {1}', 'ne': '{0} != {1}', 'and': '{0} & {1}', 'or': '{0} | {1}',
     'not': '~{0}', 'where': 'np.where({0}, {1}, {2})', 'relu': '{0} * ({0} > 0)',
@@ -1030,6 +1030,17 @@ def _validate_constant(name, value, size):
         raise _binding_error(name, 'expected a finite value')
 
 
+def _power(base, exponent):
+    """NumPy raises an error for a whole number with a negative whole exponent. Only then take the power in binary64."""
+    try:
+        return base ** exponent
+    except ValueError:
+        return np.asarray(base, dtype=np.float64) ** exponent
+
+
+_KERNEL_SCOPE = {'np': np, '_power': _power}  # the names in the source of every kernel
+
+
 def _constant_at(value, nodes, size):
     if isinstance(value, np.ndarray) and value.shape == (size,) and size != 1:
         return value[nodes]
@@ -1477,7 +1488,7 @@ def _compile_kernels(ir, keys):
                      [*rhs_tail, *jac_tail, '    return F, J'], split_guards=split),
         _emit_kernel(ir, 'rates', keys, ir.rates, [f'    return [{rate_items}]'], split_guards=False),
     ))
-    scope = {'np': np, '_has_nan': _has_nan} if split else {'np': np}
+    scope = _KERNEL_SCOPE | ({'_has_nan': _has_nan} if split else {})
     if ir.ph_root is not None:
         scope.update(_ph=_implicit_ph, PH=ir.nodes[ir.ph_root][2])
     exec(compile(source, '<pml-reactions>', 'exec'), scope)

@@ -28,7 +28,7 @@ _CACHE_SIZE = 8
 _MAX_ATTEMPTS = np.iinfo(np.int64).max
 _FAILURES = {1: 'nonfinite_initial_state', 2: 'attempt_limit', 3: 'step_underflow',
              4: 'nonfinite_base_rhs'}
-_TABLEAU = ('_GAMMA', '_C21', '_C31', '_C32', '_M2', '_M3', '_E1', '_E2', '_E3')
+_TABLEAU = ('_GAMMA', '_C21', '_C31', '_C32', '_M2', '_M3', '_E1', '_E2', '_E3', '_P1', '_P2', '_P3', '_P4')
 
 
 def _reset_cache_locks():
@@ -137,8 +137,9 @@ def _signature(numba):
     types = numba.types
     doubles = types.float64[:, ::1]
     counters = types.int64[:, ::1]
-    return (doubles, types.float64, doubles, types.uint8[:, ::1], types.float64,
-            types.float64[::1], types.float64[::1], types.int64, counters, counters, doubles)
+    flags = types.uint8[:, ::1]
+    return (doubles, types.float64, doubles, flags, types.float64,
+            types.float64[::1], types.float64[::1], flags, types.int64, counters, counters, doubles)
 
 
 def _compile_dispatcher(numba, module, parallel):
@@ -577,10 +578,10 @@ def integrate(model, program, Y0, constants, counts, clip=True):
     work = np.zeros((size, 9), dtype=np.int64)
     failures = np.zeros((size, 5), dtype=np.int64)
     clocks = np.zeros((size, 2))
-    rtol, atol = float(model.rtol), model._reaction_atol()
+    rtol, atol, marks = float(model.rtol), model._reaction_atol(), model._reaction_marks(program)
 
     def advance(states, parameters, guard_rows, floor, counters, status, times):
-        args = (states, dt, parameters, guard_rows, rtol, atol, floor,
+        args = (states, dt, parameters, guard_rows, rtol, atol, floor, marks,
                 model.ode_max_substeps, counters, status, times)
         if threads == 1:
             run(*args)

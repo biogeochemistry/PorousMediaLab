@@ -306,6 +306,7 @@ def test_unknown_sign_of_fixed_factor_has_no_crossing(factor):
     assert not column._compile_reaction_program(column._reaction_dcdt()).crossings
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 @pytest.mark.parametrize('rate, extra_rates, extra_constants, auto, initial_mineral, mineral', (
     pytest.param('k * where(Ca >= K, Ca - K, 0) * where(M >= J, M - J, 0)',
                  {}, {'J': 0.05}, False, 0.25, 0.2497754361, id='legacy-product'),

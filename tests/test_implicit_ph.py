@@ -457,7 +457,7 @@ def test_t4_each_ros3_evaluation_solves_one_charge_balance(monkeypatch):
     monkeypatch.setattr(_implicit_ph, 'roots', spy)
     stats = model.step(_DT).reaction_solver_stats
     assert stats.node_attempts == model.N
-    assert calls == [model.N, model.N]
+    assert calls == [model.N] * 3  # at the start, at the second stage and at the end of the step
     assert stats.rhs_node_evals == sum(calls)
 
 
@@ -1009,11 +1009,11 @@ def test_t11_implicit_native_sparse_and_dense_match_numpy(monkeypatch):
 
 
 _DEFAULT_FINGERPRINTS = (
-    'b6a81e618ee760b6e8d7c1102fffbdd5b7bf99a959e3601521c69cab71e20587',
+    'f7f6b3b04b6a5814621f0559339c2a481cac03b7f631de6b5da2246a15cdbc00',
     'bc2b51f95e042fe7632f40052561919d1d6a61d0b9ab4092ed4aca2a8bec19bf',
-    '71c7795403d940841a955e19b36817c62e5fad198cc8363765baead7d5808655',
-    '15b479205133bebae4f974df5b8e241f76adb95cbf2147b5419d0fbe004d367f',
+    '568aafdadfa1bb2dc0cf4bdf11d8fc6e5988710080757aa0e4b15c2ffc01ddc6',
+    '97f6f0a5f98e917060b5c78572f192ac7e8f0b718f603601ab7d3c3484de90ca',
     '8f28ae41b4ee175be34245b18bcf66ac91d35c880ffb988a6f3733b72100a513',
-    '1e26d7d36738079da2e030ad791f431719642bc4248e02aa7831f79cae73546b',
+    '8cc3853a2834e8608585065cf1e07d197c36a365137b53c08d0a7c3d6a8386cf',
 )
 _DEFAULT_TRAJECTORY = '0c29a647566226f4b129f07c50d1065363b884ee8b72bbcfe888cc57f59fc627'

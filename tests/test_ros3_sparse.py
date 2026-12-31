@@ -355,6 +355,7 @@ def test_t4_exact_zero_row_stays_sparse_when_underflow_screen_fails(native, monk
     assert not np.any(model.state['X0'])
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 def test_t4_large_multipliers_can_pass_certification(native, monkeypatch):
     size = 36
 

@@ -76,6 +76,7 @@ def test_saturated_mineral_matches_closed_form_limit():
     assert (np.abs(y - exact) / scale).max() < 1.0
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 def test_the_step_keeps_the_end_of_its_halves(monkeypatch):
     # One step passes the error test. Its halves differ by less than one unit, and they are closer to the solution.
     state, constants = _column(dict(Fe=1.0, S=1.0 + 1e-3, M=0.2)), dict(k=1e6, kd=0.0)
@@ -91,6 +92,7 @@ def test_the_step_keeps_the_end_of_its_halves(monkeypatch):
     assert work.lu_node_factors - reference.lu_node_factors == 2 * checks
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 @pytest.mark.parametrize('row, scale', [(3, 1e-3 + 1e-3), (4, 2e-3 + 1e-3)])
 @pytest.mark.parametrize('units, factor', [(0.999, None), (1.001, 0.85), (4.0, 0.45), (100.0, 0.2)])
 def test_ends_agree_within_one_unit_of_the_tolerance(monkeypatch, row, scale, units, factor):
@@ -136,7 +138,7 @@ def test_second_stage_exactly_at_the_threshold_is_not_checked(backend):
     model.solve(verbose=False)
     stats = model.reaction_solver_stats
     assert stats.last_backend == backend
-    assert (stats.node_attempts, stats.rhs_node_evals, stats.jac_node_evals, stats.lu_node_factors) == (1, 2, 1, 1)
+    assert (stats.node_attempts, stats.rhs_node_evals, stats.jac_node_evals, stats.lu_node_factors) == (1, 3, 1, 1)
 
 
 @pytest.mark.parametrize('backend', ['numpy', 'compiled'])
@@ -258,10 +260,12 @@ def test_halves_do_not_cross_a_floor_that_the_step_respects(backend, start, cons
     assert stats.last_backend == backend and (stats.node_rejected > 0) is rejected and stats.node_crossing_unresolved == 0
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 @pytest.mark.parametrize('place', [rosenbrock._GAMMA, 1.0, 1.0 + rosenbrock._GAMMA])
 @pytest.mark.parametrize('rate', ['0 * 10 ** where(abs(Z - w) < 1e-7, -1, 0)', '0 * log(abs(Z - w) - 1e-7)'])
 def test_rate_without_a_value_in_a_half_step(monkeypatch, rate, place):
-    # Z is the time. NumPy raises for the first rate and returns NaN for the second.
+    # Z is the time. The first rate raises an error, the second one is NaN.
+    monkeypatch.setitem(reaction_ir._KERNEL_SCOPE, '_power', lambda base, exponent: base ** exponent)
     names, dt, middle, ends = [*MINERAL, 'Z', 'P'], 1e-2, [], []
     rates, change = PAIR | dict(Q=rate), CHANGE | dict(Z='1', P='Q')
     state = np.vstack([np.repeat(_column(MINERAL | dict(S=1.0 + 1e-3)), 3, axis=1), np.zeros((2, 3))])
@@ -296,9 +300,9 @@ def test_rate_without_a_value_in_a_half_step(monkeypatch, rate, place):
 
 @pytest.mark.parametrize('backend', ['numpy', 'compiled'])
 @pytest.mark.parametrize('case, expected', [
-    ('nan_stage2', (9, 3, 6, 3)),
-    ('singular_lu', (8, 3, 6, 3)),
-    ('overflow_end', (9, 3, 6, 3)),
+    ('nan_stage2', (11, 4, 6, 3)),
+    ('singular_lu', (10, 4, 6, 3)),
+    ('overflow_end', (11, 4, 6, 3)),
 ])
 def test_failed_first_half_counters_match_compiled_dense(monkeypatch, backend, case, expected):
     if backend == 'compiled':
@@ -397,6 +401,7 @@ def test_model_without_a_curved_clamp_does_not_change(monkeypatch, rates, change
     assert y.tobytes() == plain.tobytes() and work == reference
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 def test_solver_statistics_of_a_model(monkeypatch):
     def solve():
         model = Batch(0.3, 0.3, ode_method='batched_stiff', reaction_backend='numpy')

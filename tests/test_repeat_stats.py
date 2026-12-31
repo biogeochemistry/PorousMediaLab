@@ -154,7 +154,7 @@ def test_curvature_repeat_then_clean_step_and_rollback(monkeypatch, backend):
     assert model.reaction_solver_stats.node_repeated == 1
 
 
-@pytest.mark.parametrize('clip, expected', [(False, 1), (True, 3)])
+@pytest.mark.parametrize('clip, expected', [(False, 2), (True, 5)])
 def test_repeat_after_lost_supply_and_clip(backend, clip, expected):
     start, dcdt = {'A': 1e-14}, {'A': 'F - R'}
     if clip:

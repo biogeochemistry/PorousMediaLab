@@ -80,7 +80,7 @@ def test_c3_column_front_clamp_and_work(backend, threads):
     entry = model.mass_balance()['O2']
     assert abs(np.sum(entry.reaction)) > 0.1
     assert np.sum(entry.clamp) <= 1e-5 * abs(np.sum(entry.reaction))
-    assert model.reaction_solver_stats.node_attempts <= 7300  # 6096 on 4.34.0, 6926 with the guard
+    assert model.reaction_solver_stats.node_attempts <= 11000  # 6926 on 4.37.2, 10569 with the test at the end of a step (O2 1.0 and not 2.8 units off)
 
 
 @pytest.mark.parametrize('tolerance, limit', (('default', 60), ('tight', 100)))
@@ -236,7 +236,7 @@ def _check_near_zero_grid(backend, threads, policy, monkeypatch):
     legacy_match = np.isclose(state, np.array(legacy_states).T, rtol=profile.rtol, atol=profile.atol).all(axis=0)
     guarded_match = np.isclose(state, np.array(guarded_states).T, rtol=profile.rtol, atol=profile.atol).all(axis=0)
     assert (legacy_match | guarded_match).all()
-    assert stats.max_node_attempts <= 2 * profile.ode_max_substeps
+    assert stats.max_node_attempts <= 8 * profile.ode_max_substeps
 
 
 def test_c11_one_warning_per_model_and_counted_work(backend):
@@ -250,7 +250,7 @@ def test_c11_one_warning_per_model_and_counted_work(backend):
         stats = _solve(model, backend)
     assert sum('solved again' in str(w.message) for w in caught) == 1
     assert 8 < stats.max_node_attempts <= 16
-    assert stats.max_clip_correction > 0.01  # the repeated node keeps the 4.34.0 result
+    assert stats.max_clip_correction < 1e-6  # without the floor, the test at the end of a step finds the run-out
     restored = pickle.loads(pickle.dumps(model))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')

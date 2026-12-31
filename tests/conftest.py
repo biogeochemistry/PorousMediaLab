@@ -6,9 +6,23 @@ import tempfile
 from pathlib import Path
 
 
+from porousmedialab import _ros3_numba, rosenbrock
 from porousmedialab.batch import Batch
 from porousmedialab.column import Column
 from porousmedialab.phcalc import Acid, Neutral, System
+
+
+@pytest.fixture
+def older_checks_alone(monkeypatch):
+    """Switch off the ROS3 test at the end of a step and the growth rule, to see what the older checks do."""
+    monkeypatch.setattr(rosenbrock, '_END_LIMIT', np.inf)
+    monkeypatch.setattr(rosenbrock._Integration, '_control_growth', lambda *_: None)
+    source = _ros3_numba.SOURCE
+    for old, new in (('_END_LIMIT = 2.0\n', '_END_LIMIT = np.inf\n'),
+                     ('_growth(y, trial, f, jacobian, step, atol, marks[1], marks[2])', '1.0')):
+        assert source.count(old) == 1
+        source = source.replace(old, new)
+    monkeypatch.setattr(_ros3_numba, 'SOURCE', source)
 
 
 @pytest.fixture

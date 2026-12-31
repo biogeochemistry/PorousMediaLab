@@ -358,6 +358,7 @@ def test_band_floor_no_crossing_is_bitwise_unchanged(backend, initial, rhs, cons
 # T2: loose-tolerance tail (S4) + parity + 1t == 4t determinism + inventory
 # ---------------------------------------------------------------------------
 
+@pytest.mark.usefixtures('older_checks_alone')
 @pytest.mark.parametrize('backend', BACKENDS)
 @pytest.mark.parametrize(
     ('atol', 'expected_node', 'expected_step'),

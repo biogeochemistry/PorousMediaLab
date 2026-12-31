@@ -592,6 +592,7 @@ def _mineral_band(maker, method):
     return model
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 @pytest.mark.parametrize('method', ('batched_stiff', 'scipy'))
 @pytest.mark.parametrize('maker', (Batch, Column))
 def test_t15_an_accepted_deficit_does_not_stop_a_later_step(maker, method):

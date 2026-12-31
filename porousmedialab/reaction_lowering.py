@@ -146,6 +146,17 @@ def _frontier(nodes, variant, roots, reachable):
     return frontier, frozenset(bitwise.intersection(frontier))
 
 
+def _power(base, exponent):
+    """Refuse whole exponents that are negative in some nodes only: the type of NumPy depends on the nodes in a call."""
+    try:
+        return base ** exponent
+    except ValueError:
+        if np.any(np.asarray(exponent) >= 0):
+            raise ir.UnsupportedReaction('unsupported_compiled_binding', 'invariant reaction expression',
+                                         'whole exponents that are negative in some nodes only') from None
+        return ir._power(base, exponent)
+
+
 def _hoist(graph, frontier, names):
     if not frontier:
         return None, {}
@@ -153,7 +164,7 @@ def _hoist(graph, frontier, names):
     values = ''.join(f'v{i}, ' for i in frontier)
     selected = ''.join(f'{guards.get(i, True)}, ' for i in frontier)
     source = '\n'.join(['def hoist(Y, K):', *lines, f'    return ({values}), ({selected})'])
-    scope = {'np': np}
+    scope = ir._KERNEL_SCOPE | {'_power': _power}
     exec(compile(source, '<pml-hoist>', 'exec'), scope)
     return scope['hoist'], guards
 
