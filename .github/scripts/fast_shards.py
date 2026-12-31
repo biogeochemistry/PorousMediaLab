@@ -16,63 +16,65 @@ from time import perf_counter
 # first group of monolithic cycles, go to the last shard.
 HEAVY_FILES = (
     {
-        ("tests/test_reaction_backend.py", 1, 2),
         "tests/test_argument_floor.py",
+        "tests/test_ros3_end_of_step.py",
     },
     {
         ("tests/test_monolithic_depletion.py", 2, 3),
     },
     {
         ("tests/test_reaction_backend.py", 0, 2),
-        "tests/test_ros3_lost_supply.py",
-    },
-    {
-        ("tests/test_monolithic_depletion.py", 3, 6),
-        "tests/test_batched_stiff.py",
-        "tests/test_clip_call_repeat.py",
-        "tests/test_monolithic_solver.py",
+        "tests/test_clip_depletion.py",
         "tests/test_negative_policy.py",
     },
     {
+        ("tests/test_reaction_backend.py", 1, 2),
+        ("tests/test_ros3_crossing.py", 1, 4),
+    },
+    {
         ("tests/test_ros3_crossing.py", 0, 2),
+        "tests/test_clamp_spellings.py",
+        "tests/test_monolithic_api.py",
         "tests/test_streaming_step.py",
     },
     {
         ("tests/test_monolithic_near_zero.py", 0, 3),
-        "tests/test_clamp_spellings.py",
+        "tests/test_positivity_rejection.py",
+        "tests/test_ros3_lost_supply.py",
         "tests/test_species_atol.py",
     },
     {
         ("tests/test_monolithic_depletion.py", 1, 3),
-        "tests/test_monolithic_api.py",
     },
     {
         ("tests/test_monolithic_cycles.py", 1, 2),
         "tests/test_monolithic_crossing.py",
+        "tests/test_monolithic_solver.py",
     },
     {
         "tests/test_curved_clamp.py",
+        "tests/test_monolithic_reservoir.py",
         "tests/test_unused_branch.py",
         "tests/test_zero_reads.py",
     },
     {
-        ("tests/test_ros3_crossing.py", 1, 2),
+        ("tests/test_monolithic_depletion.py", 3, 6),
+        ("tests/test_ros3_crossing.py", 3, 4),
         "tests/test_monolithic_ledger.py",
     },
     {
-        ("tests/test_monolithic_near_zero.py", 2, 3),
-        "tests/test_monolithic_reservoir.py",
+        "tests/test_clip_call_repeat.py",
+        "tests/test_relu_kink.py",
         "tests/test_ros3_sparse.py",
     },
     {
         ("tests/test_monolithic_depletion.py", 0, 6),
+        "tests/test_batched_stiff.py",
         "tests/test_implicit_ph.py",
-        "tests/test_ros3_end_of_step.py",
     },
     {
         ("tests/test_monolithic_near_zero.py", 1, 3),
-        "tests/test_clip_depletion.py",
-        "tests/test_relu_kink.py",
+        ("tests/test_monolithic_near_zero.py", 2, 3),
     },
 )
 SHARDS = range(1, len(HEAVY_FILES) + 2)
@@ -185,7 +187,7 @@ def run_shard(shard, reports, collect_only):
             result = subprocess.run([*commands, "--part", str(part)], check=False)
             if not (Path(parts) / f"part-{part}.json").exists():
                 elapsed = (perf_counter() - started) / 60
-                print(f"Shard {shard}, part {part}/{len(PARTS)}: tests unavailable, "
+                print(f"\nShard {shard}, part {part}/{len(PARTS)}: tests unavailable, "
                       f"{elapsed:.2f} min, peak unavailable (exit {result.returncode})", flush=True)
                 failures.append(result.returncode or 1)
             elif result.returncode:
