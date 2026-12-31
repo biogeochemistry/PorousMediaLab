@@ -1,4 +1,4 @@
-"""Run a fast test shard or verify coverage across all eight shards."""
+"""Run one of twelve fast test shards or verify coverage across them."""
 
 import argparse
 from collections import Counter
@@ -7,48 +7,61 @@ from pathlib import Path
 
 
 # Split the heaviest files by test function. Unassigned tests, including the
-# first groups of monolithic depletion and cycles, go to shard 8.
+# first group of monolithic cycles, go to the last shard.
 HEAVY_FILES = (
     {
+        ("tests/test_reaction_backend.py", 1, 2),
         ("tests/test_ros3_crossing.py", 1, 2),
         "tests/test_argument_floor.py",
         "tests/test_streaming_step.py",
     },
     {
         ("tests/test_monolithic_depletion.py", 2, 3),
-        ("tests/test_reaction_backend.py", 1, 2),
     },
     {
         ("tests/test_monolithic_cycles.py", 1, 2),
+        "tests/test_clip_depletion.py",
         "tests/test_negative_policy.py",
+        "tests/test_ros3_lost_supply.py",
         "tests/test_zero_reads.py",
-        "tests/test_ros3_sparse.py",
+    },
+    {
+        ("tests/test_monolithic_depletion.py", 3, 6),
+        "tests/test_batched_stiff.py",
+        "tests/test_clip_call_repeat.py",
+        "tests/test_monolithic_solver.py",
     },
     {
         ("tests/test_reaction_backend.py", 0, 2),
-        "tests/test_batched_stiff.py",
-        "tests/test_monolithic_ledger.py",
-        "tests/test_monolithic_api.py",
-        "tests/test_clip_call_repeat.py",
-    },
-    {
         ("tests/test_ros3_crossing.py", 0, 2),
-        "tests/test_curved_clamp.py",
-        "tests/test_implicit_ph.py",
-        "tests/test_monolithic_solver.py",
-        "tests/test_species_atol.py",
-    },
-    {
-        "tests/test_clamp_spellings.py",
-        "tests/test_monolithic_reservoir.py",
-        "tests/test_nonuniform_column.py",
-        "tests/test_relu_kink.py",
-        "tests/test_ros3_lost_supply.py",
         "tests/test_unused_branch.py",
     },
     {
+        ("tests/test_monolithic_near_zero.py", 0, 3),
+        "tests/test_clamp_spellings.py",
+        "tests/test_species_atol.py",
+    },
+    {
         ("tests/test_monolithic_depletion.py", 1, 3),
+    },
+    {
+        "tests/test_monolithic_api.py",
         "tests/test_monolithic_crossing.py",
+    },
+    {
+        ("tests/test_monolithic_depletion.py", 0, 6),
+        "tests/test_curved_clamp.py",
+        "tests/test_relu_kink.py",
+    },
+    {
+        ("tests/test_monolithic_near_zero.py", 1, 3),
+        "tests/test_monolithic_ledger.py",
+        "tests/test_monolithic_reservoir.py",
+        "tests/test_ros3_sparse.py",
+    },
+    {
+        ("tests/test_monolithic_near_zero.py", 2, 3),
+        "tests/test_implicit_ph.py",
     },
 )
 SHARDS = range(1, len(HEAVY_FILES) + 2)
