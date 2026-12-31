@@ -37,6 +37,17 @@ _LOST_SUPPLY_JOINT = 2.0
 _LOST_SUPPLY_SINGLE = 0.1
 _LOST_SUPPLY_FACTOR = 0.5
 _CROSSING_END = 1.0 / _GAMMA - 1.0
+_END_LIMIT = 2.0  # tolerance units
+_END_FACTOR = 0.5
+_END_TRACE = 1e-3  # atol
+_END_TANGENT = 1e-200
+_END_GROWTH = 1.0 + 1e-9  # time constants. The retry of a longer step lands on 1, up to round-off
+_END_TRIES = 200  # attempts of a node after the first rejection by the end test or the growth rule
+# (h f0 + h J0 (trial - y)) from the stages, because h J k = k / gamma - (its right side) / gamma
+_P1 = 1.0 / _GAMMA - _M2 * _C21 - _M3 * _C31
+_P2 = _M2 / _GAMMA - _M3 * _C32
+_P3 = _M3 / _GAMMA
+_P4 = -(_M2 + _M3)
 
 
 @dataclass(frozen=True)
@@ -45,8 +56,10 @@ class ReactionSolverStats:
 
     Backend calls count successful compiled integrations. The last backend
     and its fallback describe ROS3 routing. SciPy routing has its own fields.
-    Steps accepted although a crossing or lost-supply check asked for a retry count as unresolved.
+    Steps accepted although a test for a crossing, lost supply, growth or the rates at the end asked for a retry
+    count as unresolved.
     If ROS3 takes a step again as two halves, these count as evaluations, not as attempts.
+    The counts of a node are those of the work that it needs alone.
     """
 
     calls: int = 0
@@ -154,7 +167,7 @@ def _ros3_step(program, constants, nodes, y, f0, J, h, eye, work):
     trial = y + k1 + _M2 * k2 + _M3 * k3
     error = _E1 * k1 + _E2 * k2 + _E3 * k3
     valid &= np.isfinite(trial).all(axis=0)
-    return trial, error, valid, k1, factors, stage_base
+    return trial, error, valid, k1, factors, stage_base, _P1 * k1 + _P2 * k2 + _P3 * k3 + _P4 * stage_base
 
 
 def _crosses_floor(y, f, trial, lower):
@@ -236,6 +249,23 @@ def _crossing_norm(h, J, k1, late, g, G, D, scale, eye, work):
     return corrected if corrected > _CROSSING_TAKEOVER else 0.0
 
 
+def _bounded(eye, slopes, miss, change, stock, work):
+    """Solve (I - slopes) change = miss, but no species loses more than its stock: its sinks then slow down together."""
+    free = change
+    empty = np.zeros(len(miss), dtype=bool)
+    while (more := ~empty & (change < -stock)).any():
+        empty |= more
+        try:
+            work.lu_node_factors += 1
+            change = np.linalg.solve(np.where(empty, 0.0, eye) - slopes, miss + np.where(empty, stock, 0.0))
+        except np.linalg.LinAlgError:
+            return free
+        if not np.isfinite(change).all() or (change[empty] > 0.0).any():  # not a sink that slows down
+            return free
+        change[empty] = -stock[empty]
+    return change
+
+
 class _Integration:
     def __init__(self, Y, dt, repeat_lower):
         self.Y = np.array(Y, dtype=np.float64, copy=True, order='C')
@@ -250,9 +280,12 @@ class _Integration:
         self.eye = np.eye(species)
         self.work = _Work()
         self.crossings = None
-        self.crossing_rejects = np.zeros((3, size), dtype=int)  # stops, late starts and lost supplies
+        self.crossing_rejects = np.zeros((5, size), dtype=int)  # stops, late starts, lost supplies, ends and growth
+        self.end_tries = np.zeros(size, dtype=int)  # attempts at the first rejection by the last two. -1: both off
+        self.end_budget = np.inf
         self.curvature_rejects = np.zeros(size, dtype=int)  # -1: test off
         self.supply_tries = np.zeros(size, dtype=int)  # attempts before the node started over
+        self.ahead = np.zeros(size, dtype=bool)  # rates and slopes at the end of the step are known
         self.initial = np.asarray(Y, dtype=np.float64)
         self.repeat_lower = repeat_lower
         if repeat_lower is not None:
@@ -266,6 +299,7 @@ class _Integration:
             for node, limit in zip(nodes, exhausted))
         self.prior_tries[nodes] = self.tries[nodes]
         self._rewind(nodes)
+        self.end_tries[nodes] = 0
 
     def _rewind(self, nodes):
         self.Y[:, nodes] = self.initial[:, nodes]
@@ -279,15 +313,21 @@ class _Integration:
     def _start_over(self, failed):
         # Smaller steps after a large curvature or a lost supply can make a node fail. It repeats the call without
         # the curvature test. If this test rejected nothing, the budget for lost supplies is also used up,
-        # so that lost steps are only counted.
-        curved = self.curvature_rejects[failed] > 0
-        lost = (self.crossing_rejects[2, failed] > 0) & (self.crossing_rejects[2, failed] <= _CROSSING_LIMIT)
-        again = failed[curved | lost]
+        # so that lost steps are only counted. The end test and the growth rule must not cost much where they do
+        # not help: a node that does not end soon after their first rejection first repeats the call without them.
+        # What was off before stays off, because that pass would fail again in the same way.
+        ends = self.end_tries[failed] > 0
+        curved = ~ends & (self.curvature_rejects[failed] > 0)
+        lost = ~ends & (self.crossing_rejects[2, failed] > 0) & (self.crossing_rejects[2, failed] <= _CROSSING_LIMIT)
+        no_curvature = curved | lost | (self.curvature_rejects[failed] < 0)
+        no_supply = lost & ~curved | (self.crossing_rejects[2, failed] > _CROSSING_LIMIT)
+        self.end_tries[failed[ends]] = -1
+        again = failed[ends | curved | lost]
         self.work.node_repeated += again.size
         self.supply_tries[again] += self.tries[again]
         self._rewind(again)
-        self.curvature_rejects[again] = -1
-        self.crossing_rejects[2, failed[lost & ~curved]] = _CROSSING_LIMIT + 1
+        self.curvature_rejects[failed[no_curvature]] = -1
+        self.crossing_rejects[2, failed[no_supply]] = _CROSSING_LIMIT + 1
         return again
 
     def _fail(self, reason, node, step):
@@ -300,6 +340,8 @@ class _Integration:
         t = self.t[nodes]
         step = np.minimum(self.h[nodes], self.dt - t)
         exhausted = self.tries[nodes] >= max_attempts
+        ends = self.end_tries[nodes]
+        exhausted |= (ends > 0) & (self.tries[nodes] >= ends + self.end_budget)
         blocked = (t + step == t) | (step <= 0)
         if not (exhausted | blocked).any():
             return step
@@ -365,7 +407,7 @@ class _Integration:
         self.Y[:, accepted] = trial[:, accept]
         t, h = self.t[accepted], step[accept]
         self.t[accepted] = np.where(h >= (self.dt - t) * (1 - 1e-12), self.dt, t + h)
-        self.fresh[accepted] = True
+        self.fresh[accepted] = ~self.ahead[accepted]
         self.work.node_attempts += len(nodes)
         self.work.node_accepted += len(accepted)
         self.work.node_rejected += len(nodes) - len(accepted)
@@ -377,6 +419,8 @@ class _Integration:
         if self.crossing_rejects[kind, node] < _CROSSING_LIMIT and t + h * shrink > t:
             self.crossing_rejects[kind, node] += 1
             accept[k], factor[k] = False, shrink
+            if kind > 2 and self.end_tries[node] == 0:
+                self.end_tries[node] = self.tries[node] + 1
         else:
             unresolved[k] = True
 
@@ -384,7 +428,7 @@ class _Integration:
         """Reject steps whose second stage is too far from its linear prediction.
 
         The error estimate adds a linear part and a part from this curvature. If they cancel, it is small although
-        the step is far off. For smooth rates, both parts are of third order in the step size.
+        the step is far off. For smooth rates, both parts are of third order in the step size. Return the tolerances.
         """
         curvature = hq2 - k1 / _GAMMA  # k1 / gamma is the linear prediction of hq2
         scale = atol + rtol * np.maximum(np.abs(y), np.abs(trial))
@@ -392,13 +436,14 @@ class _Integration:
         picks = (accept & (self.curvature_rejects[nodes] >= 0)
                  & (np.max(np.abs(curvature) / scale, axis=0) > 0.5 * _CURVATURE_LIMIT))
         if not picks.any():
-            return
+            return scale
         solved = _solve_stage(factors, curvature, picks)
         norm = np.max(np.abs(solved) / scale, axis=0) / _CURVATURE_LIMIT
         reject = picks & (norm > 1.0)
         accept[reject] = False
         factor[reject] = np.clip(0.9 * norm[reject] ** (-1.0 / 3), 0.2, 0.85)
         self.curvature_rejects[nodes[reject]] += 1
+        return scale
 
     def _control_crossings(self, nodes, step, y, trial, k1, factors, rtol, atol, factor, accept, unresolved):
         g, G, D = (values[..., nodes] for values in self.crossings)
@@ -427,7 +472,7 @@ class _Integration:
         """Take each step again as two steps of length h. Return both ends, the second is infinite if it fails."""
         work = vars(self.work).copy()
         try:
-            half, _, valid, _, _, _ = _ros3_step(
+            half, _, valid, *_ = _ros3_step(
                 program, constants, nodes, y, self.f[:, nodes], self.J[nodes], h, self.eye, self.work)
             half, end = np.where(valid, half, y), np.full_like(y, np.inf)
             ok = np.flatnonzero(valid)
@@ -437,7 +482,7 @@ class _Integration:
                 self.work.jac_calls += 1
                 self.work.rhs_node_evals += ok.size
                 self.work.jac_node_evals += ok.size
-                second, _, complete, _, _, _ = _ros3_step(
+                second, _, complete, *_ = _ros3_step(
                     program, constants, nodes[ok], half[:, ok], f, J, h[ok], self.eye, self.work)
                 end[:, ok[complete]] = second[:, complete]
             return np.array([half, end])
@@ -449,8 +494,8 @@ class _Integration:
             return np.concatenate([self._halves(program, constants, nodes[[k]], h[[k]], y[:, [k]])
                                    for k in range(len(nodes))], axis=2)
 
-    def _control_curved(self, program, constants, rtol, atol, lower, nodes, step, y, trial, k1, factor, accept,
-                        unresolved, max_attempts):
+    def _control_curved(self, program, constants, rtol, atol, lower, nodes, step, y, trial, k1, linear, scale, factor,
+                        accept, unresolved, max_attempts):
         """Compare a step with its two halves if the second stage finds a curved clamp below its threshold.
 
         The step holds the linear form of an argument such as Fe * S - K at zero, but the product of the changes can
@@ -467,7 +512,6 @@ class _Integration:
             return
         half, end = trial.copy(), trial.copy()
         half[:, picks], end[:, picks] = self._halves(program, constants, nodes[picks], step[picks] / 2, y[:, picks])
-        scale = atol + rtol * np.maximum(np.abs(y), np.abs(trial))
         norm = np.max(np.abs(end - trial) / scale, axis=0)
         norm[~np.isfinite(norm)] = np.inf
         if lower is not None:
@@ -477,6 +521,9 @@ class _Integration:
             norm[below | _crosses_floor(y, self.f[:, nodes], half, lower)] = np.inf
         agree = norm <= 1.0
         trial[:, agree] = end[:, agree]
+        scale[:] = atol + rtol * np.maximum(np.abs(y), np.abs(trial))
+        for k in picks[agree[picks]]:
+            linear[:, k] = step[k] * (self.f[:, nodes[k]] + self.J[nodes[k]] @ (trial[:, k] - y[:, k]))
         for k in np.flatnonzero(accept & ~agree):
             shrink = min(max(0.9 * norm[k] ** -0.5, _LATE_START_MIN_FACTOR), _LATE_START_MAX_FACTOR)
             t, tries = self.t[nodes[k]], self.tries[nodes[k]]
@@ -571,8 +618,133 @@ class _Integration:
             shrink = max(_LOST_SUPPLY_FACTOR * part[k], _CROSSING_MIN_FACTOR)
             self._retry_crossing(2, picks[k], nodes[picks[k]], step[picks[k]], shrink, factor, accept, unresolved)
 
-    def run(self, program, constants, rtol, atol, max_attempts, lower=None):
+    def _control_growth(self, nodes, step, y, trial, f, atol, factor, accept, unresolved):
+        """Reject a step if a species that starts below its atol outgrows the matrix or is used up despite a gain.
+
+        In operator split, a reaction step does not see that transport carries a species away. It would follow a growth
+        that the model does not have, in many small steps. So the rule leaves out nodes in which a transported species
+        outgrows the matrix.
+        """
+        small = np.abs(y) < atol
+        if not small.any():
+            return
+        small &= accept & (f > 0.0) & (self.end_tries[nodes] >= 0)
+        if not small.any():
+            return
+        growth = step * self.J[nodes].diagonal(axis1=1, axis2=2).T
+        trace = _END_TRACE * atol
+        small &= ~(self.moved & (growth > _END_GROWTH)).any(axis=0)
+        long = small & (growth > _END_GROWTH)
+        # The deficit of a species without a sink of its own counts only if the step promises it more than its atol.
+        used_up = small & (self.sinks | (step * f > atol)) & (growth <= 0.0) & (y > -trace) & (trial < -trace)
+        for k in np.flatnonzero((long | used_up).any(axis=0)):
+            shrink = min(_END_FACTOR, 1.0 / np.max(growth[:, k], where=long[:, k], initial=1.0))
+            self._retry_crossing(4, k, nodes[k], step[k], shrink, factor, accept, unresolved)
+
+    def _control_end(self, program, constants, nodes, step, y, trial, linear, scale, factor, accept, unresolved):
+        """Reject steps whose rates at the end are not those that the slopes of the start predict.
+
+        ROS3 reads no rate after 0.44 of the step, so the error estimate does not see what changes later. The rates and
+        slopes at the end also serve the next step. linear is h f + h J (trial - y) at the start.
+        """
+        if not accept.any():
+            return
+        checked = accept & (self.end_tries[nodes] >= 0)
+        more = accept & (step < (self.dt - self.t[nodes]) * (1 - 1e-12))
+        # The next steps need the rates and slopes at these ends. Most of the cost is per call, so the last steps of
+        # other nodes join in. If no node goes on, the rates are enough.
+        go = np.flatnonzero(more | checked) if more.any() else np.zeros(0, dtype=int)
+        self._count(go.size, np.count_nonzero(more))  # a last step needs the rates alone
+        f1, data = self._ends(program, constants, nodes, trial, checked, go)
+        miss = step * f1 - linear
+        limit = _END_LIMIT * scale
+        far = checked & (np.abs(miss) > limit).any(axis=0)
+        if far.any() and (picks := np.flatnonzero(far & np.isfinite(miss).all(axis=0))).size:
+            last = np.count_nonzero(~more[picks])
+            self._count(last, last)
+            J1 = (data[1][np.searchsorted(go, picks)] if go.size else
+                  self._look(program, constants, nodes[picks], trial[:, picks])[1])
+            self._judge_end(program, constants, nodes, step, y, trial, miss, linear, limit, picks, J1, f1, factor,
+                            accept, unresolved)
+        if go.size:
+            self._keep_ends(nodes[go], data, (accept & more)[go])
+
+    def _ends(self, program, constants, nodes, trial, checked, go):
+        """Return the rates at the ends of the steps, and all data of the cells in go."""
+        if go.size == len(nodes):  # the usual case needs no copies
+            data = self._look(program, constants, nodes, trial)
+            return data[0], data
+        f1, data = np.full_like(trial, np.nan), None
+        if go.size:
+            data = self._look(program, constants, nodes[go], trial[:, go])
+            f1[:, go] = data[0]
+        elif (last := np.flatnonzero(checked)).size:
+            f1[:, last] = self._probe(program, constants, nodes[last], trial[:, last])
+        return f1, data
+
+    def _keep_ends(self, nodes, data, keep):
+        """Keep the data at the end of accepted steps for the next steps. _refresh reports what is not finite."""
+        keep &= np.isfinite(data[0]).all(axis=0) & np.isfinite(data[1]).all(axis=(1, 2))
+        if not keep.all():
+            nodes, data = nodes[keep], [v[keep] if i == 1 else v[..., keep] for i, v in enumerate(data)]
+        self.f[:, nodes], self.J[nodes] = data[:2]
+        for cached, values in zip(self.crossings or (), data[2:]):
+            cached[..., nodes] = values
+        self.ahead[nodes] = True
+
+    def _count(self, rates, slopes):
+        self.work.rhs_node_evals += int(rates)
+        self.work.jac_node_evals += int(slopes)
+
+    def _look(self, program, constants, nodes, states):
+        """Return rates, slopes and clamps. The caller counts the nodes."""
+        self.work.rhs_calls += 1
+        self.work.jac_calls += 1
+        return (program.rhs_jac if self.crossings is None else program.rhs_jac_crossings)(states, constants, nodes)
+
+    def _judge_end(self, program, constants, nodes, step, y, trial, miss, linear, limit, picks, J1, f1, factor,
+                   accept, unresolved):
+        """Reject a step if the miss at its end is still above the limit with the mean slopes and after a solve."""
+        node, h, Y1 = nodes[picks], step[picks], trial[:, picks]
+        miss, limit, change = miss[:, picks], limit[:, picks], Y1 - y[:, picks]
+        bend = linear[:, picks] - h * self.f[:, node]  # h J0 change
+        big = np.abs(miss) > limit
+
+        def judge():  # The mean slope is exact for a product of two species.
+            mean = miss + 0.5 * (bend - h * np.einsum('nij,jn->in', J1, change))
+            return mean, (big & (np.abs(mean) > limit)).any(axis=0)
+        mean, wide = judge()
+        if not wide.any():
+            return
+        # Rates that read a negative value as zero can have no slope at or below zero. If the species has a supply,
+        # take the slopes just above zero, else those of the start.
+        flat = self.signless & (Y1 <= 0.0) & ~J1.any(axis=1).T & wide
+        if flat.any():
+            fed = flat & (f1[:, picks] > 0.0)
+            if (some := fed.any(axis=0)).any():
+                self._count(some.sum(), some.sum())
+                J1[some] = self._look(program, constants, node[some], np.where(fed, _END_TANGENT, Y1)[:, some])[1]
+            J1 = np.where((flat & ~fed).T[:, None, :], self.J[node], J1)
+            mean, wide = judge()
+        at = np.flatnonzero(wide)
+        slopes = (_GAMMA * h[at])[:, None, None] * J1[at]
+        stock = np.where(self.signless & (Y1 > 0.0), Y1 / _GAMMA, np.inf)[:, at]
+        for m, lu, pivots in _factor_blocks(self.eye - slopes, self.work)[0]:
+            k = at[m]
+            for raw in (mean[:, k], miss[:, k]):  # both must be too large
+                left = dgetrs(lu, pivots, raw)[0]
+                if (left < -stock[:, m]).any():
+                    left = _bounded(self.eye, slopes[m], raw, left, stock[:, m], self.work)
+                if not (np.isfinite(left).all() and (np.abs(left) > limit[:, k]).any()):
+                    break
+            else:
+                self._retry_crossing(3, picks[k], node[k], h[k], _END_FACTOR, factor, accept, unresolved)
+
+    def run(self, program, constants, rtol, atol, max_attempts, lower, marks):
         self._check_initial()
+        self.signless, self.moved, self.sinks = np.asarray(marks, dtype=bool)[..., None]
+        # The number of steps of a method of third order grows like this if rtol gets smaller.
+        self.end_budget = _END_TRIES * max(1.0, (1e-3 / rtol) ** (1 / 3))
         rates = len(program.crossings)
         if rates:
             self.curved = np.isin(np.arange(rates), program.ir.curved)
@@ -585,7 +757,7 @@ class _Integration:
                 step = self._steps(nodes, max_attempts)
             y = self.Y[:, nodes]
             f = self.f[:, nodes]
-            trial, error, valid, k1, factors, hq2 = _ros3_step(
+            trial, error, valid, k1, factors, hq2, linear = _ros3_step(
                 program, constants, nodes, y, f, self.J[nodes], step,
                 self.eye, self.work)
             floors = lower
@@ -595,12 +767,12 @@ class _Integration:
                 y, trial, error, valid, rtol, atol, floors, f)
             if self.repeat_lower is not None:
                 self.positivity_rejected[nodes] |= positivity
-            self._control_curvature(nodes, y, trial, k1, factors, hq2, rtol, atol, factor, accept)
+            scale = self._control_curvature(nodes, y, trial, k1, factors, hq2, rtol, atol, factor, accept)
             unresolved, hidden = np.zeros((2, len(nodes)), dtype=bool)
             if rates:
                 self._control_crossings(nodes, step, y, trial, k1, factors, rtol, atol, factor, accept, unresolved)
-                self._control_curved(program, constants, rtol, atol, floors, nodes, step, y, trial, k1, factor,
-                                     accept, hidden, max_attempts)
+                self._control_curved(program, constants, rtol, atol, floors, nodes, step, y, trial, k1, linear, scale,
+                                     factor, accept, hidden, max_attempts)
                 # Test late starts at the end that the step keeps, also if a curved argument is unresolved.
                 late = nodes, step, y, trial, k1, factor, accept, unresolved
                 try:
@@ -613,18 +785,35 @@ class _Integration:
                             self._control_late_starts(program, constants, rtol, atol, *(a[..., k:k + 1] for a in late))
             self._control_lost_supply(program, constants, nodes, step, y, trial, k1, hq2, rtol, atol, factor, accept,
                                       unresolved)
+            self._control_growth(nodes, step, y, trial, f, atol, factor, accept, unresolved)
+            self.ahead[nodes] = False
+            self._control_end(program, constants, nodes, step, y, trial, linear, scale, factor, accept, unresolved)
             self.work.node_crossing_unresolved += int(np.count_nonzero((unresolved | hidden) & accept))
             self._advance(nodes, step, trial, factor, accept, positivity)
 
 
+def reaction_marks(program, signless, moved=False):
+    """Flags per species: may not become negative, moved by transport between the calls, rate depends on itself."""
+    marks = np.zeros((3, len(signless)), dtype=np.uint8)
+    marks[0], marks[1] = signless, moved
+    marks[2] = [(row, row) in program.ir.jac for row in range(len(signless))]
+    return marks
+
+
+def _marks_of_floor(program, lower):
+    return reaction_marks(program, np.zeros(len(program.ir.dcdt)) if lower is None else np.isfinite(lower))
+
+
 def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=None, lower=None,
-              repeat_lower=None):
+              repeat_lower=None, marks=None):
     """Advance species-major states, returning the raw endpoint and work counts.
 
     ``lower`` is the per-species positivity floor (``-inf`` = unguarded), or
     None for no positivity rejection. After a step limit with a positivity
     rejection, the affected node can start over once with ``repeat_lower``.
     ``atol`` is a scalar or one value per species row of ``Y0``.
+    ``marks`` are those of ``reaction_marks``. None means: the species with a floor may not
+    become negative, and transport moves none.
     """
     if np.array_equal(lower, repeat_lower):
         repeat_lower = None
@@ -637,10 +826,12 @@ def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=No
         atol = atol[:, None]
     if counts is not None:
         workspace.work = counts
+    if marks is None:
+        marks = _marks_of_floor(program, lower)
     try:
         with np.errstate(all='ignore'):
             if workspace.Y.size:
-                workspace.run(program, constants, rtol, atol, max_attempts, lower)
+                workspace.run(program, constants, rtol, atol, max_attempts, lower, marks)
     finally:
         if workspace.repeat_lower is not None:
             workspace.work.clip_pass_rejected = bool(workspace.positivity_rejected.any())

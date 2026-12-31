@@ -5,6 +5,22 @@ All notable changes to PorousMediaLab will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.37.4] - 2026-12-31
+
+### Fixed
+- `ode_method='batched_stiff'` (`Batch`, and `Column` with operator splitting) now compares the rates at the end of each internal step with those that it used, and repeats the step with half its size if they do not agree. Earlier versions evaluated no rate in the second half of a step. So they could miss a rate that ends, starts or changes hands there, and return a wrong concentration without a message. Example: `V * where(O > 0.5, 1, 0)` with `V = 0.1`, that ends at 0.7 of a call with `dt = 1`, gave 0.1 instead of 0.07.
+- The solver now also follows a species that grows by its own rate from below its `atol`, if it is not transported (`mobile=False`, or in a `Batch`) and no transported species of the same cell grows by more than one time constant in the step. It also repeats a step in which a species below its `atol` is used up although it has a net gain. The result of such a growth can still be some ten tolerance units off, because `atol` does not limit the error of its start.
+- A species with `negative_policy='raise'` and `negative_tol=0` is now treated as one that must not become negative in both backends.
+- With `batched_stiff`, a power of whole numbers with a negative exponent that depends on the state, such as `10 ** where(S > Sc, -1, 0)`, no longer stops the run with `ValueError`. `reconstruct_rates()` and the HDF5 export still do, so write `10.0` there.
+
+### Changed
+- Results change, mostly to better ones, but not all. Sample at the default tolerances, results more than five tolerance units off in 4.37.3 and now: reaction networks 24 and 15 of 6,057, models with a species near zero 171 and 7 of 950, redox chains with switches 295 and 64 of 3,996, pairs of opposite rates 129 and 0 of 900. None of these models went from right (within one unit) to more than five units off. Single results that were already off can get worse, mostly for a species whose constants lie far below its `atol`. The largest case went from 10 to 552 units, and is right with `rtol=1e-5` and `atol=1e-8`.
+- The check usually costs one more evaluation of the rates per call. If the rates at the end of a step do not agree, or if a species rests near zero, it also evaluates the rates once more together with their slopes. In random models with 30 cells, NumPy runs took 1.2 to 1.4 times as much CPU time, and the `vansjo` example with compiled reactions 1.1 times. Models with a rate that switches need more steps: 0.9 to 1.25 times as many attempts in these samples.
+- A cell can now take up to eight times `ode_max_substeps` attempts in one run of a ROS3 backend over a call, instead of six.
+- Compiled `batched_stiff` models with operator splitting recompile once, and the compilation takes longer: 6 to 10 s instead of 3 to 7 s for five small models, and 68 s instead of 55 s for the `vansjo` example. The compiled code of these small models takes 110 to 170 MB of memory instead of 50 to 120 MB, and Numba keeps it until the process ends. `coupling='monolithic'` is unchanged.
+- A solution that stays on a switch, such as oxygen held at the threshold of its own uptake, can still be wrong without a message. After 200 attempts, such a cell takes the steps of 4.37.3. Then `reaction_solver_stats.node_repeated` is above zero.
+- With `negative_policy='raise'` and `negative_tol=0`, a repeated step can end slightly below zero where the single step did not, and the run then stops with `NegativeConcentrationError`. Use the default `negative_tol`.
+
 ## [4.37.3] - 2026-12-31
 
 ### Fixed

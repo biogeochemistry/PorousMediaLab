@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy.optimize import brentq
 
-from porousmedialab import Batch, Column, NegativeConcentrationError, _ros3_numba, rosenbrock
+from porousmedialab import Batch, Column, _ros3_numba, rosenbrock
 from porousmedialab.desolver import ODESolverError
 
 T, UNIT = 0.1, 1e-6
@@ -94,6 +94,7 @@ def test_s3_uptake_that_ends_far_above_the_trace(backend, K, V, F):
     assert value == pytest.approx(_exact(CAPPED, F, K, V=V), abs=5 * UNIT)
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 @pytest.mark.parametrize('K, V, part, attempts', [
     (3e-6, 1.0, 0.5, 1), (3e-6, 1.0, 0.9, 38), (1e-6, 1.0, 0.3, 1), (3e-7, 100.0, 0.9, 1), (1e-7, 100.0, 0.5, 1)])
 def test_s4_stronger_uptake_costs_no_attempts(backend, K, V, part, attempts):
@@ -118,7 +119,8 @@ def test_s6_chain_with_two_steep_uptakes(backend):
                    dict(A='F - RA', B='RA - RB', C='RB - RC', D='RC - RD'),
                    dict(F=2.99, VA=7.57, KA=3.78e-6, VB=4.25, KB=8.07e-10, VC=4.96, KC=3.2e-6, VD=4.87, KD=3.86e-9),
                    dt=T / 20, rtol=1e-3)
-    assert _solve(model).node_attempts <= 44
+    # In the first call, the node goes back to its single step after 200 attempts with the test at the end of a step.
+    assert _solve(model).node_attempts <= 44 + 201
     for name, K, V in (('A', 3.78e-6, 7.57), ('C', 3.2e-6, 4.96)):
         assert _end(model, name) == pytest.approx(K * 2.99 / (V - 2.99), abs=UNIT)
 
@@ -155,6 +157,7 @@ def test_s9_column(backend, splitting):
     np.testing.assert_allclose(column(UNIT), column(1e-10), rtol=0, atol=5 * UNIT)
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 @pytest.mark.parametrize('limit, unresolved, rejected', [(0, 1, 0), (1, 1, 1)])
 def test_s10_used_up_budget_is_counted(monkeypatch, backend, limit, unresolved, rejected):
     _limit_retries(monkeypatch, limit)
@@ -173,6 +176,7 @@ def test_s11_a_second_pass_has_a_new_budget(monkeypatch, backend):
     assert stats.node_positivity_rejected > 0
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 def test_s12_a_failed_node_starts_over_without_retries(monkeypatch, backend):
     # Three attempts are too few to keep the supply, one is enough without retries.
     def solve(supply):
@@ -196,7 +200,7 @@ def test_s12_a_failed_node_starts_over_without_retries(monkeypatch, backend):
 def test_s13_growth_without_an_uptake_costs_no_evaluations(backend):
     model = _batch(backend, {'A': 1e-5}, {'R': 'a * A * (1 - A)'}, {'A': 'R'}, dict(a=60.0))
     stats = _solve(model)
-    assert stats.rhs_node_evals == stats.node_attempts + stats.node_accepted
+    assert stats.rhs_node_evals == stats.node_attempts + stats.node_accepted + 1  # the end of the last step
 
 
 @pytest.mark.parametrize('extra, dt, F, K', [
@@ -222,6 +226,7 @@ def test_s15_supply_that_changes_inside_the_step(backend, rate, first, slope, ex
     assert _end(model) == pytest.approx(expected, abs=5 * UNIT)
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 @pytest.mark.parametrize('extra, attempts', [('0', 21), ('1e-3 * sqrt(1e-7 - A)', 14)], ids=['attempts', 'invalid'])
 def test_s16_retries_that_fail_are_given_up(backend, extra, attempts):
     # The step ends with B slightly too high, so both probes see less uptake of A than there is. The smaller steps
@@ -236,6 +241,7 @@ def test_s16_retries_that_fail_are_given_up(backend, extra, attempts):
     assert (stats.node_attempts, stats.node_crossing_unresolved) == (attempts, 1)
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 def test_s16_a_start_over_leaves_the_other_cells_alone(backend):
     # The first cell starts over while the second one is still at work.
     def solve(cells):
@@ -251,6 +257,7 @@ def test_s16_a_start_over_leaves_the_other_cells_alone(backend):
     assert solve([0, 1]) == solve([0]) + solve([1])
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 @pytest.mark.parametrize('supply, rate, F, K, attempts, expected', [
     ('F * (X + Y)', MONOD, 0.8, 1e-7, 1, 2.8e-7), ('F', MONOD + ' * (X + Y)', 1.2, 1e-8, 14, 0.0199980)],
     ids=['no supply that does not exist', 'no uptake that does not exist'])
@@ -262,6 +269,7 @@ def test_s17_partners_are_taken_at_one_time(backend, supply, rate, F, K, attempt
     assert _end(model) == pytest.approx(expected, abs=5 * UNIT)
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 def test_s18_starting_over_renews_the_other_budgets(monkeypatch, backend):
     # The clamp of W at Z and the lost supply of A both ask for retries, with one retry each.
     _limit_retries(monkeypatch, 1)
@@ -322,6 +330,7 @@ def _curved_and_starved(backend, attempts):
     return _end(model), (stats.node_attempts, stats.max_node_attempts, stats.node_crossing_unresolved)
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 @pytest.mark.parametrize('limit, attempts, counters', [
     (1, 4096, (37, 37, 0)), (0, 4096, (35, 35, 1)), (0, 40, (28, 28, 2)), (1, 29, (54, 54, 5))],
     ids=['one retry for lost supply', 'no retries for lost supply', 'no retries left', 'start over'])
@@ -334,6 +343,7 @@ def test_s22_curved_clamp_and_lost_supply_have_their_own_retries(monkeypatch, ba
         assert value == pytest.approx(0.1, abs=1e-4)
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 def test_s22_supply_is_kept_in_a_step_with_an_unresolved_clamp(monkeypatch, backend):
     # The clamp has no retry at all.
     control, source, half = rosenbrock._Integration._control_curved, _ros3_numba.CURVED_SOURCE, 'if 2 * tries < limit'
@@ -344,6 +354,7 @@ def test_s22_supply_is_kept_in_a_step_with_an_unresolved_clamp(monkeypatch, back
     assert unresolved > 0 and value == pytest.approx(0.1, abs=1e-4)
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 @pytest.mark.parametrize('limit, rtol, constants, end, counters', [
     (24, 1e-3, dict(F=1.5, K=3e-9, k=1e3, u=0.02, v=-0.05), 0.05, (11, 0)),
     (0, 1e-3, dict(F=1.5, K=3e-9, k=1e3, u=0.02, v=-0.05), 0.0368, (18, 1)),
@@ -361,11 +372,10 @@ def test_s22_supply_is_checked_at_the_end_of_the_halves(monkeypatch, backend, li
     assert _end(model) == pytest.approx(end, abs=1e-4)
 
 
-@pytest.mark.parametrize('rate, atol', [
-    (CAPPED, 1e-5), (MONOD, UNIT), (CAPPED, UNIT),
-    pytest.param(CAPPED, 1.8e-6, marks=_known_limit('the start is above 100 atol, so the step is not checked'))])
-def test_s23_piecewise_uptake_needs_a_start_below_100_atol(backend, rate, atol):
-    # The start is 19, 190, 190 and 106 atol, always just below K. The curvature test finds the third case.
+@pytest.mark.parametrize('rate, atol', [(CAPPED, 1e-5), (MONOD, UNIT), (CAPPED, UNIT), (CAPPED, 1.8e-6)])
+def test_s23_piecewise_uptake(backend, rate, atol):
+    # The start is 19, 190, 190 and 106 atol, always just below K. The check for lost supply covers only the first
+    # case. The curvature test finds the third one, and the test at the end of the step the last one.
     model = _batch(backend, {'A': 1.9e-4}, {'R': rate}, {'A': 'F - R'}, dict(F=101.0, V=100.0, K=2e-4), atol=atol)
     _solve(model)
     assert _end(model) == pytest.approx(_exact(rate, 101.0, 2e-4, 1.9e-4, 100.0), abs=5 * atol)
@@ -378,9 +388,7 @@ def _falling(backend, **options):
 
 
 @pytest.mark.parametrize('options', [
-    dict(negative_policy='clip'), dict(negative_policy='raise'),
-    pytest.param(dict(negative_policy='raise', negative_tol=0.0), marks=_known_limit(
-        'no floor, and a negative end is not solved again', NegativeConcentrationError)),
+    dict(negative_policy='clip'), dict(negative_policy='raise'), dict(negative_policy='raise', negative_tol=0.0),
     pytest.param(dict(negative_policy='allow'), marks=_known_limit('no floor stops the step below zero'))],
     ids=['clip', 'raise', 'zero tolerance', 'allow'])
 def test_s24_supply_that_falls_below_the_uptake(backend, options):
@@ -389,6 +397,7 @@ def test_s24_supply_that_falls_below_the_uptake(backend, options):
     assert _end(model) == pytest.approx(5.27e-8, abs=0.01 * UNIT)
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 def test_s25_a_node_starts_over_before_it_gives_up_the_clip_floor(backend):
     # The run has positivity rejections, but the pass without retries completes. There is no repeat without the floor.
     model = _falling(backend, ode_max_substeps=32)
@@ -398,6 +407,7 @@ def test_s25_a_node_starts_over_before_it_gives_up_the_clip_floor(backend):
     assert (stats.node_attempts, stats.node_positivity_rejected, stats.node_crossing_unresolved) == (33, 4, 1)
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 @pytest.mark.parametrize('limit, counters', [(20, (53, 12, 1)), (4, (13, 6, 2))], ids=['three passes', 'four passes'])
 def test_s25_both_floors_can_start_over(backend, limit, counters):
     # Attempts: 20 + 20 + 13, and 4 + 4 + 4 + 1.

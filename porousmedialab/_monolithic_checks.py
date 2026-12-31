@@ -1258,7 +1258,7 @@ def _time_functions(program, row):
     moves = _time_nodes(program.ir, row)
     parts = [i for i in moves if moves[i]]
     whole = _whole_nodes(program.ir, moves)
-    scope = {'np': np}
+    scope = dict(reaction_ir._KERNEL_SCOPE)
     # The kernel of the rates: a branch that is not selected cannot raise an error there.
     exec(reaction_ir._emit_kernel(replace(program.ir, ph_root=None), 'parts', program.constant_names, parts,
                                   [f"    return [{', '.join(f'v{i}' for i in parts)}]"]), scope)

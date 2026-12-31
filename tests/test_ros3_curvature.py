@@ -119,10 +119,11 @@ def test_c5_a_repeated_step_leaves_the_other_cells_alone(backend):
 
 
 @pytest.mark.parametrize('limit, constants, runs_out, attempts', [
-    (12, {}, False, 2 * 12 + 1), (8, dict(ka=50.0, kb=10.0, F=1.05), True, 5 * 8 + 1)], ids=['three', 'six'])
+    (12, {}, False, 3 * 12 + 1), (8, dict(ka=50.0, kb=10.0, F=1.05), True, 7 * 8 + 1)], ids=['four', 'eight'])
 def test_c6_a_node_can_need_several_passes(backend, limit, constants, runs_out, attempts):
-    # Order: without the curvature test, then without the retries for lost supply, and all of it once more
-    # without the clip floor if W runs out. The last pass takes one attempt.
+    # Each pass gives up one test: the one at the end of a step, the curvature test (second model: before that one) and
+    # the retries for lost supply. If W runs out, all of it once more without the clip floor. A test that was given
+    # up stays off. The last pass takes one attempt.
     start, dcdt = START | dict(A=1e-14), DCDT | dict(A='F - R')
     if runs_out:
         start, dcdt = start | dict(W=0.01), dcdt | dict(W='-V')
@@ -134,6 +135,7 @@ def test_c6_a_node_can_need_several_passes(backend, limit, constants, runs_out, 
     assert stats.max_node_attempts == attempts
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 @pytest.mark.parametrize('limit', [1, 2, 3])
 def test_c18_each_cell_repeats_for_its_own_reason(backend, limit):
     # Cell 0 needs one attempt. Cell 1 fails after a retry for lost supply only, cell 2 after a large curvature.

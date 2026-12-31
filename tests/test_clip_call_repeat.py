@@ -137,6 +137,7 @@ def test_c14_a_call_that_fails_anyway_reports_the_old_error(setting, monkeypatch
         assert_array_equal(new.species[name]['concentration'][:, 1:], 0.0)
 
 
+@pytest.mark.usefixtures('older_checks_alone')
 def test_c15_a_negative_result_of_the_finer_path_still_raises(setting, monkeypatch):
     # The exact end value of B is -1.5e-4 * sqrt(pi). One large step misses the pulse.
     def build():

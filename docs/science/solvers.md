@@ -30,6 +30,16 @@ $$\max_s \frac{|d_s|}{\text{atol}_s + \text{rtol} \cdot \max(|y_{0,s}|, |y_{1,s}
 
 If $\mathbf{f}$ is a linear function of the concentrations plus a constant, and $\mathbf{J}$ contains its slopes in both stages, $\mathbf{n}$ is zero up to rounding. A cut at zero breaks this: for a `'clip'` species that starts the step at zero, and for a rate that `non_negative_rates` cuts, $\mathbf{J}$ contains a slope of zero. So the test can also reject a step of a linear model. For smooth rates without such a cut, $\mathbf{n}$ falls with $h^3$ when $h$ becomes small. The test needs no additional evaluation of the rates. It sees only what the first two stages meet, so it does not find a rate that switches at a threshold later in the step. A cell that fails after such a rejection repeats the call without this test, unless another cell ends the call first (see `ode_max_substeps` in [species and reactions](../how-to/species-and-reactions.md)).
 
+ROS3 evaluates its rates at the start of a step and at 0.436 of it. So neither the error estimate nor the curvature test sees a rate that ends, starts or changes later in the step. If a step has passed all other tests, ROS3 evaluates the rates at its end and compares them with the rates that it assumed there:
+
+$$\mathbf{m} = h\,\mathbf{f}(\mathbf{y}_1) - \left(h\,\mathbf{f}(\mathbf{y}_0) + h\,\mathbf{J}_0\,(\mathbf{y}_1 - \mathbf{y}_0)\right)$$
+
+It halves the step if, for one species, $\mathbf{m}$ is above 2 tolerance units, stays above 2 units with the mean of the slopes at both ends instead of $\mathbf{J}_0$, and still changes the concentration by more than 2 units after a solve with the slopes at the end. The rates at the end serve the next step, so the test usually costs one more evaluation per call. If the rates at the end do not agree, or if a species rests near zero, ROS3 also evaluates the rates once more together with their slopes.
+
+A species that starts below its `atol` can grow by its own rate, or be used up although it gains, without a large error estimate. ROS3 repeats such a step with a smaller one. It does this only in nodes in which no transported species grows by more than one time constant in the step, because the reaction step does not see that transport carries a species away.
+
+If a node has made 200 attempts after the first rejection by one of these two tests (more for an `rtol` below `1e-3`), or if it fails after one, it repeats the call without both. Then its result can be wrong as in earlier versions. This happens mostly if the solution stays on a switch, for example if oxygen is held at the threshold of its own uptake. It counts in `node_repeated`.
+
 Two execution backends share identical mathematical definitions:
 
 - `reaction_backend='numpy'` (default): vectorized NumPy ROS3 over active nodes.
