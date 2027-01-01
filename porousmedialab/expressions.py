@@ -288,7 +288,21 @@ def _solver_time_deprecation_message(entry):
 
 
 _INTEGER_OPERATORS = (ast.BitAnd, ast.BitOr, ast.BitXor, ast.Invert, ast.LShift, ast.RShift)
-_INTEGER_TEXT = re.compile(r'[][&|^~]|<<|>>')
+_MATH_FUNCTIONS = PORTABLE_FUNCTIONS | _NUMEXPR
+_INTEGER_TEXT = re.compile(
+    rf"[][&|^~]|<<|>>|\)\s*\(|\.\s*[^\W\d]\w*\s*\(|\b(?!(?:{'|'.join(sorted(_MATH_FUNCTIONS))})\b)[^\W\d]\w*\s*\("
+)
+
+
+def _takes_floats(function):
+    """Mathematical functions. Any other one, such as np.take, can need whole numbers."""
+    match function:
+        case ast.Name(id=name):
+            return name in _MATH_FUNCTIONS
+        case ast.Attribute(value=ast.Name(id='np'), attr=name):
+            return name in ('where', 'clip') or not {'d->d', 'dd->d'}.isdisjoint(
+                getattr(getattr(np, name, None), 'types', ()))
+    return False
 
 
 def is_whole_constant(value):
@@ -335,10 +349,7 @@ class _RatePowers(ast.NodeTransformer):
             self.keep = True  # only the index needs whole numbers, not the array
             node.slice = self.visit(node.slice)
         else:
-            if isinstance(node, ast.Compare):
-                self.keep = False
-            elif isinstance(getattr(node, 'op', None), _INTEGER_OPERATORS):
-                self.keep = True
+            self.keep = self._needs_whole(node)
             self.generic_visit(node)
         if self._promote(node):
             base = node.left
@@ -347,6 +358,12 @@ class _RatePowers(ast.NodeTransformer):
             self.changed = True
         self.keep = before
         return node
+
+    def _needs_whole(self, node):
+        if isinstance(node, ast.Call):
+            return self.keep or not _takes_floats(node.func)
+        return not isinstance(node, ast.Compare) and (
+            self.keep or isinstance(getattr(node, 'op', None), _INTEGER_OPERATORS))
 
     def _promote(self, node):
         return (not self.keep and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow)
