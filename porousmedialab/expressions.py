@@ -1,11 +1,13 @@
 """Check rate, dcdt and function expressions before a run."""
 
 import ast
+import re
 import difflib
 import types
 from dataclasses import dataclass
 
 import numexpr as ne
+import numpy as np
 
 from porousmedialab import desolver
 from porousmedialab.diagnostics import UnusedNames
@@ -283,6 +285,99 @@ def _solver_time_use(values, functions, rates, dcdt=None):
 def _solver_time_deprecation_message(entry):
     return (f"{entry.label}: 't' is the time since the start of the current reaction step, "
             "not model time. It is deprecated and will be removed in 5.0. Use TIME for model time.")
+
+
+_INTEGER_CONTEXT = (ast.Subscript, ast.BitAnd, ast.BitOr, ast.BitXor, ast.Invert, ast.LShift, ast.RShift)
+
+
+def is_whole_constant(value):
+    return isinstance(value, int) or getattr(value, 'dtype', None) is not None and value.dtype.kind in 'iub'
+
+
+def wide_rate_constants(constants):
+    return {name: value.astype(np.int64) for name, value in constants.items()
+            if isinstance(value, np.ndarray) and value.dtype.kind in 'iu' and value.dtype.itemsize < 8}
+
+
+class _RatePowers(ast.NodeTransformer):
+    keep = changed = False
+
+    def __init__(self, names):
+        self.names = set(names)
+
+    def whole(self, node):
+        match node:
+            case ast.Constant(value=value):
+                return isinstance(value, int)
+            case ast.Name(id=name):
+                return name in self.names
+            case ast.Compare():
+                return True
+            case ast.BinOp(op=ast.Div()):
+                return False
+            case ast.Call(func=ast.Name(id='where'), args=[_, *arms], keywords=[]):
+                return all(map(self.whole, arms))
+            case ast.Call(args=args, keywords=keywords):
+                return all(map(self.whole, (*args, *(kw.value for kw in keywords))))
+        return all(self.whole(child) for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr))
+
+    def visit(self, node):
+        if isinstance(node, (ast.Name, ast.Constant, ast.expr_context, ast.operator,
+                             ast.unaryop, ast.cmpop, ast.boolop)):
+            return node
+        before = self.keep
+        if isinstance(node, ast.Compare):
+            self.keep = False
+        elif isinstance(node, _INTEGER_CONTEXT) or isinstance(getattr(node, 'op', None), _INTEGER_CONTEXT):
+            self.keep = True
+        self.generic_visit(node)
+        if self._promote(node):
+            base = node.left
+            node.left = (ast.Constant(float(base.value)) if isinstance(base, ast.Constant)
+                         else ast.BinOp(ast.Constant(1.0), ast.Mult(), base))
+            self.changed = True
+        self.keep = before
+        return node
+
+    def _promote(self, node):
+        return (not self.keep and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow)
+                and self.whole(node) and any(isinstance(part, ast.Name) for part in ast.walk(node)))
+
+
+def _power_dependencies(functions, rates, dcdt):
+    pending = [str(text) for group in (functions, rates, dcdt)
+               for text in group.values() if '**' in str(text)]
+    definitions, used = {**functions, **rates}, set()
+    for text in pending:
+        for name in set(re.findall(r'[^\W\d]\w*', text)) & definitions.keys() - used:
+            used.add(name)
+            pending.append(str(definitions[name]))
+    return used
+
+
+def normalize_rate_powers(whole_names, functions, rates, dcdt):
+    powers = _RatePowers(whole_names)
+    dependencies = _power_dependencies(functions, rates, dcdt)
+
+    def normalize(text, name=None):
+        has_power = '**' in str(text)
+        if name not in dependencies and not has_power:
+            return text
+        tree = ast.parse(str(text).strip(), mode='eval')
+        powers.changed = False
+        if has_power:
+            powers.visit(tree)
+        if name in dependencies:
+            if powers.whole(tree.body):
+                powers.names.add(name)
+            else:
+                powers.names.discard(name)
+        return ast.unparse(tree.body) if powers.changed else text
+
+    ordered = {name: normalize(text, name) for name, text in desolver._ordered_functions(functions)}
+    return ({name: ordered[name] for name in functions},
+            {name: normalize(text, name) for name, text in rates.items()},
+            {name: normalize(text) for name, text in dcdt.items()})
 
 
 def check_expressions(values, functions, rates, dcdt, method, constants):

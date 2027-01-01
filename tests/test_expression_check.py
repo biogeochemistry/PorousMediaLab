@@ -351,3 +351,143 @@ def test_t12_warm_restore_checks_the_receiving_model():
             "'t' is not model time on any method; use TIME.")):
         target.set_state(state)
     assert target.step_index == 0
+
+
+@pytest.mark.parametrize('method', [*METHODS, 'compiled', 'monolithic', 'monolithic_compiled'])
+@pytest.mark.parametrize('text,constants,expected', [
+    ('10 ** where(X < 2, -1, 0)', {}, .1),
+    ('10 ** (X < 2)', {}, 10.),
+    ('10**-3', {}, .001),
+    ('where((10**where(X<2,-1,0) > 0.5) & (X > 0), 1, 0)', {}, 0.),
+    ('where((10**where(X<2,-1,0) > 0.05) & (X > 0), 1, 0)', {}, 1.),
+    ('1e-20 * 10**(20*((X<2)&(X>0)))', {}, 1.),
+    ('10 ** exponent', {'exponent': -1}, .1),
+    ('10 ** exponent', {'exponent': np.array([-1], dtype=np.int8)}, .1),
+    ('q ** where(X < 2, -1, 0)', {'q': 10}, .1),
+    ('1e-20 * 10 ** where(X < 2, 20, 0)', {}, 1.),
+    ('1e-19 * 3 ** where(X < 2, 40, 0)', {}, 1e-19 * 3.**40),
+    ('q ** 2', {'q': np.array([12], dtype=np.int8)}, 144.),
+    ('q*q', {'q': np.array([256], dtype=np.int16)}, 65536.),
+    ('1e-8*(q*q)', {'q': np.array([65536], dtype=np.int32)}, 42.94967296),
+    ('abs(q)', {'q': np.array([-128], dtype=np.int8)}, 128.),
+    ('-q', {'q': np.array([-128], dtype=np.int8)}, 128.),
+    ('-q', {'q': np.array([1], dtype=np.uint8)}, -1.),
+    ('where(q + q == -56, 1, 2)', {'q': np.array([100], dtype=np.int8)}, 2.),
+    ('where(q == 9007199254740992, 1, 2)', {'q': np.array([9007199254740993])}, 2.),
+    ('(10 ** where(X < 2, 1, -1)) & 3', {}, 2.),
+    ('(10 ** where(X < 2, 16, -1) + 1 - 10000000000000000)', {}, 0.),
+    ('1 / 2', {}, .5),
+    ('q // 3', {'q': np.array([-7], dtype=np.int8)}, -3.),
+    ('q % 3', {'q': np.array([-7], dtype=np.int8)}, 2.),
+    ('where(q, 3, 5)', {'q': np.bool_(True)}, 3.),
+    ('q[j]', {'q': np.array([7.]), 'j': np.int8(0)}, 7.),
+    ('aux', {}, .1),
+    ('direct', {}, .1),
+])
+def test_whole_number_rates(method, text, constants, expected):
+    from porousmedialab import NoFlux, reaction_backend, reaction_ir
+
+    if 'compiled' in method and not reaction_backend.available():
+        pytest.skip('Numba is unavailable')
+    monolithic = method.startswith('monolithic')
+    options = dict(non_negative_rates=False)
+    if monolithic:
+        model = Column(1., .5, 1., 1., porosity=1., coupling='monolithic',
+                       ode_method='batched_stiff', streaming=True, **options,
+                       reaction_backend='compiled' if method.endswith('compiled') else 'numpy')
+        for name, initial in [('X', 1.), ('P', 300.)]:
+            model.add_species(name, init_conc=initial, D=.1, top=NoFlux(), bottom=NoFlux(),
+                              phase='aqueous')
+    else:
+        if method in ('compiled', 'batched_stiff'):
+            options['reaction_backend'] = 'compiled' if method == 'compiled' else 'numpy'
+        model = Batch(1., 1., ode_method='batched_stiff' if method == 'compiled' else method,
+                      **options)
+        model.add_species('X', np.int8(1))
+        model.add_species('P', 300.)
+    model.constants.update(constants)
+    if text == 'aux':
+        model.functions['aux'] = '10 ** where(X < 2, -1, 0)'
+    if text == 'direct':
+        model.dcdt['P'] = '10 ** where(X < 2, -1, 0)'
+    else:
+        model.rates['R'] = text
+        model.dcdt['P'] = 'R'
+    if monolithic and text in ('(10 ** where(X < 2, 1, -1)) & 3', 'q // 3', 'q % 3',
+                              'where(q, 3, 5)', 'q[j]'):
+        with pytest.raises(reaction_ir.UnsupportedReaction):
+            model.step(1.)
+        return
+    if method == 'monolithic_compiled' and '10000000000000000' in text:
+        with pytest.raises(reaction_ir.UnsupportedReaction, match="unsupported scalar operation 'lit'"):
+            model.step(1.)
+        return
+    if text == 'q[j]' and method in ('rk4', 'butcher5', 'scipy_sequential'):
+        with pytest.raises((ValueError, IndexError)):
+            model.solve(verbose=False)
+        return
+    if monolithic:
+        model.step(1.)
+    else:
+        model.solve(verbose=False)
+    np.testing.assert_allclose(model.profiles['P'], 300. + expected, atol=1e-8, rtol=0)
+    if not monolithic and text != 'direct':
+        model.reconstruct_rates()
+        np.testing.assert_allclose(model.estimated_rates['R'], expected, atol=1e-12, rtol=1e-12)
+    assert all(model.constants[name] is value for name, value in constants.items())
+    if text != 'direct':
+        assert model.rates['R'] == text
+
+
+@pytest.mark.parametrize('method', ['scipy', 'rk4', 'batched_stiff'])
+def test_whole_power_live_exponent_and_export(method, tmp_path):
+    import h5py
+
+    model = Batch(3., 1., ode_method=method)
+    model.add_species('P', 0.)
+    text = '10 ** q'
+    model.rates['R'] = text
+    model.dcdt['P'] = 'R'
+    model.constants['q'] = np.array([1], dtype=np.int8)
+    model.integrate_one_timestep(1)
+    model.constants['q'][0] = -1
+    model.integrate_one_timestep(2)
+    model.set_constants(q=-2)
+    model.integrate_one_timestep(3)
+    np.testing.assert_allclose(model.P.concentration[0], [0., 10., 10.1, 10.11])
+    filename = tmp_path / 'whole-power.h5'
+    with pytest.warns(UserWarning, match='current constants'):
+        model.save_results_in_hdf5(filename)
+    with h5py.File(filename) as data:
+        assert data['rates/R'].asstr()[()] == text
+        assert data['parameters/q'].asstr()[()] == str(model.constants['q'])
+        np.testing.assert_allclose(data['estimated_rates/R'][()], .01)
+
+
+@pytest.mark.parametrize('rate, expected', [
+    ('10**sign(where(X<2,-1,1))', '10.0 ** sign(where(X < 2, -1, 1))'),
+    ('10**maximum(where(X<2,-1,1),-2)', '10.0 ** maximum(where(X < 2, -1, 1), -2)'),
+    ('q[10**exponent]', 'q[10**exponent]'),
+    ('10**20', '10**20'),
+])
+def test_whole_power_types_in_calls_and_indices(rate, expected):
+    from porousmedialab.expressions import normalize_rate_powers
+
+    _, rates, _ = normalize_rate_powers({'q', 'exponent'}, {}, {'R': rate}, {})
+    assert rates['R'] == expected
+
+
+def test_whole_power_reports_original_fallback_expression():
+    text = 'np.maximum(10**where(A<2,-1,0), 0)'
+    model = _batch('batched_stiff', rate=text)
+    with pytest.warns(desolver.ReactionFallbackWarning, match=re.escape(repr(text))):
+        model.solve(verbose=False)
+
+
+def test_whole_power_follows_chained_function_and_rate_types():
+    from porousmedialab.expressions import normalize_rate_powers
+
+    functions = {'E': 'where(X<2,-1,0)', 'F': 'E + 1'}
+    rates = {'R': 'F - 1', 'Q': '10**R'}
+    _, prepared_rates, dcdt = normalize_rate_powers(set(), functions, rates, {'X': '10**R'})
+    assert prepared_rates['Q'] == dcdt['X'] == '10.0 ** R'

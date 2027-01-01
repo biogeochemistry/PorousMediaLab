@@ -515,17 +515,17 @@ def test_t8_a_power_has_the_type_of_numpy(base, exponent, kind):
 
 
 @pytest.mark.parametrize('backend', ['numpy', 'compiled'])
-def test_t8_powers_of_constants_stay_exact(backend):
+def test_t8_whole_powers_follow_float_rounding(backend):
     if backend == 'compiled':
         pytest.importorskip('numba')
     batch = Batch(1.0, 1.0, N=2, ode_method='batched_stiff', reaction_backend=backend)
     batch.constants.update(K=np.full(2, 100000001), J=np.full(2, -1), n=np.array([2**53 + 1, 2**53 + 3]))
-    for name, rate in (('A', 'K ** 2 - (K - 1) * (K + 1)'), ('B', '1 / (1 - J ** n)')):
+    for name, rate in (('A', 'K ** 2 - (K - 1) * (K + 1)'), ('B', '2 + J ** n')):
         batch.add_species(name, init_conc=0.0)
         batch.dcdt[name] = rate
     batch.solve(verbose=False)
     assert batch.reaction_solver_stats.last_backend == backend
-    assert_allclose([batch.A.concentration[:, -1], batch.B.concentration[:, -1]], [[1.0] * 2, [0.5] * 2], rtol=1e-12)
+    assert_allclose([batch.A.concentration[:, -1], batch.B.concentration[:, -1]], [[0.0] * 2, [3.0] * 2], rtol=1e-12)
 
 
 @pytest.mark.parametrize('backend', ['numpy', 'compiled'])
@@ -555,29 +555,26 @@ def test_t8_a_model_with_a_negative_whole_power_runs(backend):
     ('(1 - K ** n) / 2', [-1, -1], [2**53 + 1, -1], 100.0),
     ('K ** n', [10, 10], [0, -1], 100.0),
 ], ids=['smooth', 'where', 'odd', 'small'])
-def test_t8_exponents_of_both_signs_run_on_numpy(rate, base, exponents, k, dt):
-    """The type of NumPy depends on the nodes in a call. The compiled reactions take the power of all nodes at once."""
+def test_t8_exponents_of_both_signs_run_on_both_backends(rate, base, exponents, k, dt):
     pytest.importorskip('numba')
-    results = []
     for backend in ('numpy', 'compiled'):
-        batch = Batch(1.0, dt, N=2, ode_method='batched_stiff', reaction_backend=backend)
-        batch.add_species('A', init_conc=1.0)
-        batch.add_species('P', init_conc=0.0)
-        batch.constants.update(K=np.array(base), n=np.array(exponents), k=np.array([k, 0.0]))
-        batch.dcdt.update(A='-k * A', P=rate)
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore', desolver.ReactionFallbackWarning)
+        results = []
+        for expression in (rate, rate.replace('K ** n', '(1.0 * K) ** n')):
+            batch = Batch(1.0, dt, N=2, ode_method='batched_stiff', reaction_backend=backend)
+            batch.add_species('A', init_conc=1.0)
+            batch.add_species('P', init_conc=0.0)
+            batch.constants.update(K=np.array(base), n=np.array(exponents), k=np.array([k, 0.0]))
+            batch.dcdt.update(A='-k * A', P=expression)
             batch.solve(verbose=False)
-        stats = batch.reaction_solver_stats
-        reason = 'unsupported_compiled_binding at invariant reaction expression' if backend == 'compiled' else None
-        assert (stats.last_backend, stats.last_backend_fallback, stats.fallback_calls) == ('numpy', reason, 0)
-        results.append([batch.A.concentration, batch.P.concentration, stats.node_attempts])
-    for ours, theirs in zip(*results):
-        assert_array_equal(ours, theirs)
+            stats = batch.reaction_solver_stats
+            assert (stats.last_backend, stats.last_backend_fallback, stats.fallback_calls) == (backend, None, 0)
+            results.append((batch.A.concentration, batch.P.concentration, stats.node_attempts))
+        for actual, expected in zip(*results):
+            assert_array_equal(actual, expected)
 
 
 @pytest.mark.parametrize('backend', ['numpy', 'compiled'])
-def test_t8_a_compiled_monolithic_column_refuses_exponents_of_both_signs(backend):
+def test_t8_a_monolithic_column_accepts_exponents_of_both_signs(backend):
     if backend == 'compiled':
         pytest.importorskip('numba')
     column = Column(1.0, 0.5, 1.0, 1.0, ode_method='batched_stiff', streaming=True, coupling='monolithic',
@@ -585,9 +582,6 @@ def test_t8_a_compiled_monolithic_column_refuses_exponents_of_both_signs(backend
     column.constants.update(K=np.full(3, 10), n=np.array([2, 2, -1]))
     column.add_species('B', theta=1.0, init_conc=0.0, mobile=False)
     column.dcdt['B'] = 'K ** n'
-    if backend == 'compiled':
-        with pytest.raises(reaction_ir.UnsupportedReaction, match='unsupported_compiled_binding'):
-            column.step(1.0)
-    else:
-        column.step(1.0)
-        assert_allclose(column.state['B'], [100.0, 100.0, 0.1], rtol=1e-12)
+    column.step(1.0)
+    assert column.monolithic_solver_stats.backend == backend
+    assert_allclose(column.state['B'], [100.0, 100.0, 0.1], rtol=1e-12)

@@ -312,18 +312,17 @@ def test_t10_scalar_power_preserves_nonfinite_rhs_error(native):
     assert errors[0] == errors[1]
 
 
-def test_t4_live_integer_binding_fallback_recovers_after_rebinding(native):
+def test_t4_live_narrow_integer_binding_is_widened_before_use(native):
     model = _batch('where(K + (A > 0) < 0, 1.0, 0.0)')
     model.constants['K'] = np.array([127, 126, 125, 124], dtype=np.int8)
-    with pytest.warns(desolver.ReactionBackendWarning, match=r"cannot use constants\['K'\]"):
-        first = model.step(.01)
-    assert first.reaction_solver_stats.last_backend_fallback == "unsupported_compiled_binding at constants['K']"
-    assert_allclose(model.state['A'], [1.01, 1., 1., 1.], rtol=0, atol=1e-14)
+    with pytest.warns(desolver.ReactionBackendWarning, match='dtype int64'):
+        assert model.step(.01).reaction_solver_stats.last_backend == 'numpy'
+    assert_allclose(model.state['A'], 1., rtol=0, atol=1e-14)
     model.set_constants(K=np.array([-2.0, 0.0, 0.0, 0.0]))
     second = model.step(.01)
     _assert_engine(second.reaction_solver_stats)
-    assert model.reaction_solver_stats.backend_calls == 1
-    assert_allclose(model.state['A'], [1.02, 1., 1., 1.], rtol=0, atol=1e-14)
+    assert second.reaction_solver_stats.backend_calls == 1
+    assert_allclose(model.state['A'], [1.01, 1., 1., 1.], rtol=0, atol=1e-14)
 
 
 @pytest.mark.parametrize('expression, scalar', [
@@ -385,30 +384,24 @@ def test_t4_narrow_integer_where_matches_numpy(native, dtype, other, use_rate):
         batch.constants['K'] = np.full(4, 4, dtype=dtype)
         if use_rate:
             batch.rates['R'] = f'where(A > 0, where(A < 2, K, {other}), -1.0)'
-    with pytest.warns(desolver.ReactionBackendWarning, match=r"cannot use constants\['K'\]"):
-        report = model.step(.01)
+    if dtype is np.uint64:
+        with pytest.warns(desolver.ReactionBackendWarning, match=r"cannot use constants\['K'\]"):
+            assert model.step(.01).reaction_solver_stats.last_backend == 'numpy'
+    else:
+        _assert_engine(model.step(.01).reaction_solver_stats)
     reference.step(.01)
-    stats = report.reaction_solver_stats
-    assert (stats.last_route, stats.last_backend, stats.last_backend_fallback) == (
-        'ros3', 'numpy', "unsupported_compiled_binding at constants['K']")
     _assert_bytes(model.state, reference.state)
 
 
 @pytest.mark.parametrize('dtype', [np.uint8, np.int8])
-def test_t4_zero_dimensional_narrow_integer_binding_differs_from_scalar(native, dtype):
+def test_t4_zero_dimensional_narrow_integer_binding_matches_scalar(native, dtype):
     initial = np.array([3.0, 1.0, -1.0, -3.0])
     expression = 'where(A > 0, K, -3)'
     for value in (np.array(4, dtype=dtype), dtype(4)):
         model = _batch(expression, initial=initial)
         reference = _batch(expression, initial=initial, backend_name='numpy')
         model.constants['K'] = reference.constants['K'] = value
-        if isinstance(value, np.ndarray):
-            with pytest.warns(desolver.ReactionBackendWarning, match=r"cannot use constants\['K'\]"):
-                stats = model.step(.01).reaction_solver_stats
-            assert (stats.last_backend, stats.last_backend_fallback) == (
-                'numpy', "unsupported_compiled_binding at constants['K']")
-        else:
-            _assert_engine(model.step(.01).reaction_solver_stats)
+        _assert_engine(model.step(.01).reaction_solver_stats)
         reference.step(.01)
         _assert_bytes(model.state, reference.state)
 
@@ -426,9 +419,6 @@ _RECIPROCAL_COMPARISON = 'where(A > 0, where(A > 0, K, 1) ** -1.0 == 1.0 / K, 0)
     ('where(A >= 0, 3015, 1) ** 0.5', {}, 'expression'),
     ('where(A >= 0, 3015, 1) ** H', {'H': 0.5}, 'expression'),
     ('where(A >= 0, 3015, 1) ** H', {'H': -1.0}, 'expression'),
-    ('10 ** where(A > 0, K, 1)', {'K': 2}, 'binding'),
-    ('10 ** where(A > 0, K, 1)', {'K': np.full(4, 2, dtype=np.int64)}, 'binding'),
-    ('10 ** where(A > 0, 2, 1)', {}, 'expression'),
 ])
 def test_t4_integer_power_matches_numpy(native, expression, constants, reason):
     model = _batch(expression)
@@ -447,6 +437,9 @@ def test_t4_integer_power_matches_numpy(native, expression, constants, reason):
 
 @pytest.mark.parametrize('expression, constants', [
     ('10**(-A)', {}),
+    ('10 ** where(A > 0, K, 1)', {'K': 2}),
+    ('10 ** where(A > 0, K, 1)', {'K': np.full(4, 2, dtype=np.int64)}),
+    ('10 ** where(A > 0, 2, 1)', {}),
     ('10 ** where(A > 0, K, 1)', {'K': np.full(4, 0.25, dtype=np.float64)}),
     ('2 ** ((A - K) / 10)', {'K': 2}),
 ])
