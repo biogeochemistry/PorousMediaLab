@@ -8,7 +8,7 @@ from types import MappingProxyType
 
 import numpy as np
 
-from porousmedialab import _argument_floor, _implicit_ph, _sum_forms, desolver
+from porousmedialab import _argument_floor, _implicit_ph, _sum_forms, _switches, desolver
 
 
 _EMPTY_MAPPING = MappingProxyType({})
@@ -71,6 +71,11 @@ class ReactionIR:
     curved: tuple = ()  # rows of crossings whose argument is not linear in the state
     # Half-open ranges in crossings, checked independently by the monolithic solver.
     crossing_lists: tuple = ()
+    switches: tuple = ()  # comparisons that can hold a species at their threshold, see _switches
+    forced: MappingProxyType = field(default_factory=_empty_mapping)  # text for the value of a comparison in a ramp
+    others: tuple = ()  # the species that comparisons read, if a switch has other comparisons beside it
+    compares: tuple = ()  # the comparisons in the rates, if the model has switches
+    smooth: tuple = ()  # those whose sides cannot jump
 
 
 @dataclass(frozen=True)
@@ -1057,13 +1062,16 @@ def _reachable(nodes, roots):
     return sorted(needed)
 
 
+_STATES = {'species': 'Y', 'place': 'X'}  # X: the place at which a comparison reads its operands
+
+
 def _emit_node(op, args, payload, constant_slots):
     if op == 'lit':
         return payload[1]
     if op == 'const':
         return f'K[{constant_slots[payload]}]'
-    if op == 'species':
-        return f'Y[{payload}]'
+    if op in _STATES:
+        return f'{_STATES[op]}[{payload}]'
     if op == 'clip':
         return f'np.clip(v{args[0]}, {payload[0]!r}, {payload[1]!r})'
     if op in _implicit_ph.OPS:
@@ -1086,7 +1094,7 @@ def _emit_ph(op, args, payload):
     return f'_ph.slope({root})'
 
 
-_FINITE_LEAVES = frozenset(('species', 'clip', 'const', 'lit')) | _PREDICATES
+_FINITE_LEAVES = frozenset(('species', 'place', 'clip', 'const', 'lit')) | _PREDICATES
 
 
 def _is_bool_node(nodes, index):
@@ -1312,6 +1320,27 @@ def _emit_guard(guards, guard_exprs, target, index, checks):
         guard_exprs[expr] = guard_exprs[guard] = guard
 
 
+def _emit_floor(lines, index, leaf, bounds, floors):
+    """Read a species of a state with its floor. One call for the whole state costs less than one for this row."""
+    state = _STATES[leaf[0]]
+    if (state, bounds) not in floors:
+        floors[state, bounds] = f'{state}{len(floors)}'
+        lines.append(f'    {floors[state, bounds]} = np.clip({state}, {bounds[0]!r}, {bounds[1]!r})')
+    lines.append(f'    v{index} = {floors[state, bounds]}[{leaf[2]}]')
+
+
+def _emit_value(lines, index, ir, floors, *step):
+    """Emit the value of a node. A ramp can force the value of a comparison."""
+    op, args, bounds = node = ir.nodes[index]
+    if op == 'clip' and ir.nodes[args[0]][0] in _STATES:
+        _emit_floor(lines, index, ir.nodes[args[0]], bounds, floors)
+        return
+    _emit_step(lines, index, node, *step)
+    if index in ir.forced:
+        j, side = ir.forced[index]
+        lines.append(f'    v{index} = np.where(F[{j}] != 0, {side}, v{index})')
+
+
 def _emit_nodes(ir, roots, keys, *, guard_lines=None, checked=None):
     slots = {key: i for i, key in enumerate(keys)}
     lines, guards, array_ops, floors = [], {}, set(), {}
@@ -1324,17 +1353,10 @@ def _emit_nodes(ir, roots, keys, *, guard_lines=None, checked=None):
         zero_eq, gate_map, kink_map, skip = _relu_lazy_plan(ir.nodes, reachable, roots)
     dedup = guard_lines is not None
     for index in reachable:
-        op, args, payload = ir.nodes[index]
-        if op in ('species', 'clip', 'where') or any(arg in array_ops for arg in args):
+        op, args, _ = ir.nodes[index]
+        if op in ('species', 'place', 'clip', 'where') or any(arg in array_ops for arg in args):
             array_ops.add(index)
-        if op == 'clip' and ir.nodes[args[0]][0] == 'species':  # one call for the whole state costs less than one row
-            if payload not in floors:
-                floors[payload] = f'Y{len(floors)}'
-                lines.append(f'    {floors[payload]} = np.clip(Y, {payload[0]!r}, {payload[1]!r})')
-            lines.append(f'    v{index} = {floors[payload]}[{ir.nodes[args[0]][2]}]')
-            continue
-        _emit_step(lines, index, ir.nodes[index], slots, index in array_ops,
-                   zero_eq, gate_map, skip, kink_map)
+        _emit_value(lines, index, ir, floors, slots, index in array_ops, zero_eq, gate_map, skip, kink_map)
         checks = _selected_checks(ir.nodes, op, args, guards, dedup=dedup)
         if checks:
             _emit_guard(guards, guard_exprs, target, index, checks)
@@ -1376,6 +1398,8 @@ def _append_guards(body, guards, roots, guard_lines, checked):
 
 
 def _emit_kernel(ir, name, keys, roots, tail, *, split_guards=False, params='Y, K'):
+    if ir.forced:
+        params += ', F, X'
     if ir.ph_root is not None:
         roots = (*roots, ir.ph_root)
     guard_lines, checked = ([], []) if split_guards else (None, None)
@@ -1437,7 +1461,7 @@ def _compile_rates_jvp(ir, keys, split, base_scope):
     return scope['rates_jvp']
 
 
-def _compile_crossings(ir, keys, split, scope, rhs_jac_roots, rhs_jac_tail):
+def _compile_crossings(ir, keys, split, scope, rhs_jac_roots, rhs_jac_tail, sides=''):
     rates, species = len(ir.crossings), len(ir.dcdt)
     roots = list(rhs_jac_roots)
     tail = [
@@ -1452,7 +1476,7 @@ def _compile_crossings(ir, keys, split, scope, rhs_jac_roots, rhs_jac_tail):
         tail.extend(f'    G[{rate}, {col}] = v{value}' for col, value in gradient)
         tail.extend(f'    D[{row}, {rate}] = v{value}' for row, value in feeds)
     source = _emit_kernel(ir, 'rhs_jac_crossings', keys, tuple(roots),
-                          [*tail, '    return F, J, g, G, D'], split_guards=split)
+                          [*tail, f'    return F, J, g, G, D{sides}'], split_guards=split)
     arguments = tuple(argument for argument, _, _ in ir.crossings)
     tail = [f'    g = np.empty(({rates}, Y.shape[1]))']
     tail.extend(f'    g[{i}] = v{index}' for i, index in enumerate(arguments))
@@ -1462,13 +1486,14 @@ def _compile_crossings(ir, keys, split, scope, rhs_jac_roots, rhs_jac_tail):
             tail.append('    g[:, invalid_ph] = np.nan')
         else:
             clamp_ir = replace(ir, ph_root=None)
-    source += '\n\n' + _emit_kernel(clamp_ir, 'rhs_clamps', keys, arguments, [*tail, '    return g'],
+    end = f'    return g{sides and ", None"}'
+    source += '\n\n' + _emit_kernel(clamp_ir, 'rhs_clamps', keys, arguments, [*tail, end],
                                       split_guards=split)
     exec(compile(source, '<pml-reactions-crossings>', 'exec'), scope)
     return scope
 
 
-def _compile_kernels(ir, keys):
+def _kernel_parts(ir):
     rhs = ir.dcdt
     size = len(rhs)
     split = any(op == 'clip' and payload[0] == 0.0 for op, _, payload in ir.nodes)
@@ -1477,10 +1502,89 @@ def _compile_kernels(ir, keys):
     jac_tail = [f'    J = np.zeros((Y.shape[1], {size}, {size}))']
     jac_roots, storage = _jacobian_storage(ir)
     jac_tail.extend(storage)
-    rate_items = ', '.join(f'np.broadcast_to(v{i}, (Y.shape[1],))' for i in ir.rates)
     if ir.ph_root is not None:
         rhs_tail.append('    F[:, invalid_ph] = np.nan')
         jac_tail.append('    J[invalid_ph] = np.nan')
+    scope = _KERNEL_SCOPE | ({'_has_nan': _has_nan} if split else {})
+    if ir.ph_root is not None:
+        scope.update(_ph=_implicit_ph, PH=ir.nodes[ir.ph_root][2])
+    return rhs, split, rhs_tail, jac_roots, jac_tail, scope
+
+
+def _beside(nodes, compares):
+    """Copy nodes so that these comparisons read all their operands from X. Return the copy and the new places."""
+    graph, here, there, operands = _Graph(), [], {}, {*_reachable(nodes, compares)}
+    for i, (op, args, payload) in enumerate(nodes):
+        if i in operands:
+            there[i] = graph.add('place' if op == 'species' else op, *(there[arg] for arg in args), payload=payload)
+        here.append(there[i] if i in compares else graph.add(op, *(here[arg] for arg in args), payload=payload))
+    return tuple(graph.nodes), here
+
+
+def _read_beside(ir):
+    """Let the comparisons in the rates read all their operands from a second state, X. The rates still read Y."""
+    nodes, here = _beside(
+        ir.nodes, {i for i in _reachable(ir.nodes, ir.dcdt) if ir.nodes[i][0] in _COMPARE.values()})
+
+    def moved(slots):
+        return tuple((slot, here[i]) for slot, i in slots)
+
+    return replace(
+        ir, nodes=nodes, rates=(), dcdt=tuple(here[i] for i in ir.dcdt), jac=dict(moved(ir.jac.items())),
+        ph_root=None if ir.ph_root is None else here[ir.ph_root], rate_jac=_EMPTY_MAPPING,
+        crossings=tuple((here[argument], *map(moved, parts)) for argument, *parts in ir.crossings),
+        switches=tuple(switch._replace(members=tuple((here[i], *member) for i, *member in switch.members))
+                       for switch in ir.switches),
+        forced={here[i]: text for i, text in ir.forced.items()})
+
+
+def _compile_switch_kernels(ir, keys):
+    """Compile the kernels of ROS3 for a model with switches. They also return the sides of the switches."""
+    if ir.forced and ir.others:
+        ir = _read_beside(ir)
+    rhs, split, rhs_tail, jac_roots, jac_tail, scope = _kernel_parts(ir)
+    sides = ', ' + _switches.sides(ir.switches)
+    if ir.crossings:
+        _compile_crossings(ir, keys, split, scope, (*rhs, *jac_roots), [*rhs_tail, *jac_tail], sides)
+    source = '\n\n'.join((
+        _emit_kernel(ir, 'rhs', keys, rhs, [*rhs_tail, f'    return F{sides}'], split_guards=split),
+        _emit_kernel(ir, 'rhs_jac', keys, (*rhs, *jac_roots),
+                     [*rhs_tail, *jac_tail, f'    return F, J{sides}'], split_guards=split)))
+    exec(compile(source, '<pml-reactions-switches>', 'exec'), scope)
+    return scope
+
+
+def _compile_compare_values(ir, keys):
+    """Compile the values of the comparisons in the rates."""
+    values = ', '.join(f'np.broadcast_to(v{i}, (Y.shape[1],))' for i in ir.compares)
+    *_, scope = _kernel_parts(ir)
+    source = _emit_kernel(ir, 'values', keys, ir.compares, [f'    return np.array([{values}], dtype=bool)'])
+    exec(compile(source, '<pml-reactions-comparisons>', 'exec'), scope)
+    return scope['values']
+
+
+def _compile_switch_arguments(nodes, seeds, closed, switches, keys):
+    """Compile high - low of each switch and its slopes in the species."""
+    graph, new = _Graph(), {}
+    for index in _reachable(nodes, [side for switch in switches for side in (switch.high, switch.low)]):
+        op, args, payload = nodes[index]
+        new[index] = graph.add(op, *(new[arg] for arg in args), payload=payload)
+    values = [graph.add('sub', new[switch.high], new[switch.low]) for switch in switches]
+    slopes = _Tangents(graph, closed).jacobian({new[i]: seeds[i] for i in new.keys() & seeds.keys()}, values)
+    shape = f'({len(values)}, {1 + max(row for row, _ in seeds.values())}, Y.shape[1])'
+    tail = ['    Z = np.empty((len(G), Y.shape[1]))', *(f'    Z[{j}] = v{value}' for j, value in enumerate(values)),
+            *(f'    G[{j}, {row}] = v{value}' for (j, row), value in slopes.items()), '    return Z, G']
+    part = ReactionIR(tuple(graph.nodes), (), tuple(values), _EMPTY_MAPPING)
+    scope = dict(_KERNEL_SCOPE)
+    source = _emit_kernel(part, 'arguments', keys, (*values, *slopes.values()), [f'    G = np.zeros({shape})', *tail])
+    exec(compile(source, '<pml-reactions-thresholds>', 'exec'), scope)
+    return scope['arguments']
+
+
+def _compile_kernels(ir, keys):
+    rhs, split, rhs_tail, jac_roots, jac_tail, scope = _kernel_parts(ir)
+    rate_items = ', '.join(f'np.broadcast_to(v{i}, (Y.shape[1],))' for i in ir.rates)
+    if ir.ph_root is not None:
         rate_items = ', '.join(f'np.where(invalid_ph, np.nan, v{i})' for i in ir.rates)
     source = '\n\n'.join((
         _emit_kernel(ir, 'rhs', keys, rhs, [*rhs_tail, '    return F'], split_guards=split),
@@ -1488,9 +1592,6 @@ def _compile_kernels(ir, keys):
                      [*rhs_tail, *jac_tail, '    return F, J'], split_guards=split),
         _emit_kernel(ir, 'rates', keys, ir.rates, [f'    return [{rate_items}]'], split_guards=False),
     ))
-    scope = _KERNEL_SCOPE | ({'_has_nan': _has_nan} if split else {})
-    if ir.ph_root is not None:
-        scope.update(_ph=_implicit_ph, PH=ir.nodes[ir.ph_root][2])
     exec(compile(source, '<pml-reactions>', 'exec'), scope)
     rates_jvp = _compile_rates_jvp(ir, keys, split, scope)
     arguments = crossings = None
@@ -1535,6 +1636,9 @@ class ReactionProgram:
     _own_rate: object
     _rhs_clamps: object = None
     _rhs_jac_crossings: object = None
+    switch_kernels: object = None  # (with ramps) -> kernels by name
+    _switch_arguments: object = None
+    compare_kernels: object = None  # () -> the values of the comparisons, and high - low of the smooth ones with slopes
 
     @property
     def crossings(self):
@@ -1558,6 +1662,15 @@ class ReactionProgram:
         """Return the rate of one species, without the rest of the network."""
         rate = np.asarray(self._evaluate(self._own_rate(row), Y, C, nodes), dtype=np.float64)
         return np.broadcast_to(rate, (Y.shape[1],))
+
+    def evaluate(self, kernel, Y, C, nodes, *more):
+        bound = tuple(_constant_at(C[key], nodes, self.size) for key in self.constant_names)
+        with np.errstate(all='ignore'):
+            return kernel(Y, bound, *more)
+
+    def switch_arguments(self, Y, C, nodes):
+        """Return high - low of each switch and its slopes: (switch, node) and (switch, species, node)."""
+        return self._evaluate(self._switch_arguments(), Y, C, nodes)
 
     def rhs(self, Y, C, nodes):
         return self._evaluate(self._rhs, Y, C, nodes)
@@ -1721,12 +1834,14 @@ def _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_n
         _lower(graph, bindings, assigned, 'dcdt', name, plan.dcdt[name],
                display=dcdt[name], origins=plan.origins)
         for name in species)
+    switches, found = (), ()
+    if not two_lists:
+        switches, *found = _switches.find(graph, outputs, _reachable, _Tangents(graph)._is_bool)
     jacobian, rate_jac, crossings, lists = _crossing_jacobians(
-        graph, seeds, outputs, rate_ids, ph_root, raw,
-        {i for i, name in enumerate(species) if name in closed}, two_lists)
+        graph, seeds, outputs, rate_ids, ph_root, raw, closed, two_lists)
     return ReactionIR(tuple(graph.nodes), tuple(rate_ids), outputs,
                       MappingProxyType(jacobian), ph_root, MappingProxyType(rate_jac), crossings,
-                      _curved_rows(graph.nodes, crossings), lists)
+                      _curved_rows(graph.nodes, crossings), lists, switches, _EMPTY_MAPPING, *found), seeds
 
 
 def compile_reactions(species, functions, constants, rates, dcdt, *, N,
@@ -1740,6 +1855,25 @@ def compile_reactions(species, functions, constants, rates, dcdt, *, N,
     """
     desolver._validate_dcdt_species(species, dcdt)
     keys = tuple(sorted(constants))
-    ir = _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative, implicit_ph, zero_floor,
-                   closed, two_lists)
-    return ReactionProgram(ir, keys, N, *_compile_kernels(ir, keys))
+    closed = {i for i, name in enumerate(species) if name in closed}
+    ir, seeds = _build_ir(species, functions, keys, rates, dcdt, non_negative_rates, allow_negative, implicit_ph,
+                          zero_floor, closed, two_lists)
+    program = ReactionProgram(ir, keys, N, *_compile_kernels(ir, keys))
+    if not ir.switches:
+        return program
+
+    @cache
+    def switch_kernels(ramps):
+        return _compile_switch_kernels(replace(ir, forced=_switches.forced(ir.switches)) if ramps else ir, keys)
+
+    @cache
+    def switch_arguments():
+        return _compile_switch_arguments(ir.nodes, seeds, closed, ir.switches, keys)
+
+    @cache
+    def compare_kernels():
+        smooth = [_switches.Switch(*ir.nodes[i][1], (), ()) for i in ir.smooth]
+        return _compile_compare_values(ir, keys), _compile_switch_arguments(ir.nodes, seeds, closed, smooth, keys)
+
+    return replace(program, switch_kernels=switch_kernels, _switch_arguments=switch_arguments,
+                   compare_kernels=compare_kernels)

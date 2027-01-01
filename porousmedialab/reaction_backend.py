@@ -270,19 +270,25 @@ def _compile_cached(numba, lowering, template, tableau, key, parallel, *, disk_c
 _STAGE_LU = 'auto'  # private: 'auto' | 'dense' | 'sparse' (tests, emergency escape)
 
 
+def _has_ramps(lowering):
+    return lowering.switches and rosenbrock._RAMPS
+
+
 def _selected_source(lowering):
     mode = _STAGE_LU
     plan = lowering.stage_plan
     enabled = plan is not None and (mode == 'sparse' or (mode == 'auto' and _ros3_sparse.select(plan)))
+    driver = _ros3_numba.crossing_driver(lowering.curved) if lowering.crossings else _ros3_numba.SOURCE
+    if _has_ramps(lowering):
+        driver = _ros3_numba.switch_driver(driver)
     if lowering.crossings:
-        driver = _ros3_numba.crossing_driver(lowering.curved)
         if enabled:
             return _compose_source(driver, _ros3_numba.CROSSING_SPARSE_SOURCE,
                                    _ros3_numba.SPARSE_SOURCE, _sparse_source(plan))
         return _compose_source(driver, _ros3_numba.CROSSING_DENSE_SOURCE, _ros3_numba.DENSE_ROUTE_SOURCE)
     if not enabled:
-        return _compose_source(_ros3_numba.SOURCE, _ros3_numba.DENSE_ROUTE_SOURCE)
-    return _compose_source(_ros3_numba.SOURCE, _ros3_numba.SPARSE_SOURCE, _sparse_source(plan))
+        return _compose_source(driver, _ros3_numba.DENSE_ROUTE_SOURCE)
+    return _compose_source(driver, _ros3_numba.SPARSE_SOURCE, _sparse_source(plan))
 
 
 @lru_cache(maxsize=_CACHE_SIZE)
@@ -488,13 +494,25 @@ def _raise_failure(failures, clocks, dt):
         return
     initial = failed[failures[failed, 0] == 1]
     node = initial[0] if initial.size else min(failed, key=lambda n: (*failures[n, 1:3], n))
-    code, _, _, row, column = failures[node]
+    raise _failure(node, failures, clocks, dt)
+
+
+def _failure(node, failures, clocks, dt):
+    code, _, _, row, column = failures[node, :5]
     if code == 5:
-        raise rosenbrock.SingularTangent(int(node), int(row), int(column))
+        return rosenbrock.SingularTangent(int(node), int(row), int(column))
     t, step = clocks[node]
     hint = '. Increase ode_max_substeps to allow more attempts.' if code == 2 else ''
-    raise ODESolverError(
+    return ODESolverError(
         f'batched_stiff: {_FAILURES[code]} at node {node}, t={t:.17g}, h={step:.17g}, dt={dt:.17g}{hint}')
+
+
+def _first_pass(work, failures, clocks, dt):
+    """Describe the first pass of the nodes that failed in it for the solver with ramps."""
+    nodes = np.flatnonzero(failures[:, 0])
+    errors = {node: (_FAILURES.get(failures[node, 0], 'nonfinite_base_rhs'), _failure(node, failures, clocks, dt))
+              for node in nodes}
+    return rosenbrock.FirstPass(nodes, errors, failures[nodes, 5:].T, work[nodes, 3], work[:, 6] > 0)
 
 
 def _accumulate(work, totals, max_node_attempts):
@@ -555,6 +573,33 @@ def _live_params(model, lowering, constants, size):
     return params, guards
 
 
+def _check_initial(Y, dt):
+    invalid = np.flatnonzero(~np.isfinite(Y).all(axis=0))
+    if invalid.size:
+        raise ODESolverError(
+            f'batched_stiff: nonfinite_initial_state at node {invalid[0]}, t=0, h={dt:.17g}, dt={dt:.17g}')
+
+
+def _repeat_with_ramps(model, program, Y0, Y, constants, counts, settings, compiled):
+    """Solve the nodes that failed in the compiled first pass with NumPy, and clear their failures."""
+    work, failures, clocks = compiled
+    if not failures[:, 0].any():
+        return
+    dt, rtol, atol, lower, marks = settings
+    first = _first_pass(work, failures, clocks, dt)
+    try:
+        result, _ = rosenbrock.integrate(
+            program, Y0, dt, constants, rtol=rtol, atol=atol, max_attempts=model.ode_max_substeps, counts=counts,
+            lower=lower, repeat_lower=model._positivity_floor(Y0, clip=False), marks=marks, first=first)
+    except Exception:
+        # A call that fails counts its restarts only, as if the compiled solver had made all of it.
+        vars(counts).update(vars(rosenbrock._Work(
+            node_repeated=counts.node_repeated, clip_pass_rejected=counts.clip_pass_rejected)))
+        raise
+    Y[:, first.nodes] = result[:, first.nodes]
+    failures[:, 0] = 0
+
+
 def integrate(model, program, Y0, constants, counts, clip=True):
     """Advance the raw states using the model's compiled backend configuration."""
     numba = _import_numba()
@@ -566,17 +611,14 @@ def integrate(model, program, Y0, constants, counts, clip=True):
         counts.max_node_attempts = 0
         return Y, counts
     dt = float(model.dt)
-    invalid = np.flatnonzero(~np.isfinite(Y).all(axis=0))
-    if invalid.size:
-        raise ODESolverError(
-            f'batched_stiff: nonfinite_initial_state at node {invalid[0]}, t=0, h={dt:.17g}, dt={dt:.17g}')
+    _check_initial(Y, dt)
     size = Y.shape[1]
     params, guards = _live_params(model, lowering, constants, size)
     threads = model.reaction_threads
     run = _dispatcher(numba, lowering, threads > 1)
     lower = model._positivity_floor(Y, clip=clip)
     work = np.zeros((size, 9), dtype=np.int64)
-    failures = np.zeros((size, 5), dtype=np.int64)
+    failures = np.zeros((size, 8), dtype=np.int64)
     clocks = np.zeros((size, 2))
     rtol, atol, marks = float(model.rtol), model._reaction_atol(), model._reaction_marks(program)
 
@@ -591,6 +633,9 @@ def integrate(model, program, Y0, constants, counts, clip=True):
     advance(Y, params, guards, lower, work, failures, clocks)
     repeated = {}
     codes = failures[:, 0]
+    if _has_ramps(lowering):
+        _repeat_with_ramps(model, program, Y0, Y, constants, counts, (dt, rtol, atol, lower, marks),
+                           (work, failures, clocks))
     if clip and codes.any() and work[:, 6].any():
         repeat_lower = model._positivity_floor(Y0, clip=False)
         counts.clip_pass_rejected = not np.array_equal(lower, repeat_lower)
@@ -614,5 +659,5 @@ def integrate(model, program, Y0, constants, counts, clip=True):
     counts.node_repeated += int(totals[-1])
     _raise_failure(failures, clocks, dt)
     counts.repeated.update(repeated)
-    _accumulate(counts, totals[:-1], int(work[:, 3].max(initial=0)))
+    _accumulate(counts, totals[:-1], max(counts.max_node_attempts, int(work[:, 3].max(initial=0))))
     return Y, counts

@@ -59,7 +59,7 @@ Public classes, functions, exceptions, and submodules of PorousMediaLab.
 | `MonolithicSolverStats.discarded_attempts` | Internal attempts in discarded solves. |
 | `MonolithicSolverStats.discarded_accepted_steps` | Internal steps accepted in discarded solves. |
 | `MonolithicSolverStats.unresolved_cycles` | Outer steps that kept the original solve after the repeats failed, or kept a smaller-tolerance solve whose remaining cycles may affect accuracy. |
-| `ReactionSolverStats.node_repeated` | Number of cell restarts with a check disabled in batched ROS3, including in discarded passes. A whole-call repeat adds one per cell. |
+| `ReactionSolverStats.node_repeated` | Number of cell restarts with a check disabled, or with the mixed rates of a switch, in batched ROS3, including in discarded passes. A whole-call repeat adds one per cell. |
 
 For monolithic statistics, subtract the failed and discarded counts from the
 total attempts or accepted steps to obtain the kept solve's work.

@@ -45,6 +45,8 @@ In `model.reaction_solver_stats`:
 - `last_backend_fallback` records the reason when the compiled backend was bypassed.
 - `lu_node_factors` counts factorizations across both passes; in models without clamped rates, when all stage matrices have finite row sums, `lu_node_factors - node_attempts` gives the number of dense fallback recomputations.
 
+If the solution in a cell stays on the threshold of a switch, NumPy solves the call for this cell. The compiled code makes the first pass over the call. If this pass fails, NumPy repeats the call with the mixed rates (see [solvers](../science/solvers.md)). `last_backend` stays `'compiled'`, no warning appears, and `node_repeated` counts the repeat. Such a cell costs about as much time as with `reaction_backend='numpy'`. The other cells keep the speed of the compiled code. For such a call, `lu_node_factors - node_attempts` does not give the number of dense recomputations.
+
 When an operator-split reaction call cannot use the compiled backend (for example if Numba is not installed or an unsupported expression appears), the solver tries NumPy ROS3 and emits `ReactionBackendWarning` (a subclass of `ReactionFallbackWarning`, importable from `porousmedialab.desolver`) once per program classification. Under `coupling='monolithic'`, there is no silent fallback.
 
 ## Threading and multiprocessing
