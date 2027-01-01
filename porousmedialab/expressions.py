@@ -3,6 +3,7 @@
 import ast
 import difflib
 import types
+from contextlib import suppress
 from dataclasses import dataclass
 
 import numexpr as ne
@@ -287,25 +288,43 @@ def _solver_time_deprecation_message(entry):
 
 
 _INTEGER_OPERATORS = (ast.BitAnd, ast.BitOr, ast.BitXor, ast.Invert, ast.LShift, ast.RShift)
-_MATH_FUNCTIONS = PORTABLE_FUNCTIONS | _NUMEXPR
-# Preserve whole powers in unlisted contexts, including comprehension clauses.
-_FLOAT_NODES = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.IfExp, ast.List, ast.Tuple,
-                ast.ListComp, ast.GeneratorExp, ast.Starred)
+# Functions such as arctan2 can distinguish -0.0 from 0.0.
+_MATH_FUNCTIONS = PORTABLE_FUNCTIONS | {
+    'arccos', 'arccosh', 'arcsin', 'arcsinh', 'arctan', 'arctanh', 'ceil', 'clip', 'cosh', 'expm1',
+    'floor', 'fmod', 'hypot', 'isfinite', 'isinf', 'isnan', 'log1p', 'log2', 'maximum', 'minimum',
+    'round', 'sign', 'sinh', 'tanh', 'trunc',
+}
+_ARITHMETIC = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.IfExp, ast.Compare, ast.Name,
+               ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.expr_context)
 
 
-def _takes_floats(function):
-    """Mathematical functions. Any other one, such as np.take, can need whole numbers."""
-    match function:
-        case ast.Name(id=name):
-            return name in _MATH_FUNCTIONS
+def _is_arithmetic(node):
+    """Numbers, names, operators and mathematical functions without an output array or a dtype."""
+    match node:
+        case ast.Constant(value=value):
+            return isinstance(value, (int, float, complex))
         case ast.Attribute(value=ast.Name(id='np'), attr=name):
-            return name in ('where', 'clip') or not {'d->d', 'dd->d'}.isdisjoint(
-                getattr(getattr(np, name, None), 'types', ()))
-    return False
+            return name in _MATH_FUNCTIONS or isinstance(getattr(np, name, None), float)  # np.pi
+        case ast.Call(func=ast.Name(id=name) | ast.Attribute(value=ast.Name(id='np'), attr=name),
+                      args=args, keywords=[]):
+            inputs = 3 if name in ('where', 'clip') else getattr(getattr(np, name, None), 'nin', 1)
+            return name in _MATH_FUNCTIONS and len(args) == inputs
+    return isinstance(node, _ARITHMETIC)
 
 
-def is_whole_constant(value):
-    return isinstance(value, int) or np.asarray(value).dtype.kind in 'iub'
+def constant_names(constants, *, lists):
+    """Classify constants as whole numbers or as outside numeric arithmetic."""
+    def kind(value):
+        if isinstance(value, int):
+            return 'i'
+        if lists or not isinstance(value, (list, tuple)):
+            with suppress(ValueError):  # a list of unequal lists
+                return np.asarray(value).dtype.kind
+        return 'O'
+
+    kinds = {name: kind(value) for name, value in constants.items()}
+    return (frozenset(name for name in kinds if kinds[name] in 'iub'),
+            frozenset(name for name in kinds if kinds[name] not in 'iubfc'))
 
 
 def wide_rate_constants(constants):
@@ -314,11 +333,10 @@ def wide_rate_constants(constants):
 
 
 class _RatePowers:
-    keep = changed = False
+    """Give whole powers a float base. Names map to what their expressions hold."""
 
-    def __init__(self, names):
-        self.names = set(names)
-        self.integer_names = set()
+    def __init__(self, names, others):
+        self.names, self.floats, self.others = set(names), set(), set(others)
 
     def whole(self, node):
         match node:
@@ -337,66 +355,58 @@ class _RatePowers:
         return all(self.whole(child) for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr))
 
     def visit(self, node):
-        if self.keep and isinstance(node, ast.Name):
-            self.integer_names.add(node.id)
-        before, inside = self.keep, self._needs_whole(node)
-        for place, child in enumerate(ast.iter_child_nodes(node)):
-            # The indexed object inherits the outer context.
-            self.keep = before if place == 0 and isinstance(node, ast.Subscript) else inside
-            self.visit(child)
-        self.keep = before
+        """Track whether a promoted power affects the value beyond any comparison."""
+        self.other |= not _is_arithmetic(node)
+        if isinstance(node, ast.Name):
+            self.other |= node.id in self.others
+            self.changed |= node.id in self.floats
+            return node.id in self.floats
+        reached = False
+        for child in ast.iter_child_nodes(node):
+            reached |= self.visit(child)
         if self._promote(node):
             base = node.left
             node.left = (ast.Constant(float(base.value)) if isinstance(base, ast.Constant)
                          else ast.BinOp(ast.Constant(1.0), ast.Mult(), base))
             self.changed = True
-
-    def _needs_whole(self, node):
-        match node:
-            case ast.Compare():
-                return False
-            case ast.Call():
-                # A keyword, such as dtype, can ask for whole numbers.
-                return self.keep or bool(node.keywords) or not _takes_floats(node.func)
-            case ast.BinOp(left=ast.List() | ast.Tuple()) | ast.BinOp(right=ast.List() | ast.Tuple()):
-                return True  # [1., 2.]*m**2 can repeat the list
-        return (self.keep or not isinstance(node, _FLOAT_NODES)
-                or isinstance(getattr(node, 'op', None), _INTEGER_OPERATORS))
+            return True
+        self.other |= reached and isinstance(getattr(node, 'op', None), _INTEGER_OPERATORS)
+        return reached and not isinstance(node, ast.Compare)
 
     def _promote(self, node):
-        return (not self.keep and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow)
+        return (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow)
                 and self.whole(node) and any(isinstance(part, ast.Name) for part in ast.walk(node)))
 
-
-def normalize_rate_powers(whole_names, functions, rates, dcdt):
-    definitions = functions.keys() | rates.keys()
-    preserved = set()
-    # Follow integer-only uses through definitions until no new name needs its powers preserved.
-    while True:
-        powers = _RatePowers(whole_names)
-        result = _normalize_rate_powers(powers, preserved, functions, rates, dcdt)
-        used = powers.integer_names & definitions
-        if used <= preserved:
-            return result
-        preserved.update(used)
-
-
-def _normalize_rate_powers(powers, preserved, functions, rates, dcdt):
-    def normalize(text, name=None):
+    def normalize(self, text, name=None):
         tree = ast.parse(str(text).strip(), mode='eval')
-        powers.changed, powers.keep = False, name in preserved
-        powers.visit(tree)
+        self.changed = self.other = False
+        reached = self.visit(tree)
+        if self.changed and self.other:
+            raise _NeedsWholePowers
         if name is not None:
-            if powers.whole(tree.body):
-                powers.names.add(name)
-            else:
-                powers.names.discard(name)
-        return ast.unparse(tree.body) if powers.changed else text
+            for names, belongs in ((self.names, self.whole(tree.body)),
+                                   (self.floats, reached), (self.others, self.other)):
+                if belongs:
+                    names.add(name)
+                else:
+                    names.discard(name)
+        return ast.unparse(tree.body) if self.changed else text
 
-    ordered = {name: normalize(text, name) for name, text in desolver._ordered_functions(functions)}
-    return ({name: ordered[name] for name in functions},
-            {name: normalize(text, name) for name, text in rates.items()},
-            {name: normalize(text) for name, text in dcdt.items()})
+
+class _NeedsWholePowers(Exception):
+    """A changed power meets a form that can need whole numbers."""
+
+
+def normalize_rate_powers(whole_names, functions, rates, dcdt, others=()):
+    """Give whole powers a float base, or change nothing if one of them can need whole numbers."""
+    powers = _RatePowers(whole_names, others)
+    try:
+        ordered = {name: powers.normalize(text, name) for name, text in desolver._ordered_functions(functions)}
+        return ({name: ordered[name] for name in functions},
+                {name: powers.normalize(text, name) for name, text in rates.items()},
+                {name: powers.normalize(text) for name, text in dcdt.items()})
+    except _NeedsWholePowers:
+        return functions, rates, dcdt
 
 
 def check_expressions(values, functions, rates, dcdt, method, constants):

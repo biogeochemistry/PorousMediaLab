@@ -515,8 +515,7 @@ def test_whole_power_through_function_in_bitwise_rate(method, function, rate, ex
     ({'f': 'g + 1', 'g': 'n**2'}, {'R': 'q[f]*A'}, 'R', {'n': 1}, 3.),
     ({'f': '2**n'}, {'R': 'f'}, 'q[R]*A', {'n': 1}, 3.),
     ({'f': '2**n'}, {'R': 'q[f]*A + f - 2'}, 'R', {'n': 1}, 3.),
-    ({}, {'R': '(10**E)[i]'}, 'R', {'E': np.array([-1, -2]), 'i': 0}, .1),
-    ({'f': '10**E'}, {'R': 'f[i]'}, 'R', {'E': np.array([-1, -2]), 'i': 0}, .1),
+    ({}, {'R': '(10**E)[i]'}, 'R', {'E': np.array([1, 2]), 'i': 0}, 10.),
     ({'f': 'n**2'}, {'R': 'q[f]*f[j]'}, 'R', {'n': np.array([1, 2]), 'j': 1}, [4., 20.]),
     ({'f': 'n**2'}, {'R': 'q[f[j]]'}, 'R', {'n': np.array([1, 2]), 'j': 1}, 5.),
     ({}, {'R': 'np.take(q, (n**2)[j], mode="clip")'}, 'R', {'n': np.array([1, 2]), 'j': 1}, 5.),
@@ -525,19 +524,22 @@ def test_whole_power_through_function_in_bitwise_rate(method, function, rate, ex
     ({}, {'R': 'np.bitwise_and(n**2, 3)'}, 'R', {'n': np.array([1, 2])}, [1., 0.]),
     ({}, {'R': 'np.sum([q[i] for i in range(m**2)])'}, 'R', {'m': 2}, 4.),
     ({}, {'R': 'np.minimum(10**E, .05)'}, 'R', {'E': np.array([-1, -2])}, [.05, .01]),
-    ({}, {'R': 'np.take(q, n**2) * 10**E'}, 'R',
+    ({}, {'R': 'np.take(q, n**2) * 10.0**E'}, 'R',
      {'n': np.array([1, 2]), 'E': np.array([-1, -2])}, [.1, .05]),
     ({'f': 'n**2', 'g': 'f', 'h': 'g'}, {'R': '(np.take # Use the table.\n(q, h))'}, 'R',
      {'n': np.array([1, 2])}, [1., 5.]),
     ({'f': '10.0**E', 'g': 'f'}, {'R': 'g.take(j, mode="clip")'}, 'R',
      {'E': np.array([-1, -2]), 'j': 1}, .01),
-    ({'f': 'n**2'}, {'R': 'f.astype(np.int64, casting="safe") * .25'}, 'R',
-     {'n': np.array([1, 2])}, [.25, 1.]),
-    ({}, {'R': 'np.minimum(n**2, 3, dtype=np.int64) * .25'}, 'R',
-     {'n': np.array([1, 2])}, [.25, .75]),
+    ({'f': 'n**2'}, {'R': 'f.astype(np.int64, casting="safe") * .25'}, 'R', {'n': np.array([1, 2])}, [.25, 1.]),
+    ({}, {'R': 'np.minimum(n**2, 3, dtype=np.int64) * .25'}, 'R', {'n': np.array([1, 2])}, [.25, .75]),
     ({}, {'R': 'np.sum([q[k] for k in (m**2, m)])'}, 'R', {'m': 2}, 8.),
     ({}, {'R': '([.5]*m**0 + [1.5]*m**0) * q[1:3]'}, 'R', {'m': 2}, [.5, 4.5]),
     ({}, {'R': '(m**2).bit_length()'}, 'R', {'m': 2}, 3.),
+    ({}, {'R': 'np.minimum(n**2, 3, np.empty_like(n)) * .25'}, 'R', {'n': np.array([1, 2])}, [.25, .75]),
+    ({}, {'R': 'np.abs([.5, 1.5][:] * m**0)'}, 'R', {'m': 2}, [.5, 1.5]),
+    ({}, {'R': '4 + np.arctan2(-n**2, -1)'}, 'R', {'n': np.array([0, 1])}, [4 + np.pi, 4 - .75*np.pi]),
+    ({'f': '[.5, 1.5]'}, {'R': 'np.abs(f * m**0)'}, 'R', {'m': 2}, [.5, 1.5]),
+    ({}, {'R': 'np.abs(values * m**0)'}, 'R', {'m': 2, 'values': [.5, 1.5]}, [.5, 1.5]),
 ])
 def test_whole_power_through_reaction_name_in_index(method, functions, rates, derivative,
                                                     constants, expected):
@@ -557,8 +559,15 @@ def test_whole_power_through_reaction_name_in_index(method, functions, rates, de
         np.testing.assert_allclose(model.estimated_rates['R'][:, -1], expected, atol=1e-12)
 
 
+def test_one_power_that_can_need_whole_numbers_keeps_all_powers():
+    from porousmedialab.expressions import normalize_rate_powers
+
+    groups = {'f': '10**E'}, {'R': 'q[n**2]', 'S': 'f'}, {'X': '10**E'}
+    assert normalize_rate_powers({'E', 'n'}, *groups) == groups
+
+
 def test_whole_power_with_list_constant():
     model = _batch('rk4', rate='k*10**exponent', dcdt='R')
-    model.constants['exponent'] = [-1]
+    model.constants.update(exponent=[-1], unused=[[1.], [1., 2.]])
     model.solve(verbose=False)
     np.testing.assert_allclose(model.A.concentration[0, -1], 1.1, atol=1e-10)
