@@ -519,6 +519,14 @@ def test_whole_power_through_function_in_bitwise_rate(method, function, rate, ex
     ({'f': '10**E'}, {'R': 'f[i]'}, 'R', {'E': np.array([-1, -2]), 'i': 0}, .1),
     ({'f': 'n**2'}, {'R': 'q[f]*f[j]'}, 'R', {'n': np.array([1, 2]), 'j': 1}, [4., 20.]),
     ({'f': 'n**2'}, {'R': 'q[f[j]]'}, 'R', {'n': np.array([1, 2]), 'j': 1}, 5.),
+    ({}, {'R': 'np.take(q, (n**2)[j], mode="clip")'}, 'R', {'n': np.array([1, 2]), 'j': 1}, 5.),
+    ({'f': 'n**2'}, {'R': 'np.take(q, f)'}, 'R', {'n': np.array([1, 2])}, [1., 5.]),
+    ({}, {'R': 'np.take(q, np.maximum(n**2, 2))'}, 'R', {'n': np.array([1, 2])}, [3., 5.]),
+    ({}, {'R': 'np.bitwise_and(n**2, 3)'}, 'R', {'n': np.array([1, 2])}, [1., 0.]),
+    ({}, {'R': 'np.sum([q[i] for i in range(m**2)])'}, 'R', {'m': 2}, 4.),
+    ({}, {'R': 'np.minimum(10**E, .05)'}, 'R', {'E': np.array([-1, -2])}, [.05, .01]),
+    ({}, {'R': 'np.take(q, n**2) * 10**E'}, 'R',
+     {'n': np.array([1, 2]), 'E': np.array([-1, -2])}, [.1, .05]),
 ])
 def test_whole_power_through_reaction_name_in_index(method, functions, rates, derivative,
                                                     constants, expected):
@@ -526,13 +534,16 @@ def test_whole_power_through_reaction_name_in_index(method, functions, rates, de
     model.add_species('P', 0.)
     del model.constants['k']
     model.constants.update(constants)
-    if 'E' not in constants:
+    if 'q' in rates['R'] or 'q' in derivative:
         model.constants['q'] = np.array([0., 1., 3., 0., 5.])
     model.functions.update(functions)
     model.rates.update(rates)
     model.dcdt['P'] = derivative
     model.solve(verbose=False)
     np.testing.assert_allclose(model.P.concentration[:, -1], expected, atol=1e-10)
+    if derivative == 'R':
+        model.reconstruct_rates()
+        np.testing.assert_allclose(model.estimated_rates['R'][:, -1], expected, atol=1e-12)
 
 
 def test_whole_power_with_list_constant():
