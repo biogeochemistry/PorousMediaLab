@@ -258,16 +258,22 @@ def test_t4_substeps_above_int64_use_numpy(native):
         'ros3', 'numpy', 'backend_incompatible')
 
 
-@pytest.mark.parametrize('expression', [
-    '(A > 0) + (A < 2)',
-    'where((A > 0)**2 * 100 * 2 < 0, 1.0, 0.0)',
-])
-def test_t4_compiled_expression_fallback_preserves_predicate_semantics(native, expression):
-    model = _batch(expression)
+def test_t4_compiled_expression_fallback_preserves_predicate_semantics(native):
+    model = _batch('(A > 0) + (A < 2)')
     with pytest.warns(desolver.ReactionBackendWarning, match=r"cannot lower dcdt\['A'\]"):
         report = model.step(.01)
     assert report.reaction_solver_stats.last_backend_fallback == "unsupported_compiled_expression at dcdt['A']"
     assert_allclose(model.state['A'], 1.01, rtol=0, atol=1e-14)
+
+
+def test_t4_predicate_power_matches_float_without_fallback(native):
+    model = _batch('where((A > 0)**2 * 100 * 2 < 0, 1.0, 0.0)')
+    reference = _batch('where((1.0 * (A > 0))**2 * 100 * 2 < 0, 1.0, 0.0)',
+                       backend_name='numpy')
+    _assert_engine(model.step(.01).reaction_solver_stats)
+    reference.step(.01)
+    _assert_bytes(model.state, reference.state)
+    assert_allclose(model.state['A'], 1.0, rtol=0, atol=1e-14)
 
 
 def test_t4_compile_failure_is_cached_per_mode(native, monkeypatch, tmp_path):
