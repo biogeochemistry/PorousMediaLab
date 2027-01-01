@@ -14,7 +14,7 @@ import pytest
 
 from benchmarks.benchmark_batched_reactions import build_case
 from porousmedialab import Batch, Column, NumericalInstabilityError, Recorder
-from porousmedialab import _implicit_ph, _ros3_numba, reaction_backend, reaction_ir, reaction_lowering, rosenbrock
+from porousmedialab import _implicit_ph, _ros3_numba, _switches, reaction_backend, reaction_ir, reaction_lowering, rosenbrock
 from tests.test_reaction_lowering import _kernel_scope, model_program, workload
 from tests.test_relu_kink import _s1_batch
 
@@ -1358,8 +1358,8 @@ def test_l4_late_starts_in_some_cells(backend):
 def test_l4_rejected_cell_does_not_evaluate_its_trial_clamp(monkeypatch):
     # The first full trial of the cell with k = 2 makes the exponent negative.
     k, probed = np.array([0.0, 2.0]), []
-    original = reaction_ir.ReactionProgram.rhs_clamps
-    monkeypatch.setattr(reaction_ir.ReactionProgram, 'rhs_clamps',
+    original = _switches.Ramps.rhs_clamps
+    monkeypatch.setattr(_switches.Ramps, 'rhs_clamps',
                         lambda self, y, *args: (probed.append(y[0].min()), original(self, y, *args))[1])
     model = _batch('numpy', {'X': 1.0}, {'R': '(X - 2) * 10**where(X < 0.12, -1, 0)'},
                    {'X': '-k * X - R'}, {'k': k}, N=2, tend=1.0, dt=1.0)

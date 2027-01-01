@@ -5,6 +5,17 @@ All notable changes to PorousMediaLab will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.37.6] - 2027-01-01
+
+### Fixed
+- `batched_stiff` (operator split) now solves a call in which a concentration stays at the threshold of a switch, for example `O` at `Oc` with the uptake `where(O > Oc, V, 0)` and a supply below `V`. Before, such a run stopped with `attempt_limit`, or it ended with wrong amounts and no message. If the first pass over a call fails in a cell and has passed one threshold at least three times, ROS3 repeats the call for this cell with a mix of the rates of both sides. A cell that 4.37.5 solves in its first pass keeps its result, bit for bit. Rare cases can still end with wrong amounts and no message: see "Solutions that stay on a switch" in the guide on species and reactions.
+
+### Changed
+- A cell can now take up to 16 times `ode_max_substeps` attempts in one call of `step()` with a ROS3 backend, instead of 12, and six instead of four if no species has the policy `'clip'`. `splitting='strang'` doubles these numbers. `reaction_solver_stats.max_node_attempts` can reach ten times the limit, instead of eight. The largest numbers occur only in runs that stop.
+- At the end of a call, a concentration that stays at a threshold is now usually directly beside it, on the side where the solution is for the shorter time. So `estimated_rates` of such a switch is the rate of this side, and not the mean rate. Use `mass_balance()` for the turnover.
+- `reaction_solver_stats.node_repeated` also counts the repeats with the mixed rates of a switch, and each return of such a repeat to the start of its call.
+- With `reaction_backend='compiled'`, NumPy repeats the call for a cell whose first pass fails in a model with switches. Such a call takes longer than the repeats of 4.37.5: eight test models took 8.7 s instead of 0.14 s. Calls that succeed in the first pass, and models without switches, keep their speed.
+
 ## [4.37.5] - 2027-01-01
 
 ### Fixed

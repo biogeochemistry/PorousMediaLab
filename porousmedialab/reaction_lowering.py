@@ -60,6 +60,7 @@ class Lowering:
     crossings: bool = False
     curved: bool = False
     own_rates: str = ''
+    switches: bool = False
 
     def params(self, constants, size):
         """Pack all nodes' live values and guard flags in species-major order."""
@@ -677,7 +678,7 @@ def lower(program, species=None, *, include_rates=False):
     stage_plan = _sparse_topology(len(rhs), entries)
     return Lowering(key, source, frontier, hoist, names, nodes, float_required, bool_required, stage_plan,
                     bool(crossings), bool(crossings and graph.curved),
-                    _own_rates_source(graph, emitter) if include_rates else '')
+                    _own_rates_source(graph, emitter) if include_rates else '', bool(graph.switches))
 
 
 def _ph_params(graph):

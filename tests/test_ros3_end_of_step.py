@@ -144,6 +144,8 @@ def test_e6_the_next_step_uses_the_rates_at_the_end():
 
 
 def test_e7_a_node_that_does_not_end_goes_back(monkeypatch):
+    # With a ramp, this model needs 29 attempts and does not go back.
+    monkeypatch.setattr(rosenbrock, '_RAMPS', False)
     value, stats = _solve(_batch(*_hold()))
     _without_the_tests(monkeypatch)
     without, before = _solve(_batch(*_hold()))
@@ -333,6 +335,10 @@ def test_e15_both_backends_take_the_same_steps(monkeypatch, model, factors):
     monkeypatch.setattr(reaction_backend, '_STAGE_LU', factors)
     (expected, reference), (value, stats) = (_solve(_model(model, backend)) for backend in ('numpy', 'compiled'))
     np.testing.assert_allclose(value, expected, rtol=1e-8, atol=1e-12)
+    if model in FAIL:  # the compiled first pass does not count the thresholds that it passes: one strict pass more
+        assert stats.node_repeated == reference.node_repeated + 1
+        monkeypatch.setattr(rosenbrock, '_RAMPS', False)  # without this pass, the steps are the same
+        reference, stats = (_solve(_model(model, backend))[1] for backend in ('numpy', 'compiled'))
     np.testing.assert_array_equal(_counts(stats), _counts(reference))
 
 

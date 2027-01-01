@@ -2,10 +2,12 @@
 
 from contextlib import suppress
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import numpy as np
 from scipy.linalg.lapack import dgetrf, dgetrs
 
+from porousmedialab import _switches
 from porousmedialab.desolver import ODESolverError
 
 
@@ -43,6 +45,10 @@ _END_TRACE = 1e-3  # atol
 _END_TANGENT = 1e-200
 _END_GROWTH = 1.0 + 1e-9  # time constants. The retry of a longer step lands on 1, up to round-off
 _END_TRIES = 200  # attempts of a node after the first rejection by the end test or the growth rule
+_RAMP_TRIES = 3  # times as many after the start of a ramp
+_SHORT = 1e-9  # of a call: so short a last step on a ramp may end at a state without rates
+_RAMP_LIMIT = 200  # rejections of one kind in one call for a node with a ramp. A swinging solution needs more than 24
+_RAMPS = True  # private: tests only
 # (h f0 + h J0 (trial - y)) from the stages, because h J k = k / gamma - (its right side) / gamma
 _P1 = 1.0 / _GAMMA - _M2 * _C21 - _M3 * _C31
 _P2 = _M2 / _GAMMA - _M3 * _C32
@@ -111,6 +117,16 @@ class _Work:
     node_repeated: int = 0
     repeated: dict[int, str] = field(default_factory=dict)
     clip_pass_rejected: bool = False
+
+
+class FirstPass(NamedTuple):
+    """The first pass of the nodes that failed in it, if the compiled solver has made it."""
+
+    nodes: np.ndarray
+    errors: dict  # node -> (reason, error)
+    tests: np.ndarray  # as Order.tests
+    tries: np.ndarray
+    refused: np.ndarray  # of all nodes: the floor refused a step
 
 
 def _factor_blocks(matrix, work):
@@ -287,16 +303,16 @@ class _Integration:
         self.supply_tries = np.zeros(size, dtype=int)  # attempts before the node started over
         self.ahead = np.zeros(size, dtype=bool)  # rates and slopes at the end of the step are known
         self.initial = np.asarray(Y, dtype=np.float64)
+        self.ramps = None
+        self.errors = {}  # node -> (reason, error) of its last failure without ramps
         self.repeat_lower = repeat_lower
         if repeat_lower is not None:
             self.positivity_rejected = np.zeros(size, dtype=bool)
             self.prior_tries = np.zeros(size, dtype=int)
 
-    def _restart(self, nodes, exhausted):
+    def _restart(self, nodes):
         self.work.node_repeated += nodes.size
-        self.work.repeated.update(
-            (int(node), 'attempt_limit' if limit else 'step_underflow')
-            for node, limit in zip(nodes, exhausted))
+        self.work.repeated.update((int(node), self.errors[node][0]) for node in nodes)
         self.prior_tries[nodes] = self.tries[nodes]
         self._rewind(nodes)
         self.end_tries[nodes] = 0
@@ -309,6 +325,16 @@ class _Integration:
         self.fresh[nodes] = True  # Recompute the RHS, Jacobian and crossing data.
         self.crossing_rejects[:, nodes] = 0
         self.curvature_rejects[nodes] = 0
+        if self.ramps is not None:
+            self.ramps.count[:, nodes] = self.ramps.turns[:, nodes] = 0
+
+    def _again(self, nodes):
+        """Go back to the start of the pass. The tests that were off stay off."""
+        self.work.node_repeated += nodes.size
+        curvature = np.minimum(self.curvature_rejects[nodes], 0)
+        supply = np.where(self.crossing_rejects[2, nodes] > _CROSSING_LIMIT, _CROSSING_LIMIT + 1, 0)
+        self._rewind(nodes)
+        self.curvature_rejects[nodes], self.crossing_rejects[2, nodes] = curvature, supply
 
     def _start_over(self, failed):
         # Smaller steps after a large curvature or a lost supply can make a node fail. It repeats the call without
@@ -330,9 +356,82 @@ class _Integration:
         self.crossing_rejects[2, failed[no_supply]] = _CROSSING_LIMIT + 1
         return again
 
-    def _fail(self, reason, node, step):
+    def _repeat_plain(self, failed):
+        """Repeat the call without a test, or without the 'clip' floor. Return the nodes that have no such pass left."""
+        rest = failed[~np.isin(failed, self._start_over(failed))]
+        if self.repeat_lower is None or not rest.size:
+            return rest
+        restart = self._has_floor(rest) & [self.errors[node][0] != 'nonfinite_base_rhs' for node in rest]
+        if restart.any():
+            self._restart(rest[restart])
+        return rest[~restart]
+
+    def _has_floor(self, nodes):
+        """True where the floor refused a step and the node still has it."""
+        return (self.positivity_rejected[nodes] & (self.prior_tries[nodes] == 0) if self.repeat_lower is not None
+                else np.zeros(len(nodes), dtype=bool))
+
+    def _repeat_ramped(self, nodes, at):
+        """Repeat the call with ramps and with all tests."""
+        order = self.ramps.order
+        order.at[nodes] = at
+        self.work.node_repeated += nodes.size
+        self.supply_tries[nodes] += self.tries[nodes]
+        self._rewind(nodes)
+        self.end_tries[nodes] = 0
+
+    def _go_on(self, first):
+        """Go on after this first pass. The other nodes are done. The pass with ramps starts also in a node that has
+        not passed one threshold several times: up to there it is the first pass again.
+        """
+        others = np.ones(len(self.t), dtype=bool)
+        others[first.nodes] = False
+        self.t[others] = self.dt
+        self.errors.update(first.errors)
+        self.tries[first.nodes] = first.tries
+        self.ramps.order.tests[:, first.nodes] = first.tests
+        if self.repeat_lower is not None:
+            self.positivity_rejected |= first.refused
+        self._repeat_ramped(first.nodes, _switches.STRICT)
+
+    def _next_pass(self, failed, errors=None):
+        """Start the next pass of each node that cannot go on, see _switches.Order, or raise the error of one of them.
+
+        errors holds (reason, error) of these nodes. A node that fails with ramps has those of its last pass without.
+        """
+        if self.ramps is None:
+            self.errors.update(errors)
+            rest = self._repeat_plain(failed)
+        else:
+            rest = self._in_order(failed, errors)
+        if rest.size:
+            raise self.errors[rest[0]][1]
+
+    def _in_order(self, failed, errors):
+        """Start the next passes of a model with switches. Return the nodes that have none."""
+        order = self.ramps.order
+        at, order.doubt[failed] = order.at[failed], False
+        plain, strict, last = failed[~order.ramps(failed)], failed[at == _switches.STRICT], failed[at == _switches.LAST]
+        self.errors.update((node, errors[node]) for node in plain)
+        order.passed[plain] |= self.ramps.several(plain)
+        new = failed[(at == _switches.FIRST) & order.passed[failed]]
+        order.tests[:, new] = self.end_tries[new], self.curvature_rejects[new], self.crossing_rejects[2, new]
+        self._repeat_ramped(new, _switches.STRICT)
+        # The other repeats go on where the first pass has ended.
+        self.end_tries[strict], self.curvature_rejects[strict], self.crossing_rejects[2, strict] = order.tests[:, strict]
+        self.ramps.stop(strict)
+        plain = np.setdiff1d(failed, [*new, *last])
+        order.at[plain] = _switches.PLAIN
+        rest = self._repeat_plain(plain)
+        # The caller repeats some failed calls in another way. Only the others end the run.
+        singular = np.array([isinstance(self.errors[node][1], SingularTangent) for node in rest], dtype=bool)
+        ends = order.passed[rest] & ~singular & ~self._has_floor(rest)
+        self._repeat_ramped(rest[ends], _switches.LAST)
+        return np.union1d(last, rest[~ends])
+
+    def _error(self, reason, node, step):
         hint = '. Increase ode_max_substeps to allow more attempts.' if reason == 'attempt_limit' else ''
-        raise ODESolverError(
+        return ODESolverError(
             f'batched_stiff: {reason} at node {node}, t={self.t[node]:.17g}, '
             f'h={step:.17g}, dt={self.dt:.17g}{hint}')
 
@@ -341,30 +440,29 @@ class _Integration:
         step = np.minimum(self.h[nodes], self.dt - t)
         exhausted = self.tries[nodes] >= max_attempts
         ends = self.end_tries[nodes]
-        exhausted |= (ends > 0) & (self.tries[nodes] >= ends + self.end_budget)
+        budget = self.end_budget
+        if self.ramps is not None and self.ramps.active:
+            step = np.minimum(step, self.ramps.longest(nodes))
+            budget = np.where(self.ramps.any[nodes], _RAMP_TRIES * budget, budget)
+        late = (ends > 0) & (self.tries[nodes] >= ends + budget)
+        off = late & self._ramped(nodes)  # a ramp may not have started yet
+        if off.any():
+            off &= self.ramps.order.passed[nodes]
+        self.end_tries[nodes[off]] = -1
+        exhausted |= late & ~off
         blocked = (t + step == t) | (step <= 0)
-        if not (exhausted | blocked).any():
-            return step
-        if self._start_over(nodes[exhausted | blocked]).size:
-            return self._steps(nodes, max_attempts)
-        if self.repeat_lower is not None:
-            restart = ((exhausted | blocked) & self.positivity_rejected[nodes]
-                       & (self.prior_tries[nodes] == 0))
-            if restart.any():
-                self._restart(nodes[restart], exhausted[restart])
-                step[restart] = self.dt
-                exhausted[restart] = False
-                blocked[restart] = False
         failed = np.flatnonzero(exhausted | blocked)
-        if failed.size:
-            k = failed[0]
-            self._fail('attempt_limit' if exhausted[k] else 'step_underflow', nodes[k], step[k])
-        return step
+        if not failed.size:
+            return step
+        reasons = ['attempt_limit' if exhausted[k] else 'step_underflow' for k in failed]
+        self._next_pass(nodes[failed], {
+            nodes[k]: (reason, self._error(reason, nodes[k], step[k])) for k, reason in zip(failed, reasons)})
+        return self._steps(nodes, max_attempts)
 
     def _check_initial(self):
         invalid = np.flatnonzero(~np.isfinite(self.Y).all(axis=0))
         if invalid.size:
-            self._fail('nonfinite_initial_state', invalid[0], self.dt)
+            raise self._error('nonfinite_initial_state', invalid[0], self.dt)
 
     def _refresh(self, program, constants, nodes):
         fresh = nodes[self.fresh[nodes]]
@@ -385,20 +483,19 @@ class _Integration:
         failed = np.flatnonzero(bad_f | ~finite_j.all(axis=(1, 2)))
         self.f[:, fresh], self.J[fresh] = f, J
         self.fresh[fresh] = False
+        if self.ramps is not None:
+            self.ramps.look(fresh)
         if not failed.size:
             return False
-        again = self._start_over(fresh[failed])
-        failed = failed[~np.isin(fresh[failed], again)]
-        if failed.size:
-            k = failed[0]
-            node = fresh[k]
-            if bad_f[k]:
-                self._fail('nonfinite_base_rhs', node, min(self.h[node], self.dt - self.t[node]))
-            row, column = np.argwhere(~finite_j[k])[0]
-            raise SingularTangent(node, row, column)
-        if again.size:
-            self._refresh(program, constants, again)
-        return again.size > 0
+        errors = {}
+        for k in failed:
+            node, reason = fresh[k], 'nonfinite_base_rhs'
+            errors[node] = reason, (
+                self._error(reason, node, min(self.h[node], self.dt - self.t[node])) if bad_f[k] else
+                SingularTangent(node, *np.argwhere(~finite_j[k])[0]))
+        self._next_pass(fresh[failed], errors)
+        self._refresh(program, constants, fresh[failed])
+        return True
 
     def _advance(self, nodes, step, trial, factor, accept, positivity=None):
         self.tries[nodes] += 1
@@ -416,7 +513,8 @@ class _Integration:
 
     def _retry_crossing(self, kind, k, node, h, shrink, factor, accept, unresolved):
         t = self.t[node]
-        if self.crossing_rejects[kind, node] < _CROSSING_LIMIT and t + h * shrink > t:
+        limit = _RAMP_LIMIT if kind == 3 and self.ramps is not None and self.ramps.any[node] else _CROSSING_LIMIT
+        if self.crossing_rejects[kind, node] < limit and t + h * shrink > t:
             self.crossing_rejects[kind, node] += 1
             accept[k], factor[k] = False, shrink
             if kind > 2 and self.end_tries[node] == 0:
@@ -641,7 +739,8 @@ class _Integration:
             shrink = min(_END_FACTOR, 1.0 / np.max(growth[:, k], where=long[:, k], initial=1.0))
             self._retry_crossing(4, k, nodes[k], step[k], shrink, factor, accept, unresolved)
 
-    def _control_end(self, program, constants, nodes, step, y, trial, linear, scale, factor, accept, unresolved):
+    def _control_end(self, program, constants, nodes, step, y, trial, linear, scale, factor, accept, unresolved,
+                     middle=None):
         """Reject steps whose rates at the end are not those that the slopes of the start predict.
 
         ROS3 reads no rate after 0.44 of the step, so the error estimate does not see what changes later. The rates and
@@ -651,23 +750,44 @@ class _Integration:
             return
         checked = accept & (self.end_tries[nodes] >= 0)
         more = accept & (step < (self.dt - self.t[nodes]) * (1 - 1e-12))
-        # The next steps need the rates and slopes at these ends. Most of the cost is per call, so the last steps of
-        # other nodes join in. If no node goes on, the rates are enough.
-        go = np.flatnonzero(more | checked) if more.any() else np.zeros(0, dtype=int)
-        self._count(go.size, np.count_nonzero(more))  # a last step needs the rates alone
+        # The next steps need the rates and slopes at these ends, and so does the look at a ramp. Most of the cost is
+        # per call, so the last steps of other nodes join in. If no node goes on, the rates are enough.
+        ends = more if self.ramps is None else more | accept & self.ramps.any[nodes]
+        go = np.flatnonzero(ends | checked) if ends.any() else np.zeros(0, dtype=int)
+        self._count(go.size, np.count_nonzero(ends))  # another last step needs the rates alone
         f1, data = self._ends(program, constants, nodes, trial, checked, go)
         miss = step * f1 - linear
         limit = _END_LIMIT * scale
         far = checked & (np.abs(miss) > limit).any(axis=0)
+        seen = self._ramps_at_ends(far, go, nodes, step, more, miss, factor, accept, unresolved)
         if far.any() and (picks := np.flatnonzero(far & np.isfinite(miss).all(axis=0))).size:
-            last = np.count_nonzero(~more[picks])
+            last = np.count_nonzero(~ends[picks])
             self._count(last, last)
             J1 = (data[1][np.searchsorted(go, picks)] if go.size else
                   self._look(program, constants, nodes[picks], trial[:, picks])[1])
             self._judge_end(program, constants, nodes, step, y, trial, miss, linear, limit, picks, J1, f1, factor,
                             accept, unresolved)
         if go.size:
-            self._keep_ends(nodes[go], data, (accept & more)[go])
+            keep = (accept & more)[go]
+            self._keep_ends(nodes[go], data, keep)
+            if seen is not None:
+                self.ramps.ends(nodes[go], middle[:, go], seen, accept[go], keep)
+
+    def _ramps_at_ends(self, far, go, nodes, step, more, miss, factor, accept, unresolved):
+        """Return the ramps at the ends of the steps. Shorten a step that is far off because the solution leaves a ramp:
+        the mean of the slopes at both ends says nothing about it. Shorten also a step to a state without rates: a place
+        beside a threshold is not reached there.
+        """
+        if self.ramps is None or not go.size:
+            return None
+        seen = self.ramps.seen
+        lost = accept & self.ramps.any[nodes] & ~np.isfinite(miss).all(axis=0)
+        lost &= more | (step > _SHORT * self.dt)
+        accept[lost], factor[lost] = False, _END_FACTOR
+        for k in np.flatnonzero(far & self.ramps.leaves(seen[1], go, nodes)):
+            self._retry_crossing(3, k, nodes[k], step[k], _END_FACTOR, factor, accept, unresolved)
+            far[k] = False
+        return seen
 
     def _ends(self, program, constants, nodes, trial, checked, go):
         """Return the rates at the ends of the steps, and all data of the cells in go."""
@@ -701,6 +821,16 @@ class _Integration:
         self.work.rhs_calls += 1
         self.work.jac_calls += 1
         return (program.rhs_jac if self.crossings is None else program.rhs_jac_crossings)(states, constants, nodes)
+
+    def _try_late_starts(self, program, constants, rtol, atol, *late):
+        try:
+            self._control_late_starts(program, constants, rtol, atol, *late)
+        except ValueError:
+            # NumPy cannot evaluate the rates at the trial of some cell. Check the cells one by one and
+            # leave that cell out: a probe must not stop a run. A later evaluation raises if it gets there.
+            for k in range(len(late[0])):
+                with suppress(ValueError):
+                    self._control_late_starts(program, constants, rtol, atol, *(a[..., k:k + 1] for a in late))
 
     def _judge_end(self, program, constants, nodes, step, y, trial, miss, linear, limit, picks, J1, f1, factor,
                    accept, unresolved):
@@ -740,7 +870,7 @@ class _Integration:
             else:
                 self._retry_crossing(3, picks[k], node[k], h[k], _END_FACTOR, factor, accept, unresolved)
 
-    def run(self, program, constants, rtol, atol, max_attempts, lower, marks):
+    def run(self, program, constants, rtol, atol, max_attempts, lower, marks, first=None):
         self._check_initial()
         self.signless, self.moved, self.sinks = np.asarray(marks, dtype=bool)[..., None]
         # The number of steps of a method of third order grows like this if rtol gets smaller.
@@ -751,6 +881,9 @@ class _Integration:
             species, size = self.Y.shape
             self.crossings = (np.empty((rates, size)), np.empty((rates, species, size)),
                               np.empty((species, rates, size)))
+        program = self._with_ramps(program, rtol, atol)
+        if first is not None:
+            self._go_on(first)
         while (nodes := np.flatnonzero(self.t < self.dt)).size:
             step = self._steps(nodes, max_attempts)
             if self._refresh(program, constants, nodes):  # a node has started over
@@ -760,13 +893,12 @@ class _Integration:
             trial, error, valid, k1, factors, hq2, linear = _ros3_step(
                 program, constants, nodes, y, f, self.J[nodes], step,
                 self.eye, self.work)
-            floors = lower
-            if self.work.repeated:
-                floors = np.where(self.prior_tries[nodes] != 0, self.repeat_lower[:, None], lower[:, None])
+            middle = None if self.ramps is None else self.ramps.stage(nodes, step)
+            floors = self._floors(nodes, lower)
             factor, accept, positivity = _factor_and_accept(
                 y, trial, error, valid, rtol, atol, floors, f)
             if self.repeat_lower is not None:
-                self.positivity_rejected[nodes] |= positivity
+                self.positivity_rejected[nodes] |= positivity & ~self._ramped(nodes)
             scale = self._control_curvature(nodes, y, trial, k1, factors, hq2, rtol, atol, factor, accept)
             unresolved, hidden = np.zeros((2, len(nodes)), dtype=bool)
             if rates:
@@ -774,22 +906,56 @@ class _Integration:
                 self._control_curved(program, constants, rtol, atol, floors, nodes, step, y, trial, k1, linear, scale,
                                      factor, accept, hidden, max_attempts)
                 # Test late starts at the end that the step keeps, also if a curved argument is unresolved.
-                late = nodes, step, y, trial, k1, factor, accept, unresolved
-                try:
-                    self._control_late_starts(program, constants, rtol, atol, *late)
-                except ValueError:
-                    # NumPy cannot evaluate the rates at the trial of some cell. Check the cells one by one and
-                    # leave that cell out: a probe must not stop a run. A later evaluation raises if it gets there.
-                    for k in range(len(nodes)):
-                        with suppress(ValueError):
-                            self._control_late_starts(program, constants, rtol, atol, *(a[..., k:k + 1] for a in late))
+                self._try_late_starts(program, constants, rtol, atol, nodes, step, y, trial, k1, factor, accept,
+                                      unresolved)
             self._control_lost_supply(program, constants, nodes, step, y, trial, k1, hq2, rtol, atol, factor, accept,
                                       unresolved)
             self._control_growth(nodes, step, y, trial, f, atol, factor, accept, unresolved)
             self.ahead[nodes] = False
-            self._control_end(program, constants, nodes, step, y, trial, linear, scale, factor, accept, unresolved)
+            self._control_end(program, constants, nodes, step, y, trial, linear, scale, factor, accept, unresolved,
+                              middle)
             self.work.node_crossing_unresolved += int(np.count_nonzero((unresolved | hidden) & accept))
             self._advance(nodes, step, trial, factor, accept, positivity)
+            if self.ramps is not None:
+                self._start_ramps(constants)
+        if self.ramps is not None:
+            self.ramps.settle(self.Y, constants)
+
+    def _floors(self, nodes, lower):
+        if not self.work.repeated:
+            return lower
+        return np.where(self.prior_tries[nodes] != 0, self.repeat_lower[:, None], lower[:, None])
+
+    def _ramped(self, nodes):
+        """True where a repeat without ramps must not know of this pass."""
+        return np.zeros(len(nodes), dtype=bool) if self.ramps is None else self.ramps.order.ramps(nodes)
+
+    def _with_ramps(self, program, rtol, atol):
+        """Return the program with ramps if the model has switches."""
+        if _RAMPS and getattr(program, 'switch_kernels', None) is not None:
+            self.ramps = program = _switches.Ramps(program, self.Y, self.dt, rtol, atol, self.signless, self.work)
+        return program
+
+    def _start_ramps(self, constants):
+        """Read the rates again where a ramp has changed, and start those that are due."""
+        ramps = self.ramps
+        self.fresh[ramps.changed], self.ahead[ramps.changed] = True, False
+        if ramps.due:
+            self._go_with(*ramps.start(constants, self.Y, self.t, self.initial))
+        ramps.changed = ramps.changed[:0]
+        if (doubt := np.flatnonzero(ramps.order.doubt)).size:
+            self._next_pass(doubt)
+
+    def _go_with(self, new, back):
+        """Go on with the new ramps, or from the start of the call."""
+        if back.size:
+            tries = self.tries[back]
+            self._again(back)
+            self.tries[back] = tries  # these repeats have no attempts of their own
+        self.fresh[new], self.ahead[new] = True, False
+        self.crossing_rejects[3, new] = 0
+        # A new ramp needs the end test, also where it was off before.
+        self.end_tries[new] = np.where(self.end_tries[new] > 0, self.tries[new], 0)
 
 
 def reaction_marks(program, signless, moved=False):
@@ -805,7 +971,7 @@ def _marks_of_floor(program, lower):
 
 
 def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=None, lower=None,
-              repeat_lower=None, marks=None):
+              repeat_lower=None, marks=None, first=None):
     """Advance species-major states, returning the raw endpoint and work counts.
 
     ``lower`` is the per-species positivity floor (``-inf`` = unguarded), or
@@ -814,6 +980,7 @@ def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=No
     ``atol`` is a scalar or one value per species row of ``Y0``.
     ``marks`` are those of ``reaction_marks``. None means: the species with a floor may not
     become negative, and transport moves none.
+    ``first`` is the ``FirstPass`` of the compiled solver: then only its nodes are solved, and the others keep ``Y0``.
     """
     if np.array_equal(lower, repeat_lower):
         repeat_lower = None
@@ -831,7 +998,7 @@ def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=No
     try:
         with np.errstate(all='ignore'):
             if workspace.Y.size:
-                workspace.run(program, constants, rtol, atol, max_attempts, lower, marks)
+                workspace.run(program, constants, rtol, atol, max_attempts, lower, marks, first)
     finally:
         if workspace.repeat_lower is not None:
             workspace.work.clip_pass_rejected = bool(workspace.positivity_rejected.any())

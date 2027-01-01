@@ -1055,6 +1055,21 @@ _CURVED_EDITS = (
 )
 
 
+_START_OVER = (
+    '            if _start_over(y, first, retries):\n'
+    '                counters[8] += 1\n'
+    '                t, h, spent, tries, fresh = 0.0, dt, spent + tries, 0, True\n'
+    '                continue\n')
+_STOP = '            failure[5], failure[6], failure[7] = retries[_END_START], retries[_CURVATURE], retries[2]\n'
+
+
+def switch_driver(source):
+    """Stop a node where its first pass fails: NumPy repeats the call for it, with ramps."""
+    if source.count(_START_OVER) != 1:
+        raise RuntimeError('ROS3 switch driver expected one start over')
+    return source.replace(_START_OVER, _STOP)
+
+
 def crossing_driver(curved=False):
     """Add crossing control to the existing driver after the acceptance tests."""
     source = SOURCE

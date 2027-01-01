@@ -60,7 +60,7 @@ All-zero contribution terms are omitted; the change line and residual line are a
 
 ### Reaction pathways (`plot.pathways`)
 
-For history `Column` runs, each reaction rate is integrated with its carrier volume fraction weight `w_r` from `_monolithic.build_rate_weights` times `control_volumes` (dict-API rates without `per` use bulk weight 1.0), matching the monolithic `rate_amounts` ledger. Call `column.reconstruct_rates()` before `plot.pathways(column)` after adaptive solvers (`'scipy'`, `'scipy_sequential'`, `'batched_stiff'`).
+For history `Column` runs, each reaction rate is integrated with its carrier volume fraction weight `w_r` from `_monolithic.build_rate_weights` times `control_volumes` (dict-API rates without `per` use bulk weight 1.0), matching the monolithic `rate_amounts` ledger. Call `column.reconstruct_rates()` before `plot.pathways(column)` after adaptive solvers (`'scipy'`, `'scipy_sequential'`, `'batched_stiff'`). After `reconstruct_rates()`, this integral is wrong for a reaction that stays on a switch: see `estimated_rates` in {doc}`export`.
 
 ### Calibration fits (`plot.fit` and `Calibrator.plot_final_results`)
 

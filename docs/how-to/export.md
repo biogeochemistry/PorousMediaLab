@@ -23,7 +23,7 @@ conc_batch = batch.O2.concentration[0]
 | --- | --- | --- |
 | `model.time`, `column.x` | Public result | Stored times `(T,)` and node depths `(N,)`. |
 | `species[name].concentration`, `diagnostics[name].concentration` | Public result | Stored concentrations, shape `(N, T)`. Column `0` holds initial conditions. |
-| `estimated_rates[name]` | Public result | Reaction rates, shape `(N, T)`. After `reconstruct_rates()`, column `i` evaluates the rate at `time[i]`. Adaptive solvers store zeros until reconstruction. |
+| `estimated_rates[name]` | Public result | Reaction rates, shape `(N, T)`. After `reconstruct_rates()`, column `i` evaluates the rate at `time[i]`. Adaptive solvers store zeros until reconstruction. If a solution stays on a switch such as `where(O > Oc, V, 0)`, the stored rate is not the rate at which the reaction runs. At the end of a call the solver usually puts the concentration directly beside the threshold, on the side where the solution is for the shorter time (see [solvers](../science/solvers.md)). The stored rate is that of this side: `V` if the switch is on for less than half of the time, else 0. For the turnover, use `mass_balance()['P'].reaction` of a product `P` that only this reaction makes. |
 | `species[name].rates` | Public result | After `reconstruct_rates()`, shape `(N, T - 1)` holding forward differences divided by `dt` for all processes together, labelled by interval start. |
 | `init_conc`, `theta`, `D`, `w`, `bc_*`, `phase`, `allow_negative`, `negative_policy`, `int_transport` | Setup input | Model configuration stored per species. |
 | `AL`, `AR`, `AL_lu`, `B`, `alpha`, `_`-prefixed keys, `profiles`, `dynamic_functions` | Internal | Solver state that may change between releases. |
