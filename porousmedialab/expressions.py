@@ -298,9 +298,13 @@ _ARITHMETIC = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.IfExp, as
                ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.expr_context)
 
 
-def _is_arithmetic(node):
+def _is_arithmetic(node, defined):
     """Numbers, names, operators and mathematical functions without an output array or a dtype."""
     match node:
+        case ast.Is() | ast.IsNot():
+            return False
+        case ast.Call(func=ast.Name(id=name)) if name in defined:  # for example clip = np.minimum
+            return False
         case ast.Constant(value=value):
             return isinstance(value, (int, float, complex))
         case ast.Attribute(value=ast.Name(id='np'), attr=name):
@@ -335,8 +339,8 @@ def wide_rate_constants(constants):
 class _RatePowers:
     """Give whole powers a float base. Names map to what their expressions hold."""
 
-    def __init__(self, names, others):
-        self.names, self.floats, self.others = set(names), set(), set(others)
+    def __init__(self, names, others, defined):
+        self.names, self.floats, self.others, self.defined = set(names), set(), set(others), defined
 
     def whole(self, node):
         match node:
@@ -356,7 +360,7 @@ class _RatePowers:
 
     def visit(self, node):
         """Track whether a promoted power affects the value beyond any comparison."""
-        self.other |= not _is_arithmetic(node)
+        self.other |= not _is_arithmetic(node, self.defined)
         if isinstance(node, ast.Name):
             self.other |= node.id in self.others
             self.changed |= node.id in self.floats
@@ -399,7 +403,7 @@ class _NeedsWholePowers(Exception):
 
 def normalize_rate_powers(whole_names, functions, rates, dcdt, others=()):
     """Give whole powers a float base, or change nothing if one of them can need whole numbers."""
-    powers = _RatePowers(whole_names, others)
+    powers = _RatePowers(whole_names, others, functions.keys() | rates.keys())
     try:
         ordered = {name: powers.normalize(text, name) for name, text in desolver._ordered_functions(functions)}
         return ({name: ordered[name] for name in functions},
