@@ -2684,7 +2684,8 @@ class Column(ColumnPlottingMixin, Lab):
         limit = _monolithic_checks.step_limit(prog, consts, tr.names, t0, width, self.max_step, self.dynamic_functions)
         out, given_up, failed, crossing_limit, capped = self._monolithic_solve(
             limit, advance, passes, levels, level, check_result)
-        self._commit_monolithic_result(tr, res, out, policies, commit_floor, commit_res_floor, ntols, rate_names)
+        self._commit_monolithic_result(
+            tr, res, out, policies, commit_floor, commit_res_floor, ntols, rate_names, (prog, consts))
         if given_up is not None:
             self._warn_monolithic_repeat(given_up, 'limit')
         if out.stats.unresolved_cycles:
@@ -2764,7 +2765,7 @@ class Column(ColumnPlottingMixin, Lab):
             raise self._negative_error('monolithic', 1, *worst, entries)
         return neg_events
 
-    def _monolithic_apply_policies(self, tr, raw, policies, floor, ntols, res, commit_res_floor):
+    def _monolithic_apply_policies(self, tr, raw, policies, floor, ntols, res, commit_res_floor, chemistry):
         neg_events = self._check_monolithic_raise_policies(
             tr, raw, policies, floor, ntols, res, commit_res_floor)
         res_set = set(map(int, res.res_idx))
@@ -2788,11 +2789,30 @@ class Column(ColumnPlottingMixin, Lab):
             clip_names.append(name)
             clip_raw.append(raw_row)
             clip_flags.append(policy == 'clip')
-        if clip_names:
-            self._tally_clamps(
-                clip_names, np.asarray(clip_raw, dtype=np.float64),
-                0.0, np.asarray(clip_flags, dtype=bool))
-        return committed, step_clamps, neg_events
+        worst = self._tally_monolithic_clamps(
+            tr, clip_names, clip_raw, clip_flags, committed, chemistry)
+        return committed, step_clamps, neg_events, worst
+
+    def _tally_monolithic_clamps(self, tr, names, raw, clip, committed, chemistry):
+        if not names:
+            return None
+
+        def filter_run_out(active, fall, tol):
+            rows = np.flatnonzero(np.arange(tr.S_tot) != tr.ph_row)[active]
+            fall[tr.pinned[rows]] = 0.0
+            mobile = tr.is_transported[rows]
+            if (fall[mobile] > tol[mobile]).any():
+                program, constants = chemistry
+                taken = 0.0
+                if program is not None:
+                    # Transport can cause part of the fall. Count only what the end sink can take.
+                    rates = program.rhs(committed, constants, np.arange(tr.N))[rows[mobile]]
+                    taken = np.where(np.isfinite(rates) & (rates < 0), -rates * self.dt, 0.0)
+                fall[mobile] = np.minimum(fall[mobile], taken)
+
+        return self._tally_clamps(
+            names, np.asarray(raw, dtype=np.float64), 0.0, np.asarray(clip, dtype=bool),
+            find_worst=not self._clip_run_out_warned, filter_run_out=filter_run_out)
 
     def _record_monolithic_ledger(self, ledger, tr, res, out, committed, raw, rate_names, step_stats):
         idx_by_name = {name: i for i, name in enumerate(tr.names)}
@@ -2812,10 +2832,10 @@ class Column(ColumnPlottingMixin, Lab):
                 for k, name in enumerate(res.names)
             }
 
-    def _commit_monolithic_result(self, tr, res, out, policies, floor, commit_res_floor, ntols, rate_names):
+    def _commit_monolithic_result(self, tr, res, out, policies, floor, commit_res_floor, ntols, rate_names, chemistry):
         raw = out.Y_end
-        committed, step_clamps, neg_events = self._monolithic_apply_policies(
-            tr, raw, policies, floor, ntols, res, commit_res_floor)
+        committed, step_clamps, neg_events, worst = self._monolithic_apply_policies(
+            tr, raw, policies, floor, ntols, res, commit_res_floor, chemistry)
         step_stats = replace(out.stats, clamp_count=step_clamps, negative_policy_events=neg_events)
         self._monolithic_solver_stats = step_stats
         for idx, name in enumerate(tr.names):
@@ -2834,6 +2854,7 @@ class Column(ColumnPlottingMixin, Lab):
         if self._step_ledger is not None:
             self._record_monolithic_ledger(
                 self._step_ledger, tr, res, out, committed, raw, rate_names, step_stats)
+        self._warn_clip_run_out_if_needed(1, worst)
 
     def pre_run_methods(self):
         self._assert_setup()

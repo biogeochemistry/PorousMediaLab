@@ -49,6 +49,8 @@ _BATCHED_FUNCTION_KEYS = (
 _ODE_FUNCTION_KEYS = _LEGACY_ODE_FUNCTION_KEYS + _BATCHED_FUNCTION_KEYS
 _ACID_BASE_CONSTANT_KEYS = frozenset(('pKa', 'pKw', 'conc_to_molar'))
 _NEGATIVE_POLICIES = ('clip', 'raise', 'allow')
+# LSODA can leave a smooth depletion tens of solver tolerances below zero.
+_ADAPTIVE_RUN_OUT_TOLERANCES = 30
 
 
 def _reaction_warning_stacklevel():
@@ -454,6 +456,7 @@ class Lab:
     _negative_policy = 'clip'
     _negative_tol = None
     _clamp_tally = None
+    _clip_run_out_warned = False
     _acid_base_pKw = 14.0
     _conc_to_molar = 1.0
     _water_diagnostic_names = (None, None)
@@ -805,6 +808,7 @@ class Lab:
         original_rates = self.estimated_rates.copy()
         fingerprint = self.__dict__.get('_stream_fingerprint')
         changed = self._constants_changed_in_run
+        run_out_warned = self._clip_run_out_warned
         try:
             yield saved
         except BaseException:
@@ -817,6 +821,8 @@ class Lab:
             self.acid_base_system = original_system
             self._stream_fingerprint = fingerprint
             self._constants_changed_in_run = changed
+            if self.ode_method not in ('rk4', 'butcher5'):
+                self._clip_run_out_warned = run_out_warned
             self._write_stream_snapshot(saved)
             for name, values in saved.profiles.items():
                 original_profiles[name][:] = values
@@ -3203,7 +3209,7 @@ class Lab:
         raw = np.asarray([C_new[name] for name in names])
         worst = self._commit_negative_policy(
             i, names, raw, floor=0.0, policies=policies,
-            find_worst=not self.__dict__.get('_clip_run_out_warned', False))
+            find_worst=not self._clip_run_out_warned)
         if self._step_ledger is not None:
             lower = np.array([0.0 if policies[name] == 'clip' else -np.inf for name in names])
             self._record_stream_reaction(names, raw, np.maximum(raw, lower[:, None]))
@@ -3224,8 +3230,7 @@ class Lab:
             self.species[element]['rates'][:, i] = rates_per_elem[
                 element] / self.dt
             self._refresh_transport_after_reaction(element, i)
-        if worst is not None:
-            self._warn_explicit_run_out(i, *worst)
+        self._warn_clip_run_out_if_needed(i, worst)
 
     def _integrate_cells(self, dydt, initial):
         """Solve a reaction step of all cells, once more with BDF if LSODA fails or stalls."""
@@ -3306,13 +3311,16 @@ class Lab:
 
         raw = result
         result = self._clip_reaction_concentrations(species_names, raw)
-        self._commit_negative_policy(i, species_names, raw)
+        worst = self._commit_negative_policy(
+            i, species_names, raw, find_worst=not self._clip_run_out_warned)
         if self._step_ledger is not None:
             self._record_stream_reaction(species_names, raw, result)
         for idx, element in enumerate(species_names):
             self.species[element]['concentration'][:, i] = result[idx]
             self.profiles[element] = self.species[element]['concentration'][:, i]
             self._refresh_transport_after_reaction(element, i)
+
+        self._warn_clip_run_out_if_needed(i, worst)
 
     def reactions_integrate_vectorized(self, i):
         """Integrates ODE of reactions using vectorized solver.
@@ -3341,7 +3349,8 @@ class Lab:
         # (N, S) result viewed as (S, N) for the per-species clip and storage.
         raw = result_flat.reshape(self.N, -1).T
         result = self._clip_reaction_concentrations(species_names, raw)
-        self._commit_negative_policy(i, species_names, raw)
+        worst = self._commit_negative_policy(
+            i, species_names, raw, find_worst=not self._clip_run_out_warned)
         if self._step_ledger is not None:
             self._record_stream_reaction(species_names, raw, result)
 
@@ -3350,6 +3359,8 @@ class Lab:
             self.species[name]['concentration'][:, i] = result[idx, :]
             self.profiles[name] = result[idx, :]
             self._refresh_transport_after_reaction(name, i)
+
+        self._warn_clip_run_out_if_needed(i, worst)
 
     def _batched_fallback(self, initial, key, classification, work, program=None):
         reason, location, message = classification
@@ -3418,19 +3429,36 @@ class Lab:
             RuntimeWarning, stacklevel=_reaction_warning_stacklevel())
         self._clip_repeat_warned = True
 
-    def _warn_explicit_run_out(self, i, name, node, fall):
-        if self.__dict__.get('_clip_run_out_warned', False):
+    def _warn_clip_run_out_if_needed(self, i, worst):
+        if worst is not None:
+            self._warn_clip_run_out(i, *worst)
+
+    def _warn_clip_run_out(self, i, name, node, fall):
+        if self._clip_run_out_warned:
             return
         _, time = self._negative_cursor(i)
         grid = getattr(self, 'x', None)
         where = (f'node {node} (x = {grid[node]:.6g}, t = {time:.6g})'
                  if grid is not None else f'cell {node} (t = {time:.6g})')
+        method = 'monolithic' if getattr(self, 'coupling', None) == 'monolithic' else self.ode_method
+        if method in ('rk4', 'butcher5'):
+            details = (
+                f"The reactions took {fall:.6g} too much, and clipping to zero added this amount, "
+                "so the products can be too large. A smaller dt may not help. "
+                f"Use ode_method='batched_stiff'. mass_balance()[{name!r}].clamp gives the "
+                "amount added during the run.")
+        else:
+            details = (
+                f"The reactions took about {fall:.6g} too much, "
+                "and the clip added at least this amount, "
+                f"so the products can be too large. Check that every rate that consumes {name!r} "
+                f"falls smoothly to zero with {name!r}, for example k*{name}/(K + {name}). "
+                "If they all do, use a smaller rtol and atol.")
+            if not self.streaming or self._step_ledger is not None:
+                details += f" mass_balance()[{name!r}].clamp gives the clipping correction of the run."
         warnings.warn(
-            f"{name!r} ran out in a reaction step of {self.ode_method!r} at {where}. "
-            f"The reactions took {fall:.6g} too much, and clipping to zero added this amount, "
-            "so the products can be too large. A smaller dt may not help. "
-            f"Use ode_method='batched_stiff'. mass_balance()[{name!r}].clamp gives the "
-            "amount added during the run. This warning appears once per model.",
+            f"{name!r} ran out in a reaction step of {method!r} at {where}. "
+            f"{details} This warning appears once per model.",
             desolver.ReactionStepWarning, stacklevel=_reaction_warning_stacklevel())
         self._clip_run_out_warned = True
 
@@ -3534,10 +3562,12 @@ class Lab:
             ph_row = names.index('pH')
             result[ph_row] = raw[ph_row]
             physical = np.arange(len(names)) != ph_row
-            self._commit_negative_policy(i, names[:ph_row] + names[ph_row + 1:], raw[physical],
-                                         policies=policies)
+            worst = self._commit_negative_policy(
+                i, names[:ph_row] + names[ph_row + 1:], raw[physical],
+                policies=policies, find_worst=not self._clip_run_out_warned)
         else:
-            self._commit_negative_policy(i, names, raw, policies=policies)
+            worst = self._commit_negative_policy(
+                i, names, raw, policies=policies, find_worst=not self._clip_run_out_warned)
         self._record_reaction_stats(work, route, reason, raw, result)
         if self._step_ledger is not None:
             self._step_ledger.reaction(names, initial, raw, result)
@@ -3547,6 +3577,7 @@ class Lab:
             self._refresh_transport_after_reaction(name, i)
         if repeat is not None:
             self._warn_clip_repeat(*repeat)
+        self._warn_clip_run_out_if_needed(i, worst)
 
     def _record_stream_reaction(self, names, raw, result):
         initial = np.asarray([self.profiles[name] for name in names])
@@ -3604,7 +3635,7 @@ class Lab:
             floor = self._stored_floors(names, policies)
         return self._tally_clamps(names, raw, floor, clip, find_worst=find_worst)
 
-    def _tally_clamps(self, names, raw, floor, clip, *, find_worst=False):
+    def _tally_clamps(self, names, raw, floor, clip, *, find_worst=False, filter_run_out=None):
         if raw.size == 0:
             return None
         negative = (raw < 0) & clip[:, None]
@@ -3615,7 +3646,8 @@ class Lab:
         worst = None
         if counts.any():
             worst = self._tally_negative_clamps(
-                names, raw, floor, negative, counts, tally, find_worst=find_worst)
+                names, raw, floor, negative, counts, tally, find_worst=find_worst,
+                filter_run_out=filter_run_out)
         if np.ndim(floor):
             limit = desolver.CONCENTRATION_CLIP_MAX
             lifts = (raw >= 0) & (raw < floor) & (floor == desolver.CONCENTRATION_CLIP_MIN)
@@ -3625,7 +3657,7 @@ class Lab:
         return worst
 
     def _tally_negative_clamps(self, names, raw, floor, negative, counts, tally, *,
-                               find_worst=False):
+                               find_worst=False, filter_run_out=None):
         active = np.flatnonzero(counts)
         refs = []
         for idx in active:
@@ -3634,25 +3666,37 @@ class Lab:
             refs.append(self.profiles[name])
         values = raw[active]
         atol = np.array([self._atol_of(names[idx]) for idx in active])
-        tolerance = self._negative_tolerance(values, np.asarray(refs), atol)
+        refs = np.asarray(refs)
+        tolerance = self._negative_tolerance(values, refs, atol)
         beyond = values < -np.asarray(tolerance)[..., None]
         added = int(np.count_nonzero(beyond, axis=1).sum())
         tally.beyond_tolerance += added
         tally.max_correction = max(tally.max_correction,
                                    float(np.max(floor - raw, where=negative, initial=0)))
-        if not (find_worst and added):
+        if not find_worst:
             return None
-        tol = np.asarray(tolerance, dtype=float)[..., None]
-        fall = np.minimum(np.asarray(refs), 0) - values  # transport may leave a negative start
+        return self._find_clip_run_out(
+            names, active, values, refs, atol, tolerance, added, filter_run_out)
+
+    @np.errstate(all='ignore')  # A floating-point trap in this check must not stop a step.
+    def _find_clip_run_out(self, names, active, values, refs, atol, tolerance, added, filter_run_out):
+        explicit = self.ode_method in ('rk4', 'butcher5')
+        if explicit and not added:
+            return None
+        if explicit:
+            tol = np.asarray(tolerance, dtype=float)[..., None]
+        else:
+            tol = _ADAPTIVE_RUN_OUT_TOLERANCES * (atol[:, None] + self.rtol * np.abs(refs))
+        fall = np.minimum(refs, 0) - values  # transport may leave a negative start
+        if filter_run_out is not None:
+            filter_run_out(active, fall, tol)
         beyond = fall > tol
         if not beyond.any():
             return None
-        # An explicit tolerance is shared by all species, so division cannot
-        # improve their ranking and can overflow for a tiny tolerance.
+        # A fixed-step override is shared by all species and may be zero.
         score = fall
-        if self._negative_tol is None and np.all(tol > 0):
-            with np.errstate(divide='ignore', invalid='ignore'):
-                score = fall / tol
+        if not explicit or self._negative_tol is None and np.all(tol > 0):
+            score = fall / tol
         score = np.where(beyond, score, -np.inf)
         row, node = np.unravel_index(int(np.argmax(score)), score.shape)
         return names[active[row]], int(node), float(fall[row, node])

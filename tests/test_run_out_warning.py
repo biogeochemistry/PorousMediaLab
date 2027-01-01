@@ -1,4 +1,4 @@
-"""Run-out warning tests for fixed-step explicit solvers (rk4, butcher5)."""
+"""Run-out warnings for fixed-step and adaptive reaction solvers."""
 
 import warnings
 
@@ -9,10 +9,13 @@ import pytest
 from porousmedialab import (
     Batch,
     Column,
+    Fixed,
     NegativeConcentrationError,
+    NoFlux,
     ReactionStepWarning,
     TransportStabilityWarning,
     desolver,
+    reaction_backend,
 )
 from tests.test_streaming_step import assert_bits
 
@@ -223,28 +226,6 @@ def test_no_warning_for_safe_within_tol_and_other_policies(method):
     assert not [w for w in caught if issubclass(w.category, ReactionStepWarning)]
 
 
-@pytest.mark.parametrize('method', ('batched_stiff', 'scipy'))
-def test_no_warning_for_adaptive_solvers(method):
-    # Late run-out model of test 1.
-    model = _late_run_out_batch(method)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        model.solve(verbose=False)
-    assert not [w for w in caught if issubclass(w.category, ReactionStepWarning)]
-
-    # Constant sink that clips beyond tolerance even in adaptive solvers.
-    clipped = Batch(0.1, 0.1, method)
-    clipped.add_species('A', 0.05)
-    clipped.constants['k'] = 1.0
-    clipped.rates['R'] = 'k'
-    clipped.dcdt['A'] = '-R'
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        clipped.solve(verbose=False)
-    assert clipped.clamp_count.beyond_tolerance > 0
-    assert not [w for w in caught if issubclass(w.category, ReactionStepWarning)]
-
-
 @pytest.mark.parametrize('method', EXPLICIT)
 def test_warns_once_per_model_across_steps_and_second_solve(method):
     model = Batch(1.0, 0.1, method, N=3)
@@ -386,3 +367,256 @@ def test_negative_start_with_sub_tolerance_reaction_fall_stays_silent(method):
     assert model.clamp_count.beyond_tolerance == 1
     assert model.clamp_count.max_correction == pytest.approx(1 + 1 / 256)
     assert not caught
+
+
+def _run_out_messages(caught):
+    return [str(w.message) for w in caught
+            if w.category is ReactionStepWarning and 'ran out' in str(w.message)]
+
+
+@pytest.mark.parametrize('method', EXPLICIT)
+def test_fixed_step_warning_check_tolerates_underflow(method):
+    model = Batch(1., 1., method, streaming=True)
+    model.add_species('O', .25)
+    model.add_species('Q', 0., atol=1e10)
+    model.dcdt.update(O='-1.', Q='-1e-300')
+    with warnings.catch_warnings(record=True) as caught, np.errstate(under='raise'):
+        warnings.simplefilter('always')
+        report = model.step(1.)
+    assert report.step_index == model.step_index == 1
+    expected = (
+        f"'O' ran out in a reaction step of {method!r} at cell 0 (t = 1). "
+        "The reactions took 0.75 too much, and clipping to zero added this amount, "
+        "so the products can be too large. A smaller dt may not help. "
+        "Use ode_method='batched_stiff'. mass_balance()['O'].clamp gives the "
+        "amount added during the run. This warning appears once per model."
+    )
+    assert _run_out_messages(caught) == [expected]
+
+
+def _require_backend(backend):
+    if backend == 'compiled' and not reaction_backend.available():
+        pytest.skip('compiled backend unavailable')
+
+
+@pytest.mark.parametrize('method, backend', [
+    ('scipy', 'numpy'), ('scipy_sequential', 'numpy'),
+    ('batched_stiff', 'numpy'), ('batched_stiff', 'compiled'),
+])
+@pytest.mark.parametrize('rate', ['k', 'where(O > 0, k, 0)', 'k*O/(K + O)'])
+def test_adaptive_run_out_and_smooth_depletion(method, backend, rate):
+    _require_backend(backend)
+    model = Batch(5.1, 0.1, method, reaction_backend=backend)
+    model.add_species('O', 1.0)
+    model.add_species('P', 0.0)
+    model.constants.update(k=1.0, K=0.01)
+    model.rates['R'] = rate
+    model.dcdt.update(O='-R', P='R')
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        model.solve(verbose=False)
+    messages = _run_out_messages(caught)
+    if rate == 'k*O/(K + O)':
+        assert not messages
+        assert model.profiles['P'][0] == pytest.approx(1.0, abs=1e-4)
+        return
+    assert len(messages) == 1
+    assert f"'O' ran out in a reaction step of {method!r} at cell 0" in messages[0]
+    assert "falls smoothly to zero with 'O', for example k*O/(K + O)." in messages[0]
+    assert "If they all do, use a smaller rtol and atol." in messages[0]
+    assert "mass_balance()['O'].clamp gives the clipping correction of the run." in messages[0]
+    assert model.profiles['P'][0] > 4.9
+
+
+@pytest.mark.parametrize('method', ['scipy', 'scipy_sequential'])
+def test_adaptive_run_out_check_tolerates_subnormal_start(method):
+    model = Batch(1., 1., method, streaming=True)
+    model.add_species('O', 1e-310)
+    model.dcdt['O'] = '-1e-10'
+    with warnings.catch_warnings(record=True) as caught, np.errstate(under='raise'):
+        warnings.simplefilter('always')
+        report = model.step(1.)
+        assert np.geterr()['under'] == 'raise'
+    assert report.step_index == 1
+    assert model.profiles['O'][0] == 1e-75
+    assert report.clamp_amounts['O'] == pytest.approx(1e-10, rel=1e-12, abs=0.)
+    assert not _run_out_messages(caught)
+
+
+@pytest.mark.parametrize('splitting', ['lie', 'strang'])
+def test_adaptive_warning_uses_local_node_scale(splitting):
+    model = Column(0.2, 0.1, 1.0, 1.0, streaming=True, splitting=splitting)
+    model.add_species('O', theta=1., init_conc=[100., 1., 0.75], mobile=False)
+    model.dcdt['O'] = '-0.8'
+    with pytest.warns(ReactionStepWarning, match=r"'O'.*node 2 \(x = 0.2, t = 1\)"):
+        model.step(1.0)
+
+
+@pytest.mark.parametrize('negative_tol', [0., 0.02])
+@pytest.mark.parametrize('units, warns', [(20, False), (50, True)])
+def test_adaptive_warning_uses_30_species_tolerances(negative_tol, units, warns):
+    model = Batch(1.0, 1.0, atol=1e-2, rtol=1e-4, negative_tol=negative_tol)
+    model.add_species('O', 0.01, atol=1e-4)
+    model.constants['k'] = 0.01 + units * (1e-4 + 1e-4 * 0.01)
+    model.dcdt['O'] = '-k'
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        model.solve(verbose=False)
+    assert model.clamp_count.beyond_tolerance == (negative_tol == 0)
+    assert bool(_run_out_messages(caught)) == warns
+
+
+@pytest.mark.parametrize('policy', ['clip', 'raise', 'allow'])
+def test_adaptive_warning_ignores_transport_deficit_and_other_policies(policy):
+    if policy == 'clip':
+        model = _transport_undershoot_column('scipy', tr_reaction='none')
+    else:
+        model = Batch(1., 1., negative_policy=policy)
+        model.add_species('O', 0.1)
+        model.dcdt['O'] = '-1.0'
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        if policy == 'raise':
+            with pytest.raises(NegativeConcentrationError):
+                model.solve(verbose=False)
+        else:
+            model.solve(verbose=False)
+    if policy == 'clip':
+        assert model.clamp_count.beyond_tolerance > 0
+    assert not _run_out_messages(caught)
+
+
+def test_adaptive_warning_after_large_prior_stock():
+    model = Batch(2., 1., streaming=True)
+    model.add_species('O', 1e4)
+    model.add_species('P', 0.)
+    model.constants.update(k=1e4, w=0.)
+    model.rates['R'] = 'k'
+    model.dcdt.update(O='-R', P='w * R')
+    model.step(1.)
+    model.set_constants(k=.001, w=1.)
+    with pytest.warns(ReactionStepWarning, match=r"'O'.*cell 0 \(t = 2\)"):
+        model.step(1.)
+    assert model.profiles['P'][0] == pytest.approx(.001)
+
+
+def test_adaptive_warning_as_error_commits_history():
+    model = Batch(1., 1., 'batched_stiff')
+    model.add_species('O', .75)
+    model.add_species('P', 0.)
+    model.dcdt.update(O='-1.0', P='1.0')
+    with pytest.raises(ReactionStepWarning, match="'O' ran out"), warnings.catch_warnings():
+        warnings.simplefilter('error', ReactionStepWarning)
+        model.solve(verbose=False)
+    assert model.species['O']['concentration'][0, 1] == model.profiles['O'][0] == 1e-75
+    assert model.species['P']['concentration'][0, 1] == model.profiles['P'][0] == pytest.approx(1.)
+    assert model.reaction_solver_stats.calls == 1
+    assert model.clamp_count.total == 1
+
+
+def test_adaptive_strang_second_half_warning_rollback(monkeypatch):
+    model = Column(0.2, 0.1, 1., 1., streaming=True, splitting='strang')
+    model.add_species('O', theta=1., init_conc=.75, mobile=False)
+    model.dcdt['O'] = '-1.0'
+    before = model.get_state()
+    with pytest.raises(ReactionStepWarning, match=r"'O' ran out.*took about 0.25"), warnings.catch_warnings():
+        warnings.simplefilter('error', ReactionStepWarning)
+        model.step(1.)
+    assert_bits(model.get_state(), before)
+    assert model.mass_balance().steps == 0
+
+    def fail_commit():
+        raise ValueError('commit failed')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(model, '_commit_stream_transport', fail_commit)
+        with pytest.warns(ReactionStepWarning), pytest.raises(ValueError, match='commit failed'):
+            model.step(1.)
+    assert_bits(model.get_state(), before)
+    with pytest.warns(ReactionStepWarning, match="'O' ran out"):
+        assert model.step(1.).step_index == 1
+
+
+@pytest.mark.parametrize('backend', ['numpy', 'compiled'])
+@pytest.mark.parametrize('mobile', [False, True])
+def test_monolithic_warns_for_a_constant_sink(backend, mobile):
+    _require_backend(backend)
+    model = Column(0.2, 0.1, 1., 1., streaming=True, coupling='monolithic',
+                   ode_method='batched_stiff', reaction_backend=backend)
+    transport = dict(D=.01, top=NoFlux(), bottom=NoFlux()) if mobile else dict(mobile=False)
+    model.add_species('O', theta=1., init_conc=.75, **transport)
+    model.add_species('P', theta=1., init_conc=0., mobile=False)
+    model.dcdt.update(O='-1.0', P='1.0')
+    with pytest.warns(ReactionStepWarning, match="'O' ran out in a reaction step of 'monolithic'"):
+        report = model.step(1.)
+    assert report.clamp_amounts['O'] > 0
+    np.testing.assert_allclose(model.profiles['P'], 1.)
+
+
+def test_monolithic_transport_undershoot_without_net_sink_stays_silent():
+    model = Column(0.2, 0.1, 1., 1., streaming=True, coupling='monolithic', ode_method='batched_stiff')
+    model.add_species('O', theta=1., init_conc=.01, D=.1, top=Fixed(-1.), bottom=NoFlux())
+    model.dcdt['O'] = '0.001'
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        report = model.step(1.)
+    assert report.clamp_amounts['O'] > .01
+    assert not _run_out_messages(caught)
+
+
+@pytest.mark.parametrize('sink', [1e-8, 1.], ids=['tiny sink', 'active sink'])
+def test_monolithic_warning_counts_only_what_the_sink_can_take(sink):
+    dt = .5
+    model = Column(10., .5, dt, dt, w=2., streaming=True, coupling='monolithic',
+                   ode_method='batched_stiff', reaction_backend='numpy')
+    start = np.zeros(model.N)
+    start[8:11] = 1.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        model.add_species('O', theta=1., D=.05, init_conc=start, top=Fixed(0.), bottom=NoFlux())
+        model.constants['k'] = sink
+        model.dcdt['O'] = '-k'
+        report = model.step(dt)
+    assert report.clamp_amounts['O'] > .1
+    messages = _run_out_messages(caught)
+    if sink == 1e-8:
+        assert not messages
+    else:
+        assert len(messages) == 1
+        amount = messages[0].split(' too much', 1)[0].rsplit(' ', 1)[-1]
+        assert float(amount) == sink * dt
+        assert f'The reactions took about {amount} too much' in messages[0]
+
+
+def test_monolithic_warning_reports_a_lower_bound_on_clipping(monkeypatch):
+    dt = .5
+    node = 7
+    model = Column(10., .5, dt, dt, w=2., streaming=True, coupling='monolithic',
+                   ode_method='batched_stiff', reaction_backend='numpy')
+    start = np.zeros(model.N)
+    start[8:11] = 1.
+    sink = np.zeros(model.N)
+    sink[node] = 6.1e-5
+    tally = model._tally_monolithic_clamps
+    corrections = []
+
+    def record_correction(tr, names, raw, clip, committed, chemistry):
+        corrections.append(committed[tr.names.index('O')][node] - raw[names.index('O')][node])
+        return tally(tr, names, raw, clip, committed, chemistry)
+
+    monkeypatch.setattr(model, '_tally_monolithic_clamps', record_correction)
+    model.add_species('O', theta=1., D=.05, init_conc=start, top=Fixed(0.), bottom=NoFlux())
+    model.constants['k'] = sink
+    model.dcdt['O'] = '-k'
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        model.step(dt)
+
+    messages = _run_out_messages(caught)
+    assert len(messages) == 1
+    assert f"'O' ran out in a reaction step of 'monolithic' at node {node} " in messages[0]
+    printed_amount = float(f'{sink[node] * dt:.6g}')
+    assert f'The reactions took about {printed_amount:.6g} too much, ' in messages[0]
+    assert 'the clip added at least this amount' in messages[0]
+    correction, = corrections
+    assert correction > printed_amount

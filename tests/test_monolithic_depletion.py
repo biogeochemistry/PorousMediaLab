@@ -7,7 +7,7 @@ from numpy.testing import assert_array_equal
 import pytest
 
 from porousmedialab import (
-    Column, Fixed, MonolithicSolverError, NegativeConcentrationError, NoFlux, Reservoir, _monolithic,
+    Column, Fixed, MonolithicSolverError, NegativeConcentrationError, NoFlux, ReactionStepWarning, Reservoir, _monolithic,
     _monolithic_checks, reaction_backend,
 )
 
@@ -157,9 +157,11 @@ def test_a_mineral_with_a_source_does_not_chatter(backend, top, src):
 @pytest.mark.parametrize('tolerance', TOLERANCES)
 def test_a_sink_that_becomes_weaker_costs_few_steps(backend, tolerance):
     """An entry below the floor at the start is not checked. Every step would be rejected there."""
-    with warnings.catch_warnings():
+    with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('error')
+        warnings.filterwarnings('always', message="'O2' ran out", category=ReactionStepWarning)
         column = _run(_weak(backend, tolerance=tolerance), 2)
+    assert len(caught) == 1
     assert column.monolithic_solver_stats.attempts <= 80
 
 

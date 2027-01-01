@@ -49,6 +49,8 @@ Two execution backends share identical mathematical definitions:
 
 In operator-split mode, unsupported expressions or non-finite Jacobians emit `ReactionFallbackWarning` (or `ReactionBackendWarning` on backend bypass) and fall back to the configured `scipy_method`. If several nodes of a call fail, the first failure decides how the call ends. So the error of another node, for example `attempt_limit`, can end the call before this fallback. The repeat of a node after a large curvature can change which node fails first. After `attempt_limit`, a larger `ode_max_substeps` can help.
 
+Adaptive reaction solvers [warn about run-out](../how-to/checks-and-mass-balance.md#species-that-run-out-inside-a-step) if one reaction call takes a `'clip'` species more than 30 node tolerances below zero.
+
 ### `'rk4'` and `'butcher5'`
 
 Fixed-step explicit 4th-order Runge-Kutta and 5th-order Butcher integrators evaluated with `numexpr`. Accuracy and stability depend directly on `dt`; `rtol`, `atol`, and `scipy_method` are ignored. Use these solvers only for models in which no species runs out; on the first reaction step in which the reactions take a `'clip'` species below zero by more than its tolerance (counting only the further fall if transport left it negative), the solver emits `ReactionStepWarning` once per model. Otherwise use `'batched_stiff'`.
