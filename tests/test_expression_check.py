@@ -540,6 +540,11 @@ def test_whole_power_through_function_in_bitwise_rate(method, function, rate, ex
     ({}, {'R': '4 + np.arctan2(-n**2, -1)'}, 'R', {'n': np.array([0, 1])}, [4 + np.pi, 4 - .75*np.pi]),
     ({'f': '[.5, 1.5]'}, {'R': 'np.abs(f * m**0)'}, 'R', {'m': 2}, [.5, 1.5]),
     ({}, {'R': 'np.abs(values * m**0)'}, 'R', {'m': 2, 'values': [.5, 1.5]}, [.5, 1.5]),
+    ({'clip': 'np.minimum'}, {'R': 'clip(n**2, 3, out) * .25'}, 'R',
+     {'n': np.array([1, 2]), 'out': np.array([0, 0])}, [.25, .75]),
+    ({}, {'R': '.75 if m**0 is one else .25'}, 'R', {'m': 2, 'one': 1}, .75),
+    ({'f': 'm**0'}, {'R': '.75 if f is not one else .25'}, 'R', {'m': 2, 'one': 1}, .25),
+    ({'f': '10**E > .05'}, {'R': 'q[f + 0]'}, 'R', {'E': np.array([-1, -2])}, [1., 0.]),
 ])
 def test_whole_power_through_reaction_name_in_index(method, functions, rates, derivative,
                                                     constants, expected):
