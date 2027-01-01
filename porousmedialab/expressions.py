@@ -290,7 +290,7 @@ _INTEGER_OPERATORS = (ast.BitAnd, ast.BitOr, ast.BitXor, ast.Invert, ast.LShift,
 _MATH_FUNCTIONS = PORTABLE_FUNCTIONS | _NUMEXPR
 # Preserve whole powers in unlisted contexts, including comprehension clauses.
 _FLOAT_NODES = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.IfExp, ast.List, ast.Tuple,
-                ast.ListComp, ast.GeneratorExp, ast.Starred, ast.keyword)
+                ast.ListComp, ast.GeneratorExp, ast.Starred)
 
 
 def _takes_floats(function):
@@ -341,8 +341,8 @@ class _RatePowers:
             self.integer_names.add(node.id)
         before, inside = self.keep, self._needs_whole(node)
         for place, child in enumerate(ast.iter_child_nodes(node)):
-            # The indexed object and the callable inherit the outer context.
-            self.keep = before if place == 0 and isinstance(node, (ast.Subscript, ast.Call)) else inside
+            # The indexed object inherits the outer context.
+            self.keep = before if place == 0 and isinstance(node, ast.Subscript) else inside
             self.visit(child)
         self.keep = before
         if self._promote(node):
@@ -356,9 +356,8 @@ class _RatePowers:
             case ast.Compare():
                 return False
             case ast.Call():
-                return self.keep or not _takes_floats(node.func)
-            case ast.Attribute():
-                return self.keep or not hasattr(np.float64, node.attr)
+                # A keyword, such as dtype, can ask for whole numbers.
+                return self.keep or bool(node.keywords) or not _takes_floats(node.func)
             case ast.BinOp(left=ast.List() | ast.Tuple()) | ast.BinOp(right=ast.List() | ast.Tuple()):
                 return True  # [1., 2.]*m**2 can repeat the list
         return (self.keep or not isinstance(node, _FLOAT_NODES)
