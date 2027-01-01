@@ -5,6 +5,11 @@ All notable changes to PorousMediaLab will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.37.7] - 2027-01-02
+
+### Fixed
+- Adaptive reaction solvers now warn when a reaction step takes a `'clip'` species more than 30 node tolerances below zero. Clipping can leave excess turnover in the products. The warning appears once per model. For a transported species in the coupled solver, only what the net reaction sink at the clipped end state can take in one step counts. Transport can cause the rest of the fall. Concentrations and solver counters stay the same. With `rk4` and `butcher5`, the check for this warning could stop a step under `np.errstate(under='raise')`. It no longer does.
+
 ## [4.37.6] - 2027-01-01
 
 ### Fixed
