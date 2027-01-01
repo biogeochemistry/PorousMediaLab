@@ -89,7 +89,7 @@ class NumericalStabilityWarning(UserWarning):
 
 
 class ReactionStepWarning(NumericalStabilityWarning):
-    """An explicit reaction step exceeds the stability estimate or takes a 'clip' species below zero beyond tolerance."""
+    """An explicit step exceeds its stability estimate, or a reaction step clips a species that ran out."""
 
 
 class TransportStabilityWarning(NumericalStabilityWarning):

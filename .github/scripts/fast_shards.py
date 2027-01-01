@@ -74,10 +74,10 @@ HEAVY_FILES = (
     {
         ("tests/test_monolithic_depletion.py", 0, 6),
         "tests/test_batched_stiff.py",
-        "tests/test_implicit_ph.py",
         "tests/test_monolithic_solver.py",
     },
     {
+        "tests/test_implicit_ph.py",
         ("tests/test_monolithic_near_zero.py", 1, 3),
         ("tests/test_monolithic_near_zero.py", 2, 3),
     },
