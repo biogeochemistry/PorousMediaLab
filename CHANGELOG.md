@@ -5,10 +5,11 @@ All notable changes to PorousMediaLab will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [4.37.5] - 2027-01-01
 
 ### Fixed
-- Rates, diagnostics and reconstructed rates widen narrow integer arrays before arithmetic. Whole-number powers that use a name evaluate with a floating base, with powers above `2**53` rounded as floats. Powers within bitwise operations and indexing keep integer behavior, except inside comparisons.
+- A power of two whole numbers can have a negative exponent, for example `10 ** -pKa` with `pKa = 7` or `10 ** where(X < 2, -1, 0)`. `'rk4'` and `'butcher5'` gave 0 without a message. For exponents from arrays or `where`, SciPy, `reconstruct_rates()` and the HDF5 export stopped with an error. These powers now have the same value as with floats, with every solver, and `10 ** where(X < 2, 20, 0)` no longer overflows. A power above `2**53` is rounded like a float. Below `&`, `|`, `^`, `~`, `<<`, `>>` and inside an index a power stays a whole number.
+- Arrays of `int8`, `int16`, `int32` and the unsigned types of this size in `constants` no longer wrap around in rates. With `q = 12` (`int8`), `q*q` was -112 with SciPy, `'batched_stiff'` and the monolithic solver.
 
 ## [4.37.4] - 2026-12-31
 

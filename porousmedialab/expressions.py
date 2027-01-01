@@ -288,10 +288,11 @@ def _solver_time_deprecation_message(entry):
 
 
 _INTEGER_CONTEXT = (ast.Subscript, ast.BitAnd, ast.BitOr, ast.BitXor, ast.Invert, ast.LShift, ast.RShift)
+_INTEGER_TEXT = re.compile(r'[][&|^~]|<<|>>')
 
 
 def is_whole_constant(value):
-    return isinstance(value, int) or getattr(value, 'dtype', None) is not None and value.dtype.kind in 'iub'
+    return isinstance(value, int) or np.asarray(value).dtype.kind in 'iub'
 
 
 def wide_rate_constants(constants):
@@ -304,6 +305,7 @@ class _RatePowers(ast.NodeTransformer):
 
     def __init__(self, names):
         self.names = set(names)
+        self.integer_names = set()
 
     def whole(self, node):
         match node:
@@ -322,6 +324,8 @@ class _RatePowers(ast.NodeTransformer):
         return all(self.whole(child) for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr))
 
     def visit(self, node):
+        if self.keep and isinstance(node, ast.Name):
+            self.integer_names.add(node.id)
         if isinstance(node, (ast.Name, ast.Constant, ast.expr_context, ast.operator,
                              ast.unaryop, ast.cmpop, ast.boolop)):
             return node
@@ -356,16 +360,27 @@ def _power_dependencies(functions, rates, dcdt):
 
 
 def normalize_rate_powers(whole_names, functions, rates, dcdt):
-    powers = _RatePowers(whole_names)
     dependencies = _power_dependencies(functions, rates, dcdt)
+    definitions = functions.keys() | rates.keys()
+    preserved = set()
+    # Follow integer-only uses through definitions until no new name needs its powers preserved.
+    while True:
+        powers = _RatePowers(whole_names)
+        result = _normalize_rate_powers(powers, dependencies, preserved, functions, rates, dcdt)
+        used = powers.integer_names & definitions
+        if used <= preserved:
+            return result
+        preserved.update(used)
 
+
+def _normalize_rate_powers(powers, dependencies, preserved, functions, rates, dcdt):
     def normalize(text, name=None):
-        has_power = '**' in str(text)
-        if name not in dependencies and not has_power:
+        visit = '**' in str(text) or name in preserved or _INTEGER_TEXT.search(str(text))
+        if name not in dependencies and not visit:
             return text
         tree = ast.parse(str(text).strip(), mode='eval')
-        powers.changed = False
-        if has_power:
+        powers.changed, powers.keep = False, name in preserved
+        if visit:
             powers.visit(tree)
         if name in dependencies:
             if powers.whole(tree.body):

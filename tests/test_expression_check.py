@@ -491,3 +491,45 @@ def test_whole_power_follows_chained_function_and_rate_types():
     rates = {'R': 'F - 1', 'Q': '10**R'}
     _, prepared_rates, dcdt = normalize_rate_powers(set(), functions, rates, {'X': '10**R'})
     assert prepared_rates['Q'] == dcdt['X'] == '10.0 ** R'
+
+
+@pytest.mark.parametrize('method', ['scipy', 'rk4', 'butcher5', 'batched_stiff'])
+@pytest.mark.parametrize('function, rate, expected', [
+    ('10**E', 'k*A*((f & 3) > 0)', 1.),
+    ('E**2', 'k*A*(1 << f)', 2.),
+    ('10**where(A < 2, -E, 0)', 'k*where((f > 0.05) & (A > 0), 1, 0)', 1.),
+])
+def test_whole_power_through_function_in_bitwise_rate(method, function, rate, expected):
+    model = _batch(method, rate=rate, dcdt='0')
+    model.add_species('P', 0.)
+    model.dcdt['P'] = 'R'
+    model.constants['E'] = 1
+    model.functions['f'] = function
+    model.solve(verbose=False)
+    np.testing.assert_allclose(model.P.concentration[0, -1], expected, atol=1e-10)
+
+
+@pytest.mark.parametrize('method', ['scipy', 'batched_stiff'])
+@pytest.mark.parametrize('functions, rates, derivative', [
+    ({'f': '2**n'}, {'R': 'q[f]*A'}, 'R'),
+    ({'f': 'g + 1', 'g': 'n**2'}, {'R': 'q[f]*A'}, 'R'),
+    ({'f': '2**n'}, {'R': 'f'}, 'q[R]*A'),
+    ({'f': '2**n'}, {'R': 'q[f]*A + f - 2'}, 'R'),
+])
+def test_whole_power_through_reaction_name_in_index(method, functions, rates, derivative):
+    model = _batch(method, dcdt='0')
+    model.add_species('P', 0.)
+    del model.constants['k']
+    model.constants.update(n=1, q=np.array([0., 0., 3.]))
+    model.functions.update(functions)
+    model.rates.update(rates)
+    model.dcdt['P'] = derivative
+    model.solve(verbose=False)
+    np.testing.assert_allclose(model.P.concentration[0, -1], 3., atol=1e-10)
+
+
+def test_whole_power_with_list_constant():
+    model = _batch('rk4', rate='k*10**exponent', dcdt='R')
+    model.constants['exponent'] = [-1]
+    model.solve(verbose=False)
+    np.testing.assert_allclose(model.A.concentration[0, -1], 1.1, atol=1e-10)
