@@ -25,8 +25,6 @@ batch = Batch(tend=40, dt=1, units=dict(time="d", concentration="mmol/L"))
 - `scipy_method` (str): Integrator for `'scipy'` and the `'batched_stiff'` fallback: `'LSODA'` (default), `'BDF'`, `'Radau'`, `'RK45'`, `'RK23'`, or `'DOP853'`. `'scipy_sequential'` supports `'LSODA'` only.
 - `ode_max_substeps` (int): Maximum attempts per node per solver pass, including rejected steps (default `4096`). In operator-split `batched_stiff` runs, `reaction_solver_stats.max_node_attempts` can reach eight times this limit, because a node can repeat the call without the test at the end of a step, without the retries for a large curvature (see [solvers](../science/solvers.md) for both), without the retries for lost supply, and with all of them but without the `'clip'` floor. After a repeat of the whole call, the work statistics count only the replacement pass. The `node_repeated` counter records all ROS3 cell restarts, including in discarded passes, and a whole-call repeat adds one per cell. It can be positive even when SciPy delivers the kept result. If several nodes of a call fail, the first failure decides how the call ends. So a call can stop at this limit in one node although a singular Jacobian in another node would have led to the SciPy fallback. In this case, a larger limit can help.
 - `non_negative_rates` (bool): `True` (default) clamps negative reaction rates to zero; `False` preserves both signs for reversible kinetics.
-
-Rates widen integer arrays narrower than 64 bits before arithmetic. Whole-number powers that use a name evaluate with a floating base. Powers inside indexing or bitwise operations keep integer behavior, except inside comparisons.
 - `negative_policy` (str): `'clip'` (default), `'raise'`, or `'allow'`. See {doc}`checks-and-mass-balance`.
 - `negative_tol` (float or None): Absolute negative threshold in concentration units. `None` uses solver tolerances and species scale.
 - `streaming` (bool): Keep a two-slot rolling window for caller-controlled `step(dt)` calls (default `False`).
@@ -169,6 +167,8 @@ You can combine `add_reaction` with manual `add_rate(name, expression, per=...)`
 - Plain `model.rates[name] = expression` or `add_rate(..., per=None)` stores an unscaled rate.
 - With `F = theta_solid / theta_aqueous`, a pore-water rate written into a solid target scales as `R / F`, a solid rate into a pore-water target scales as `R * F`, and any other differing pair scales as `R * (kappa_rate / kappa_target)`.
 - Converted rates may appear in sums, unary signs, products with non-converted coefficients, or division numerators. Nonlinear uses (`R**2`, `1/R`, `exp(R)`) raise an error when conversion is needed.
+
+Whole numbers in rates: a power of two whole numbers, for example `10 ** -pKa` with `pKa = 7`, is computed with floats. Below `&`, `|`, `^`, `~`, `<<`, `>>` and inside an index it stays a whole number. Whole-number arrays in `constants` are computed with 64 bits.
 
 ## Constants and updating constants between steps
 
