@@ -17,23 +17,27 @@ from time import perf_counter
 HEAVY_FILES = (
     {
         "tests/test_argument_floor.py",
+        "tests/test_repeat_stats.py",
         "tests/test_ros3_end_of_step.py",
+        "tests/test_switch_compiled.py",
     },
     {
         ("tests/test_monolithic_depletion.py", 2, 3),
+        "tests/test_nonuniform_column.py",
     },
     {
         ("tests/test_reaction_backend.py", 0, 2),
+        "tests/test_clamp_spellings.py",
         "tests/test_clip_depletion.py",
         "tests/test_negative_policy.py",
     },
     {
         ("tests/test_reaction_backend.py", 1, 2),
         ("tests/test_ros3_crossing.py", 1, 4),
+        "tests/test_switch_passes.py",
     },
     {
         ("tests/test_ros3_crossing.py", 0, 2),
-        "tests/test_clamp_spellings.py",
         "tests/test_monolithic_api.py",
         "tests/test_streaming_step.py",
     },
@@ -45,11 +49,11 @@ HEAVY_FILES = (
     },
     {
         ("tests/test_monolithic_depletion.py", 1, 3),
+        "tests/test_switch_ramp.py",
     },
     {
         ("tests/test_monolithic_cycles.py", 1, 2),
         "tests/test_monolithic_crossing.py",
-        "tests/test_monolithic_solver.py",
     },
     {
         "tests/test_curved_clamp.py",
@@ -71,6 +75,7 @@ HEAVY_FILES = (
         ("tests/test_monolithic_depletion.py", 0, 6),
         "tests/test_batched_stiff.py",
         "tests/test_implicit_ph.py",
+        "tests/test_monolithic_solver.py",
     },
     {
         ("tests/test_monolithic_near_zero.py", 1, 3),
