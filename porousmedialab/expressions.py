@@ -287,7 +287,7 @@ def _solver_time_deprecation_message(entry):
             "not model time. It is deprecated and will be removed in 5.0. Use TIME for model time.")
 
 
-_INTEGER_CONTEXT = (ast.Subscript, ast.BitAnd, ast.BitOr, ast.BitXor, ast.Invert, ast.LShift, ast.RShift)
+_INTEGER_OPERATORS = (ast.BitAnd, ast.BitOr, ast.BitXor, ast.Invert, ast.LShift, ast.RShift)
 _INTEGER_TEXT = re.compile(r'[][&|^~]|<<|>>')
 
 
@@ -330,11 +330,16 @@ class _RatePowers(ast.NodeTransformer):
                              ast.unaryop, ast.cmpop, ast.boolop)):
             return node
         before = self.keep
-        if isinstance(node, ast.Compare):
-            self.keep = False
-        elif isinstance(node, _INTEGER_CONTEXT) or isinstance(getattr(node, 'op', None), _INTEGER_CONTEXT):
-            self.keep = True
-        self.generic_visit(node)
+        if isinstance(node, ast.Subscript):
+            node.value = self.visit(node.value)
+            self.keep = True  # only the index needs whole numbers, not the array
+            node.slice = self.visit(node.slice)
+        else:
+            if isinstance(node, ast.Compare):
+                self.keep = False
+            elif isinstance(getattr(node, 'op', None), _INTEGER_OPERATORS):
+                self.keep = True
+            self.generic_visit(node)
         if self._promote(node):
             base = node.left
             node.left = (ast.Constant(float(base.value)) if isinstance(base, ast.Constant)

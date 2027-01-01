@@ -510,22 +510,29 @@ def test_whole_power_through_function_in_bitwise_rate(method, function, rate, ex
 
 
 @pytest.mark.parametrize('method', ['scipy', 'batched_stiff'])
-@pytest.mark.parametrize('functions, rates, derivative', [
-    ({'f': '2**n'}, {'R': 'q[f]*A'}, 'R'),
-    ({'f': 'g + 1', 'g': 'n**2'}, {'R': 'q[f]*A'}, 'R'),
-    ({'f': '2**n'}, {'R': 'f'}, 'q[R]*A'),
-    ({'f': '2**n'}, {'R': 'q[f]*A + f - 2'}, 'R'),
+@pytest.mark.parametrize('functions, rates, derivative, constants, expected', [
+    ({'f': '2**n'}, {'R': 'q[f]*A'}, 'R', {'n': 1}, 3.),
+    ({'f': 'g + 1', 'g': 'n**2'}, {'R': 'q[f]*A'}, 'R', {'n': 1}, 3.),
+    ({'f': '2**n'}, {'R': 'f'}, 'q[R]*A', {'n': 1}, 3.),
+    ({'f': '2**n'}, {'R': 'q[f]*A + f - 2'}, 'R', {'n': 1}, 3.),
+    ({}, {'R': '(10**E)[i]'}, 'R', {'E': np.array([-1, -2]), 'i': 0}, .1),
+    ({'f': '10**E'}, {'R': 'f[i]'}, 'R', {'E': np.array([-1, -2]), 'i': 0}, .1),
+    ({'f': 'n**2'}, {'R': 'q[f]*f[j]'}, 'R', {'n': np.array([1, 2]), 'j': 1}, [4., 20.]),
+    ({'f': 'n**2'}, {'R': 'q[f[j]]'}, 'R', {'n': np.array([1, 2]), 'j': 1}, 5.),
 ])
-def test_whole_power_through_reaction_name_in_index(method, functions, rates, derivative):
-    model = _batch(method, dcdt='0')
+def test_whole_power_through_reaction_name_in_index(method, functions, rates, derivative,
+                                                    constants, expected):
+    model = _batch(method, dcdt='0', N=2)
     model.add_species('P', 0.)
     del model.constants['k']
-    model.constants.update(n=1, q=np.array([0., 0., 3.]))
+    model.constants.update(constants)
+    if 'E' not in constants:
+        model.constants['q'] = np.array([0., 1., 3., 0., 5.])
     model.functions.update(functions)
     model.rates.update(rates)
     model.dcdt['P'] = derivative
     model.solve(verbose=False)
-    np.testing.assert_allclose(model.P.concentration[0, -1], 3., atol=1e-10)
+    np.testing.assert_allclose(model.P.concentration[:, -1], expected, atol=1e-10)
 
 
 def test_whole_power_with_list_constant():
