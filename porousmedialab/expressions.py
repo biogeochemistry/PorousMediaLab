@@ -1,7 +1,6 @@
 """Check rate, dcdt and function expressions before a run."""
 
 import ast
-import re
 import difflib
 import types
 from dataclasses import dataclass
@@ -289,9 +288,9 @@ def _solver_time_deprecation_message(entry):
 
 _INTEGER_OPERATORS = (ast.BitAnd, ast.BitOr, ast.BitXor, ast.Invert, ast.LShift, ast.RShift)
 _MATH_FUNCTIONS = PORTABLE_FUNCTIONS | _NUMEXPR
-_INTEGER_TEXT = re.compile(
-    rf"[][&|^~]|<<|>>|\)\s*\(|\.\s*[^\W\d]\w*\s*\(|\b(?!(?:{'|'.join(sorted(_MATH_FUNCTIONS))})\b)[^\W\d]\w*\s*\("
-)
+# Preserve whole powers in unlisted contexts, including comprehension clauses.
+_FLOAT_NODES = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.IfExp, ast.List, ast.Tuple,
+                ast.ListComp, ast.GeneratorExp, ast.Starred, ast.keyword)
 
 
 def _takes_floats(function):
@@ -314,7 +313,7 @@ def wide_rate_constants(constants):
             if isinstance(value, np.ndarray) and value.dtype.kind in 'iu' and value.dtype.itemsize < 8}
 
 
-class _RatePowers(ast.NodeTransformer):
+class _RatePowers:
     keep = changed = False
 
     def __init__(self, names):
@@ -340,71 +339,55 @@ class _RatePowers(ast.NodeTransformer):
     def visit(self, node):
         if self.keep and isinstance(node, ast.Name):
             self.integer_names.add(node.id)
-        if isinstance(node, (ast.Name, ast.Constant, ast.expr_context, ast.operator,
-                             ast.unaryop, ast.cmpop, ast.boolop)):
-            return node
-        before = self.keep
-        if isinstance(node, ast.Subscript):
-            node.value = self.visit(node.value)
-            self.keep = True  # only the index needs whole numbers, not the array
-            node.slice = self.visit(node.slice)
-        else:
-            self.keep = self._needs_whole(node)
-            self.generic_visit(node)
+        before, inside = self.keep, self._needs_whole(node)
+        for place, child in enumerate(ast.iter_child_nodes(node)):
+            # The indexed object and the callable inherit the outer context.
+            self.keep = before if place == 0 and isinstance(node, (ast.Subscript, ast.Call)) else inside
+            self.visit(child)
+        self.keep = before
         if self._promote(node):
             base = node.left
             node.left = (ast.Constant(float(base.value)) if isinstance(base, ast.Constant)
                          else ast.BinOp(ast.Constant(1.0), ast.Mult(), base))
             self.changed = True
-        self.keep = before
-        return node
 
     def _needs_whole(self, node):
-        if isinstance(node, ast.Call):
-            return self.keep or not _takes_floats(node.func)
-        return not isinstance(node, ast.Compare) and (
-            self.keep or isinstance(getattr(node, 'op', None), _INTEGER_OPERATORS))
+        match node:
+            case ast.Compare():
+                return False
+            case ast.Call():
+                return self.keep or not _takes_floats(node.func)
+            case ast.Attribute():
+                return self.keep or not hasattr(np.float64, node.attr)
+            case ast.BinOp(left=ast.List() | ast.Tuple()) | ast.BinOp(right=ast.List() | ast.Tuple()):
+                return True  # [1., 2.]*m**2 can repeat the list
+        return (self.keep or not isinstance(node, _FLOAT_NODES)
+                or isinstance(getattr(node, 'op', None), _INTEGER_OPERATORS))
 
     def _promote(self, node):
         return (not self.keep and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow)
                 and self.whole(node) and any(isinstance(part, ast.Name) for part in ast.walk(node)))
 
 
-def _power_dependencies(functions, rates, dcdt):
-    pending = [str(text) for group in (functions, rates, dcdt)
-               for text in group.values() if '**' in str(text)]
-    definitions, used = {**functions, **rates}, set()
-    for text in pending:
-        for name in set(re.findall(r'[^\W\d]\w*', text)) & definitions.keys() - used:
-            used.add(name)
-            pending.append(str(definitions[name]))
-    return used
-
-
 def normalize_rate_powers(whole_names, functions, rates, dcdt):
-    dependencies = _power_dependencies(functions, rates, dcdt)
     definitions = functions.keys() | rates.keys()
     preserved = set()
     # Follow integer-only uses through definitions until no new name needs its powers preserved.
     while True:
         powers = _RatePowers(whole_names)
-        result = _normalize_rate_powers(powers, dependencies, preserved, functions, rates, dcdt)
+        result = _normalize_rate_powers(powers, preserved, functions, rates, dcdt)
         used = powers.integer_names & definitions
         if used <= preserved:
             return result
         preserved.update(used)
 
 
-def _normalize_rate_powers(powers, dependencies, preserved, functions, rates, dcdt):
+def _normalize_rate_powers(powers, preserved, functions, rates, dcdt):
     def normalize(text, name=None):
-        visit = '**' in str(text) or name in preserved or _INTEGER_TEXT.search(str(text))
-        if name not in dependencies and not visit:
-            return text
         tree = ast.parse(str(text).strip(), mode='eval')
         powers.changed, powers.keep = False, name in preserved
-        if visit:
-            powers.visit(tree)
-        if name in dependencies:
+        powers.visit(tree)
+        if name is not None:
             if powers.whole(tree.body):
                 powers.names.add(name)
             else:
