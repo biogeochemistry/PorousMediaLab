@@ -527,6 +527,13 @@ def test_whole_power_through_function_in_bitwise_rate(method, function, rate, ex
     ({}, {'R': 'np.minimum(10**E, .05)'}, 'R', {'E': np.array([-1, -2])}, [.05, .01]),
     ({}, {'R': 'np.take(q, n**2) * 10**E'}, 'R',
      {'n': np.array([1, 2]), 'E': np.array([-1, -2])}, [.1, .05]),
+    ({'f': 'n**2', 'g': 'f', 'h': 'g'}, {'R': '(np.take # Use the table.\n(q, h))'}, 'R',
+     {'n': np.array([1, 2])}, [1., 5.]),
+    ({'f': '10**E', 'g': 'f'}, {'R': 'g.take(j, mode="clip")'}, 'R',
+     {'E': np.array([-1, -2]), 'j': 1}, .01),
+    ({}, {'R': 'np.sum([q[k] for k in (m**2, m)])'}, 'R', {'m': 2}, 8.),
+    ({}, {'R': '([.5]*m**0 + [1.5]*m**0) * q[1:3]'}, 'R', {'m': 2}, [.5, 4.5]),
+    ({}, {'R': '(m**2).bit_length()'}, 'R', {'m': 2}, 3.),
 ])
 def test_whole_power_through_reaction_name_in_index(method, functions, rates, derivative,
                                                     constants, expected):
