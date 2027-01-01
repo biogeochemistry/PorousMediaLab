@@ -5,6 +5,11 @@ All notable changes to PorousMediaLab will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Rates, diagnostics and reconstructed rates widen narrow integer arrays before arithmetic. Whole-number powers that use a name evaluate with a floating base, with powers above `2**53` rounded as floats. Powers within bitwise operations and indexing keep integer behavior, except inside comparisons.
+
 ## [4.37.4] - 2026-12-31
 
 ### Fixed

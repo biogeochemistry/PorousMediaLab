@@ -1724,9 +1724,9 @@ class Lab:
 
     def _check_jacobian(self):
         snapshot = self._reaction_setup_snapshot()
-        dcdt = snapshot._reaction_dcdt()
+        functions, rates, dcdt = snapshot._rate_texts(snapshot._reaction_dcdt())
         constants = snapshot._expression_constants()
-        functions = desolver._ordered_functions(snapshot._expression_functions())
+        functions = desolver._ordered_functions(functions)
         # Newly generated species exist only on the snapshot. For existing
         # species, keep the same initial or committed slot used by the model.
         if self.streaming:
@@ -1738,7 +1738,7 @@ class Lab:
         size = len(names)
 
         def evaluate(concentrations):
-            increments, _ = desolver._k_loop(concentrations, snapshot.rates, dcdt, constants,
+            increments, _ = desolver._k_loop(concentrations, rates, dcdt, constants,
                                              1.0, snapshot.non_negative_rates, functions)
             return np.column_stack([np.broadcast_to(increments[name], (self.N,)) for name in names])
 
@@ -2651,16 +2651,34 @@ class Lab:
         self._refresh_phase_factors(factors, bindings)
         self._phase_factors, self._phase_bindings = factors, bindings
 
+    def _rate_texts(self, dcdt):
+        groups = self._expression_functions(), self.rates, dcdt
+        if not any('**' in str(text) for group in groups for text in group.values()):
+            return groups
+        whole = frozenset(name for name, value in self.constants.items()
+                          if expressions.is_whole_constant(value)) - self.species.keys()
+        key = tuple(tuple((name, str(text)) for name, text in group.items()) for group in groups), whole
+        cached = self.__dict__.get('_rate_text_cache')
+        if cached is None or cached[0] != key:
+            cooked = expressions.normalize_rate_powers(whole, *groups)
+            self._rate_text_cache = cached = key, cooked
+        return cached[1]
+
+    def _rate_constants(self):
+        wide = expressions.wide_rate_constants(self.constants)
+        return ChainMap(wide, self.constants) if wide else self.constants
+
     def _expression_constants(self):
         acid = self.__dict__.get('_acid_base_bindings')
         phases = self.__dict__.get('_phase_bindings')
+        constants = self._rate_constants()
         if phases:
-            return ChainMap(self.constants, acid or {}, phases)
-        return ChainMap(self.constants, acid) if acid else self.constants
+            return ChainMap(constants, acid or {}, phases)
+        return ChainMap(constants, acid) if acid else constants
 
     def _reaction_constants(self):
         if self.ph_coupling == 'implicit':
-            return ChainMap(self._implicit_ph_bindings, self.constants,
+            return ChainMap(self._implicit_ph_bindings, self._rate_constants(),
                             self.__dict__.get('_phase_bindings', {}))
         return self._expression_constants()
 
@@ -2704,12 +2722,14 @@ class Lab:
         signed = allowed | (self.species.keys() & {'pH'})
         signed.update(name for name, entry in self.species.items() if np.any(entry['concentration'][:, 0] < 0))
         species = self.species.keys() - allowed if explicit else self._zero_floor_species()
-        constants = {name: value for name, value in self.constants.items() if name not in self.species}
+        constants = {name: value for name, value in self._rate_constants().items() if name not in self.species}
+        functions, rates, dcdt = self._rate_texts(self._merged_dcdt())
+        declared = dict(zip(self.functions, map(functions.get, self.functions)))
         # A diagnostic such as HS is a share of its total.
         signed |= {name for name, entry in self.__dict__.get('diagnostics', {}).items() if entry.get('total') in signed}
         return [name for name in _argument_floor.grown_from_itself(
-            species, self.functions, self.rates, self._merged_dcdt(), constants=constants,
-            clamped=self.non_negative_rates, signed=signed)
+            species, declared, rates, dcdt,
+            constants=constants, clamped=self.non_negative_rates, signed=signed)
             if self._starts_absent(name)]
 
     def _starts_absent(self, name):
@@ -2805,7 +2825,7 @@ class Lab:
             policies = self._negative_policies()
         constants = self._reaction_constants()
         expressions = _argument_floor._expression_constants(constants)
-        groups = self._expression_functions(), self.rates, self._reaction_dcdt()
+        groups = self._rate_texts(self._reaction_dcdt())
         return _argument_floor.zero_floor_species(
             tuple(policies.items()), tuple((name, expressions.get(name)) for name in constants),
             *(tuple((name, str(expr)) for name, expr in group.items()) for group in groups))
@@ -2937,7 +2957,9 @@ class Lab:
             self._legacy_reaction_function('solver', self._compile_sequential_functions)
 
     def _legacy_reaction_function(self, key, compile_function):
-        marker = self._negative_policies(), self._species_atol_overrides()
+        texts = self._rate_texts(self._reaction_dcdt())
+        marker = (self._negative_policies(), self._species_atol_overrides(),
+                  *(tuple(group.items()) for group in texts))
         if marker != self.__dict__.get('_legacy_function_key'):
             self._drop_compiled(_LEGACY_ODE_FUNCTION_KEYS)
             self._legacy_function_key = marker
@@ -2946,9 +2968,9 @@ class Lab:
     def _compile_sequential_functions(self):
         """Compile the single-point ODE function and its LSODA solver."""
         self._check_sequential_method()
-        dcdt = self._reaction_dcdt()
+        functions, rates, dcdt = self._rate_texts(self._reaction_dcdt())
         func_str = desolver.create_ode_function(
-            self.species, self._expression_functions(), self._expression_constants(), self.rates, dcdt,
+            self.species, functions, self._expression_constants(), rates, dcdt,
             non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species(), _runtime_scalars=True,
             _zero_floor=self._zero_floor_species())
@@ -2961,9 +2983,9 @@ class Lab:
 
     def _compile_vectorized_function(self):
         """Compile the point-major ODE function for all N points."""
-        dcdt = self._reaction_dcdt()
+        functions, rates, dcdt = self._rate_texts(self._reaction_dcdt())
         vec_func_str = desolver.create_vectorized_ode_function(
-            self.species, self._expression_functions(), self._expression_constants(), self.rates, dcdt,
+            self.species, functions, self._expression_constants(), rates, dcdt,
             self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species(), layout='point', _runtime_scalars=True,
             _zero_floor=self._zero_floor_species())
@@ -2972,13 +2994,13 @@ class Lab:
             vec_func_str, 'f_vectorized')
 
     def _batched_program_key(self, policies=None):
-        dcdt = self._reaction_dcdt()
+        functions, rates, dcdt = self._rate_texts(self._reaction_dcdt())
         if policies is None:
             policies = self._negative_policies()
         key = (
             tuple(policies.items()),
-            tuple((name, str(expr)) for name, expr in self._expression_functions().items()),
-            tuple((name, str(expr)) for name, expr in self.rates.items()),
+            tuple((name, str(expr)) for name, expr in functions.items()),
+            tuple((name, str(expr)) for name, expr in rates.items()),
             tuple(sorted((name, str(expr)) for name, expr in dcdt.items())),
             frozenset(self._expression_constants()), self.non_negative_rates, self.N,
             self._zero_floor_species(policies),  # a constant with a new text can change it
@@ -2996,12 +3018,23 @@ class Lab:
         monolithic = getattr(self, 'coupling', 'operator_split') == 'monolithic'
         # The monolithic solver holds a used-up 'clip' species in place itself. It needs the slope of its rates at zero for that.
         closed = [] if monolithic else [name for name, policy in self._negative_policies().items() if policy == 'clip']
-        return reaction_ir.compile_reactions(
-            self.species, self._expression_functions(), self._reaction_constants(), self.rates, dcdt,
-            N=self.N, non_negative_rates=self.non_negative_rates,
-            allow_negative=self._allow_negative_species(), implicit_ph=implicit,
-            zero_floor=self._zero_floor_species(),
-            two_lists=monolithic, closed=closed)
+        functions, rates, dcdt = self._rate_texts(dcdt)
+        try:
+            return reaction_ir.compile_reactions(
+                self.species, functions, self._reaction_constants(), rates, dcdt,
+                N=self.N, non_negative_rates=self.non_negative_rates,
+                allow_negative=self._allow_negative_species(), implicit_ph=implicit,
+                zero_floor=self._zero_floor_species(),
+                two_lists=monolithic, closed=closed)
+        except reaction_ir.UnsupportedReaction as error:
+            raw = self._expression_functions(), self.rates, self._reaction_dcdt()
+            for section, old, new in zip(('functions', 'rates', 'dcdt'), raw, (functions, rates, dcdt)):
+                for name, text in new.items():
+                    prefix = f'{str(text).strip()!r}: '
+                    if error.location == f'{section}[{name!r}]' and error.detail.startswith(prefix):
+                        detail = f'{str(old[name]).strip()!r}: {error.detail[len(prefix):]}'
+                        raise reaction_ir.UnsupportedReaction(error.reason, error.location, detail) from None
+            raise
 
     def _compile_batched(self):
         dcdt = self._reaction_dcdt()
@@ -3022,7 +3055,7 @@ class Lab:
         return entry
 
     def _batched_fallback_code(self):
-        dcdt = self._reaction_dcdt()
+        functions, rates, dcdt = self._rate_texts(self._reaction_dcdt())
         # Numeric bindings remain live. Other values use the same expression
         # source as SciPy and invalidate only the fallback when that source changes.
         sources = {
@@ -3030,12 +3063,12 @@ class Lab:
             else str(value)
             for name, value in self._expression_constants().items()
         }
-        source_key = tuple(sources.items())
+        source_key = (tuple(sources.items()), *(tuple(group.items()) for group in (functions, rates, dcdt)))
         cached = self.dynamic_functions.get('batched_stiff_fallback')
         if cached is not None and cached[0] == source_key:
             return cached[1]
         source = desolver._create_vectorized_ode_function(
-            self.species, self._expression_functions(), sources, self.rates, dcdt,
+            self.species, functions, sources, rates, dcdt,
             self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=self._allow_negative_species(), layout='point',
             _live_constants=True, _zero_floor=self._zero_floor_species())
@@ -3154,15 +3187,15 @@ class Lab:
 
     def reactions_integrate(self, i):
         self._require_step_stage('reactions_integrate')
-        dcdt = self._reaction_dcdt()
+        functions, rates, dcdt = self._rate_texts(self._reaction_dcdt())
         C_new, rates_per_elem, rates_per_rate = desolver.ode_integrate(
             self.profiles,
             dcdt,
-            self.rates,
+            rates,
             self._expression_constants(),
             self.dt,
             solver=self.ode_method,
-            functions=self._expression_functions(),
+            functions=functions,
             non_negative_rates=self.non_negative_rates)
         policies = self._negative_policies()
         names = tuple(policies)
@@ -3651,16 +3684,16 @@ class Lab:
         if self.ph_coupling == 'implicit':
             self._validate_acid_base_names()
             allow_negative.add('pH')
-        functions = self._expression_functions()
+        functions, rates, dcdt = self._rate_texts(self._reaction_dcdt())
         constants = self._expression_constants()
         zero_floor = desolver._floor_plan(
-            list(self.species), constants, functions, self.rates,
-            self._reaction_dcdt(), self._zero_floor_species(), allow_negative).zero
+            list(self.species), constants, functions, rates,
+            dcdt, self._zero_floor_species(), allow_negative).zero
         rates_vec_str = desolver.create_vectorized_rate_function(
-            self.species, functions, constants, self.rates,
+            self.species, functions, constants, rates,
             self.N, non_negative_rates=self.non_negative_rates,
             allow_negative=allow_negative, _runtime_scalars=True,
-            _zero_floor=zero_floor, _dcdt=self._reaction_dcdt())
+            _zero_floor=zero_floor, _dcdt=dcdt)
         self.dynamic_functions['rates_vectorized_str'] = rates_vec_str
         self.dynamic_functions['rates_vectorized'] = self._exec_ode_function(
             rates_vec_str, 'rates_vectorized')
@@ -3693,13 +3726,13 @@ class Lab:
         previous nested timestep/rate Python loop that rebuilt the concentration
         dict on every iteration.
         """
-        constants = dict(self.constants)
+        constants = dict(self._rate_constants())
         for name, values in desolver._depth_constants(constants, self.N).items():
             constants[name] = values[:, None]
         conc = {name: species['concentration'] for name, species in self.species.items()}
         constants.update(self._acid_base_histories())
-        functions = desolver._ordered_functions(self._expression_functions())
+        functions, rates, _ = self._rate_texts(self._reaction_dcdt())
         rates = desolver._evaluate_rates(
-            functions, self.rates, {**constants, **conc}, self.non_negative_rates)
+            desolver._ordered_functions(functions), rates, {**constants, **conc}, self.non_negative_rates)
         for name, rate in rates.items():
             self.estimated_rates[name][:, :] = rate
