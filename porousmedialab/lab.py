@@ -2655,12 +2655,13 @@ class Lab:
         groups = self._expression_functions(), self.rates, dcdt
         if not any('**' in str(text) for group in groups for text in group.values()):
             return groups
-        whole = frozenset(name for name, value in self.constants.items()
-                          if expressions.is_whole_constant(value)) - self.species.keys()
-        key = tuple(tuple((name, str(text)) for name, text in group.items()) for group in groups), whole
+        lists = self.ode_method in ('rk4', 'butcher5')  # numexpr reads a list as an array
+        whole, others = (names - self.species.keys()
+                         for names in expressions.constant_names(self.constants, lists=lists))
+        key = tuple(tuple((name, str(text)) for name, text in group.items()) for group in groups), whole, others
         cached = self.__dict__.get('_rate_text_cache')
         if cached is None or cached[0] != key:
-            cooked = expressions.normalize_rate_powers(whole, *groups)
+            cooked = expressions.normalize_rate_powers(whole, *groups, others=others)
             self._rate_text_cache = cached = key, cooked
         return cached[1]
 
