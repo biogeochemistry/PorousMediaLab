@@ -5,6 +5,11 @@ All notable changes to PorousMediaLab will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.37.8] - 2027-01-02
+
+### Fixed
+- The adaptive operator-split solvers (`scipy`, `scipy_sequential` and `batched_stiff`) now cut a reaction call at changes they find in ordered comparisons of `TIME` and constants. `batched_stiff` also cuts at the bends of `abs()` of such expressions. This helps the solver account for a short supply or uptake pulse inside a step. Each piece reads `TIME` within its cut boundaries. In such a model, each step of `solve()` and `step()` now starts at the time of the model. Before, the rounding of `TIME` could add up over many steps and start a switch some last digits too early or too late. If a piece fails, the solver repeats the original call without cuts. The results of models with such a switch change, most where a pulse is shorter than `dt`. `rk4` and `butcher5` are unchanged. See "Model time" in the guide on species and reactions for the forms that can cut a call.
+
 ## [4.37.7] - 2027-01-02
 
 ### Fixed
