@@ -5,6 +5,7 @@ import difflib
 import types
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numexpr as ne
 import numpy as np
@@ -426,3 +427,209 @@ def check_expressions(values, functions, rates, dcdt, method, constants):
     used = checker.used
     return UnusedNames(tuple(name for name in rates if name not in used),
                        tuple(name for name in constants if name not in used))
+
+
+_ORDERED = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+
+
+def _names(node):
+    return {entry.id for entry in ast.walk(node) if isinstance(entry, ast.Name)}
+
+
+_MAX_EXPANSIONS = 1000
+
+
+class _TimeDefinitions(ast.NodeTransformer):
+    def __init__(self, definitions):
+        self.definitions = definitions
+        self.active = set()
+        self.expansions = 0
+
+    def visit_Name(self, node):
+        if node.id not in self.definitions or node.id in self.active:
+            return node
+        self.expansions += 1
+        if self.expansions > _MAX_EXPANSIONS:
+            raise ValueError('definitions are nested too deeply')
+        self.active.add(node.id)
+        result = self.visit(ast.parse(self.definitions[node.id].strip(), mode='eval').body)
+        self.active.remove(node.id)
+        return result
+
+    def visit_Call(self, node):
+        node.args = [self.visit(arg) for arg in node.args]
+        return node
+
+    def visit_Attribute(self, node):
+        if isinstance(node.value, ast.Name) and node.value.id == 'np':
+            value = getattr(np, node.attr, None)
+            if type(value) is float:
+                return ast.Constant(value)
+        return node
+
+
+def _call_name(node):
+    return getattr(node.func, 'id', getattr(node.func, 'attr', None))
+
+
+def _is_abs(node):
+    return isinstance(node, ast.Call) and _call_name(node) == 'abs' and len(node.args) == 1
+
+
+def _switches(tree, bends):
+    """Yield ordered comparisons and, if asked, sign changes of abs() outside comparisons."""
+    pending = [(tree, False)]
+    while pending:
+        node, in_comparison = pending.pop()
+        if isinstance(node, ast.Compare):
+            in_comparison = True
+            if len(node.ops) == 1 and isinstance(node.ops[0], _ORDERED):
+                yield node
+        if bends and not in_comparison and _is_abs(node):
+            yield ast.Compare(node.args[0], [ast.Gt()], [ast.Constant(0)])
+        pending.extend((child, in_comparison) for child in reversed(list(ast.iter_child_nodes(node))))
+
+
+def _linear(node):
+    if 'TIME' not in _names(node) or isinstance(node, ast.Name):
+        return True
+    if isinstance(node, ast.UnaryOp):
+        return isinstance(node.op, (ast.UAdd, ast.USub)) and _linear(node.operand)
+    if isinstance(node, ast.BinOp):
+        operands = node.left, node.right
+        if isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+            return all(map(_linear, operands))
+        if isinstance(node.op, ast.Div) and 'TIME' not in _names(node.right):
+            return _linear(node.left)
+    return False
+
+
+def _sources(groups, clamp):
+    functions, rates, _ = groups
+    definitions = dict(functions)
+    definitions.update({key: f'where(({text}) > 0, ({text}), 0)' if clamp else text for key, text in rates})
+    definitions = {name: str(text) for name, text in definitions.items()}
+    return definitions, [str(text) for group in groups for name, text in group if name != 'TIME']
+
+
+def _reads(node):
+    calls = {id(item.func) for item in ast.walk(node) if isinstance(item, ast.Call)}
+    return {item.id for item in ast.walk(node) if isinstance(item, ast.Name) and id(item) not in calls}
+
+
+def _reach(definitions):
+    """Return a function that gives every name that an expression reads, also through definitions."""
+    @lru_cache(maxsize=None)
+    def below(name):
+        if name not in definitions:
+            return frozenset({name})
+        return frozenset().union(*map(below, _reads(ast.parse(definitions[name].strip(), mode='eval')) - {name}))
+
+    return lambda node: frozenset().union(*map(below, _reads(node)))
+
+
+_TOO_DEEP = (MemoryError, RecursionError, SyntaxError)  # of the Python parser. Such a comparison is sampled
+
+
+class _Unclamped(ast.NodeTransformer):
+    """Strip positive clamps for the linearity check only."""
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        if _call_name(node) == 'where' and len(node.args) == 3:
+            condition, value, other = map(ast.unparse, node.args)
+            if other == '0' and condition == ast.unparse(ast.Compare(node.args[1], [ast.Gt()], [ast.Constant(0)])):
+                return node.args[1]
+        return node
+
+
+def _is_linear(node):
+    try:
+        node = _Unclamped().visit(ast.parse(ast.unparse(node), mode='eval').body)
+    except _TOO_DEEP:
+        return False
+    occurrences = sum(isinstance(x, ast.Name) and x.id == 'TIME' for x in ast.walk(node))
+    return occurrences == 1 and all(map(_linear, (node.left, node.comparators[0])))
+
+
+def _both_signs(node):
+    """Split a comparison of abs(x) into one for x > 0 and one for x < 0, if TIME is linear in both."""
+    calls = {ast.unparse(item): item for item in ast.walk(node) if _is_abs(item) and 'TIME' in _names(item)}
+    if len(calls) != 1:
+        return [node]
+    (call, item), = calls.items()
+    text, argument = ast.unparse(node), ast.unparse(item.args[0])
+    try:
+        signs = [ast.parse(text.replace(call, f'where({sign}({argument}) > 0, {sign}({argument}), 0)'), mode='eval').body
+                 for sign in ('', '-')]
+    except _TOO_DEEP:
+        return [node]
+    return signs if all(map(_is_linear, signs)) else [node]
+
+
+def _time_terms(node, definitions, constants, reach):
+    """Return the terms of one comparison. One that Python cannot parse again has none, the others stay."""
+    try:
+        names = reach(node)
+        if 'TIME' not in names or names - constants - {'TIME', 'np'}:
+            return []
+        node = _TimeDefinitions(definitions).visit(ast.parse(ast.unparse(node), mode='eval').body)
+        names = _reads(node)
+        if 'TIME' not in names or names - constants - {'TIME', 'np'}:
+            return []
+        keys = tuple(sorted(names & constants))
+        return [_time_term(term, keys) for term in _both_signs(node)]
+    except (*_TOO_DEEP, ValueError):
+        return []
+
+
+def _text(node):
+    return ast.unparse(node).replace('np.', '')
+
+
+def _time_term(node, keys):
+    operands = node.left, node.comparators[0]
+    checks = tuple(_text(x) for x in operands if not isinstance(x, (ast.Name, ast.Constant)))
+    return _text(node), _is_linear(node), checks, keys
+
+
+@lru_cache(maxsize=512)
+def _time_comparisons(groups, constants, clamp, method):
+    definitions, texts = _sources(groups, clamp)
+    if not any('TIME' in text for text in texts):
+        return ()
+    trees = [ast.parse(text.strip(), mode='eval').body for text in texts]
+    if 't' not in constants and any('t' in _names(tree) for tree in trees):
+        return ()
+    reach = _reach(definitions)
+    bends = method == 'batched_stiff'
+    return tuple(dict.fromkeys(term for tree in trees for node in _switches(tree, bends)
+                               for term in _time_terms(node, definitions, constants, reach)))
+
+
+_UNREADABLE_TIME = (*_TOO_DEEP, ArithmeticError, KeyError, NotImplementedError, TypeError, ValueError)
+
+
+@lru_cache(maxsize=4096)
+def _expression_names(text):
+    return ne.necompiler.getExprNames(text, {})[0]
+
+
+def _time_term_readable(term):
+    texts = (term[0], *term[2])
+    if not term[3]:
+        return bool(_time_programs(texts, ()))
+    try:
+        for text in texts:
+            _expression_names(text)
+    except _UNREADABLE_TIME:
+        return False
+    return True
+
+
+@lru_cache(maxsize=4096)
+def _time_programs(texts, signature):
+    types = dict(signature, TIME=np.float64)
+    try:
+        return tuple(ne.NumExpr(text, [(name, types[name]) for name in _expression_names(text)]) for text in texts)
+    except _UNREADABLE_TIME:
+        return ()

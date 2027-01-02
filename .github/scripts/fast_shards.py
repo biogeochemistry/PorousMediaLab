@@ -54,6 +54,8 @@ HEAVY_FILES = (
     {
         ("tests/test_monolithic_cycles.py", 1, 2),
         "tests/test_monolithic_crossing.py",
+        ("tests/test_monolithic_near_zero.py", 2, 6),
+        ("tests/test_monolithic_near_zero.py", 10, 12),
     },
     {
         "tests/test_curved_clamp.py",
@@ -78,8 +80,9 @@ HEAVY_FILES = (
     },
     {
         "tests/test_implicit_ph.py",
-        ("tests/test_monolithic_near_zero.py", 1, 3),
-        ("tests/test_monolithic_near_zero.py", 2, 3),
+        ("tests/test_monolithic_near_zero.py", 1, 6),
+        ("tests/test_monolithic_near_zero.py", 4, 12),
+        ("tests/test_monolithic_near_zero.py", 5, 6),
     },
 )
 SHARDS = range(1, len(HEAVY_FILES) + 2)

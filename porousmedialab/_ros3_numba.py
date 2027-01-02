@@ -558,7 +558,7 @@ def _control_end(y, p, pg, dt, t, step, norm, factor, f, jacobian, f1, J1, linea
 
 
 @jit
-def _node(y, p, pg, dt, rtol, atol, lower, marks, limit, counters, failure, clock):
+def _node(y, p, pg, dt, max_step, rtol, atol, lower, marks, limit, counters, failure, clock):
     if _first_nonfinite(y) != -1:
         _record_failure(failure, clock, 1, 0, 0, 0.0, dt)
         return
@@ -578,7 +578,7 @@ def _node(y, p, pg, dt, rtol, atol, lower, marks, limit, counters, failure, cloc
     first, spent = y.copy(), 0
     t, h, tries, fresh = 0.0, dt, 0, True
     while t < dt:
-        step = min(h, dt - t)
+        step = min(h, dt - t, max_step)
         reason, phase = _step_failure(tries, limit, t, step, retries[_END_START], budget), 0
         if not reason and fresh:
             reason, phase = _refresh(y, p, pg, f, jacobian, watch, counters, failure), 1
@@ -620,16 +620,16 @@ def _node(y, p, pg, dt, rtol, atol, lower, marks, limit, counters, failure, cloc
 
 
 @jit
-def integrate_serial(Y, dt, P, PG, rtol, atol, lower, marks, limit, counts, failures, clocks):
+def integrate_serial(Y, dt, max_step, P, PG, rtol, atol, lower, marks, limit, counts, failures, clocks):
     for n in range(Y.shape[1]):
-        _node(Y[:, n], P[:, n].copy(), PG[:, n].copy(), dt, rtol, atol, lower, marks, limit,
+        _node(Y[:, n], P[:, n].copy(), PG[:, n].copy(), dt, max_step, rtol, atol, lower, marks, limit,
               counts[n], failures[n], clocks[n])
 
 
 @parallel_jit
-def integrate_parallel(Y, dt, P, PG, rtol, atol, lower, marks, limit, counts, failures, clocks):
+def integrate_parallel(Y, dt, max_step, P, PG, rtol, atol, lower, marks, limit, counts, failures, clocks):
     for n in prange(Y.shape[1]):
-        _node(Y[:, n], P[:, n].copy(), PG[:, n].copy(), dt, rtol, atol, lower, marks, limit,
+        _node(Y[:, n], P[:, n].copy(), PG[:, n].copy(), dt, max_step, rtol, atol, lower, marks, limit,
               counts[n], failures[n], clocks[n])
 """
 

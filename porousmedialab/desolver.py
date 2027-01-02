@@ -1626,9 +1626,9 @@ def create_vectorized_rate_function(species,
     return body
 
 
-def create_solver(dydt, *, rtol=_SCIPY_RTOL, atol=_SCIPY_ATOL):
-    """Return the single-point LSODA solver with the given tolerances."""
-    return ode(dydt).set_integrator('lsoda', rtol=rtol, atol=atol)
+def create_solver(dydt, *, rtol=_SCIPY_RTOL, atol=_SCIPY_ATOL, max_step=0.):
+    """Return the single-point LSODA solver with the given tolerances. max_step=0 sets no limit."""
+    return ode(dydt).set_integrator('lsoda', rtol=rtol, atol=atol, max_step=max_step)
 
 
 def ode_integrate_scipy(solver, yinit, timestep):
@@ -1707,7 +1707,7 @@ def _pointwise_jac_sparsity(num_points, num_species):
 
 def ode_integrate_vectorized(dydt_func, initial_state, timestep, method='LSODA',
                              *, lband=None, uband=None, rtol=_SCIPY_RTOL,
-                             atol=_SCIPY_ATOL, jac_sparsity=None):
+                             atol=_SCIPY_ATOL, jac_sparsity=None, max_step=np.inf):
     """Integrates vectorized ODE using scipy.integrate.solve_ivp.
 
     Arguments:
@@ -1720,6 +1720,7 @@ def ode_integrate_vectorized(dydt_func, initial_state, timestep, method='LSODA',
         rtol, atol: relative and absolute tolerances (default 1e-3 and 1e-6)
         jac_sparsity: sparsity pattern of the Jacobian for 'BDF' and 'Radau'.
             None (default) keeps the dense Jacobian
+        max_step: largest internal step (default: no limit)
 
     Returns:
         Final state array, shape (N*S,)
@@ -1738,6 +1739,7 @@ def ode_integrate_vectorized(dydt_func, initial_state, timestep, method='LSODA',
         t_eval=[timestep],
         rtol=rtol,
         atol=atol,
+        max_step=max_step,
         **options
     )
     if not solution.success:

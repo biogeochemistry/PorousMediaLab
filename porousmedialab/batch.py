@@ -148,6 +148,7 @@ class Batch(BatchPlottingMixin, Lab):
             self._operators(i, first=(i == 1))
 
     def _operators(self, i, first):
+        self._start_reaction_clock(i)
         if self.ode_method == 'scipy':
             self.reactions_integrate_vectorized(i)
         elif self.ode_method == 'scipy_sequential':

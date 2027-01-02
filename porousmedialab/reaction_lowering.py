@@ -61,6 +61,7 @@ class Lowering:
     curved: bool = False
     own_rates: str = ''
     switches: bool = False
+    time_row: int | None = None
 
     def params(self, constants, size):
         """Pack all nodes' live values and guard flags in species-major order."""
@@ -79,8 +80,12 @@ class Lowering:
         Must depend only on ``bound``, ``size``, and immutable fields of this
         frozen Lowering so callers can memoize the packed arrays by bound value.
         """
-        values = np.empty((len(self.frontier), size))
-        guards = np.empty(values.shape, dtype=np.uint8)
+        count = len(self.frontier)
+        values = np.empty((count + 2 * (self.time_row is not None), size))
+        guards = np.empty((count, size), dtype=np.uint8)
+        if self.time_row is not None:
+            values[count] = -np.inf
+            values[count + 1] = np.inf
         if bound is None:
             return values, guards
         with np.errstate(all='ignore'):
@@ -334,6 +339,7 @@ def _float_result(nodes, index, operands, variant, floating):
 
 class _Source:
     def __init__(self, nodes, variant, frontier, hoist_guards, integer_nodes):
+        self.time_row = None
         self.nodes = nodes
         self.variant = variant
         self.integer_nodes = integer_nodes
@@ -350,6 +356,8 @@ class _Source:
 
     def expression(self, op, args, payload):
         if op == 'species':
+            if payload == self.time_row:
+                return f'_clip(y[{payload}], p[{len(self.slots)}], p[{len(self.slots) + 1}])'
             return f'y[{payload}]'
         refs = [self.ref(arg) for arg in args]
         if op == 'clip':
@@ -654,7 +662,7 @@ def _located_roots(graph, entries, rate_entries):
     return located
 
 
-def lower(program, species=None, *, include_rates=False):
+def lower(program, species=None, *, include_rates=False, time_row=None):
     """Lower a NumPy reaction program without retaining it or importing Numba."""
     graph, names = program.ir, program.constant_names
     nodes, rhs = graph.nodes, graph.dcdt
@@ -671,6 +679,7 @@ def lower(program, species=None, *, include_rates=False):
     frontier, bool_required = _frontier(nodes, variant, roots, reachable)
     hoist, guards = _hoist(graph, frontier, names)
     emitter = _Source(nodes, variant, frontier, guards, integer_nodes)
+    emitter.time_row = time_row
     source = _kernel_source(graph, emitter, entries, rate_entries=rate_entries)
     key = sha256(f'{_SCHEMA}\n{source}'.encode()).hexdigest()
     ph_params = _ph_params(graph)
@@ -678,7 +687,7 @@ def lower(program, species=None, *, include_rates=False):
     stage_plan = _sparse_topology(len(rhs), entries)
     return Lowering(key, source, frontier, hoist, names, nodes, float_required, bool_required, stage_plan,
                     bool(crossings), bool(crossings and graph.curved),
-                    _own_rates_source(graph, emitter) if include_rates else '', bool(graph.switches))
+                    _own_rates_source(graph, emitter) if include_rates else '', bool(graph.switches), time_row)
 
 
 def _ph_params(graph):

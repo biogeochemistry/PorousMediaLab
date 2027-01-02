@@ -2410,6 +2410,7 @@ class Column(ColumnPlottingMixin, Lab):
             transport(i)
             self._equilibrate(i)
             if reacting:
+                self._start_reaction_clock(i)
                 self._integrate_reactions(i)
                 self._equilibrate(i)
 
@@ -3074,6 +3075,7 @@ class Column(ColumnPlottingMixin, Lab):
             weights = ledger.weights
             with np.errstate(all='ignore'):
                 ledger.weights = self._step_weights(ledger.names, i - 1)
+        self._start_reaction_clock(i)
         self._half_reaction_step(i, initial=first)
         if weighted_flow:
             ledger.weights = weights
