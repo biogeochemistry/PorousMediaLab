@@ -283,10 +283,11 @@ def _bounded(eye, slopes, miss, change, stock, work):
 
 
 class _Integration:
-    def __init__(self, Y, dt, repeat_lower):
+    def __init__(self, Y, dt, repeat_lower, max_step=np.inf):
         self.Y = np.array(Y, dtype=np.float64, copy=True, order='C')
         species, size = self.Y.shape
         self.dt = dt
+        self.max_step = max_step
         self.t = np.zeros(size)
         self.h = np.full(size, dt, dtype=float)
         self.tries = np.zeros(size, dtype=int)
@@ -437,7 +438,7 @@ class _Integration:
 
     def _steps(self, nodes, max_attempts):
         t = self.t[nodes]
-        step = np.minimum(self.h[nodes], self.dt - t)
+        step = np.minimum(self.h[nodes], np.minimum(self.dt - t, self.max_step))
         exhausted = self.tries[nodes] >= max_attempts
         ends = self.end_tries[nodes]
         budget = self.end_budget
@@ -971,12 +972,13 @@ def _marks_of_floor(program, lower):
 
 
 def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=None, lower=None,
-              repeat_lower=None, marks=None, first=None):
+              repeat_lower=None, marks=None, first=None, max_step=np.inf):
     """Advance species-major states, returning the raw endpoint and work counts.
 
     ``lower`` is the per-species positivity floor (``-inf`` = unguarded), or
     None for no positivity rejection. After a step limit with a positivity
     rejection, the affected node can start over once with ``repeat_lower``.
+    ``max_step`` caps the internal step size in every pass.
     ``atol`` is a scalar or one value per species row of ``Y0``.
     ``marks`` are those of ``reaction_marks``. None means: the species with a floor may not
     become negative, and transport moves none.
@@ -984,7 +986,7 @@ def integrate(program, Y0, dt, constants, *, rtol, atol, max_attempts, counts=No
     """
     if np.array_equal(lower, repeat_lower):
         repeat_lower = None
-    workspace = _Integration(Y0, dt, repeat_lower)
+    workspace = _Integration(Y0, dt, repeat_lower, max_step)
     if np.ndim(atol):
         atol = np.asarray(atol, dtype=np.float64)
         if atol.shape != workspace.Y.shape[:1]:

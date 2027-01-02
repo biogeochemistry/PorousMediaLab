@@ -256,7 +256,8 @@ def test_column_passes_the_jacobian_structure_of_the_method(monkeypatch, method,
     col.constants['k1'] = np.linspace(1.0, 4.0, 4)
     col.integrate_one_timestep(1)
     call = spy.calls[0]
-    assert set(call) == {'method', 'rtol', 'atol'} | keys
+    assert set(call) == {'method', 'rtol', 'atol', 'max_step'} | keys
+    assert call['max_step'] == np.inf
     assert (call['method'], call['rtol'], call['atol']) == (method, 1e-5, 1e-9)
     if method == 'LSODA':
         assert (call['lband'], call['uband']) == (2, 2)

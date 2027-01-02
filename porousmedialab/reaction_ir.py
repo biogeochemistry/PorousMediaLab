@@ -1687,6 +1687,27 @@ class ReactionProgram:
             return self._rates_jvp(Y, V, bound)
 
 
+    def _limit_time(self, row, limits):
+        return _LimitedTimeProgram(**vars(self), time_row=row, time_limits=limits)
+
+
+@dataclass(frozen=True)
+class _LimitedTimeProgram(ReactionProgram):
+    time_row: int = -1
+    time_limits: tuple = (-math.inf, math.inf)
+
+    def _read_time(self, state):
+        effective = state.copy()
+        np.clip(state[self.time_row], *self.time_limits, out=effective[self.time_row])
+        return effective
+
+    def _evaluate(self, kernel, Y, C, nodes):
+        return super()._evaluate(kernel, self._read_time(Y), C, nodes)
+
+    def evaluate(self, kernel, Y, C, nodes, *more):
+        return super().evaluate(kernel, self._read_time(Y), C, nodes, *more)
+
+
 def validate_constants(constants, size):
     for name in sorted(constants):
         _validate_constant(name, constants[name], size)

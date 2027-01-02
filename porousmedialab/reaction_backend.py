@@ -17,6 +17,7 @@ import sys
 
 import numpy as np
 
+from porousmedialab import _time_events
 from porousmedialab import _ros3_numba, _ros3_sparse, reaction_ir, reaction_lowering, rosenbrock
 from porousmedialab.desolver import ODESolverError
 
@@ -138,7 +139,7 @@ def _signature(numba):
     doubles = types.float64[:, ::1]
     counters = types.int64[:, ::1]
     flags = types.uint8[:, ::1]
-    return (doubles, types.float64, doubles, flags, types.float64,
+    return (doubles, types.float64, types.float64, doubles, flags, types.float64,
             types.float64[::1], types.float64[::1], flags, types.int64, counters, counters, doubles)
 
 
@@ -445,10 +446,15 @@ def _monolithic_lowering(model, program):
     return cached[1]
 
 
+def _time_row(model):
+    texts = model._rate_texts(model._reaction_dcdt())
+    return tuple(model.species).index('TIME') if _time_events.plan(model, texts) else None
+
+
 def _lowering(model, program):
     cached = model.dynamic_functions.get('reaction_lowering')
     if cached is None or cached[0] is not program:
-        cached = program, reaction_lowering.lower(program, tuple(model.species))
+        cached = program, reaction_lowering.lower(program, tuple(model.species), time_row=_time_row(model))
         model.dynamic_functions['reaction_lowering'] = cached
     return cached[1]
 
@@ -465,7 +471,8 @@ def prepare(model) -> None:
         program = snapshot._compile_reaction_program(snapshot._reaction_dcdt())
         constants = snapshot._reaction_constants()
         reaction_ir.validate_constants(constants, snapshot.N)
-        lowering = reaction_lowering.lower(program, tuple(snapshot.species), include_rates=monolithic)
+        lowering = reaction_lowering.lower(program, tuple(snapshot.species), include_rates=monolithic,
+                                           time_row=None if monolithic else _time_row(snapshot))
         lowering.params(constants, snapshot.N)
         if monolithic:
             from porousmedialab import _monolithic
@@ -585,12 +592,14 @@ def _repeat_with_ramps(model, program, Y0, Y, constants, counts, settings, compi
     work, failures, clocks = compiled
     if not failures[:, 0].any():
         return
-    dt, rtol, atol, lower, marks = settings
+    dt, max_step, rtol, atol, lower, marks = settings
     first = _first_pass(work, failures, clocks, dt)
+    floor_state = model.__dict__.get('_time_event_entry', Y0)
     try:
         result, _ = rosenbrock.integrate(
             program, Y0, dt, constants, rtol=rtol, atol=atol, max_attempts=model.ode_max_substeps, counts=counts,
-            lower=lower, repeat_lower=model._positivity_floor(Y0, clip=False), marks=marks, first=first)
+            lower=lower, repeat_lower=model._positivity_floor(floor_state, clip=False),
+            marks=marks, first=first, max_step=max_step)
     except Exception:
         # A call that fails counts its restarts only, as if the compiled solver had made all of it.
         vars(counts).update(vars(rosenbrock._Work(
@@ -600,7 +609,16 @@ def _repeat_with_ramps(model, program, Y0, Y, constants, counts, settings, compi
     failures[:, 0] = 0
 
 
-def integrate(model, program, Y0, constants, counts, clip=True):
+def _native_time_arguments(model, program, lowering, params):
+    limits = model.__dict__.get('_time_event_limits')
+    if lowering.time_row is not None and limits is not None:
+        params = params.copy()
+        params[-2], params[-1] = limits
+        program = program._limit_time(lowering.time_row, limits)
+    return program, params
+
+
+def integrate(model, program, Y0, constants, counts, clip=True, max_step=np.inf):
     """Advance the raw states using the model's compiled backend configuration."""
     numba = _import_numba()
     if model.ode_max_substeps > _MAX_ATTEMPTS:
@@ -614,16 +632,18 @@ def integrate(model, program, Y0, constants, counts, clip=True):
     _check_initial(Y, dt)
     size = Y.shape[1]
     params, guards = _live_params(model, lowering, constants, size)
+    program, params = _native_time_arguments(model, program, lowering, params)
+    floor_state = model.__dict__.get('_time_event_entry', Y0)
     threads = model.reaction_threads
     run = _dispatcher(numba, lowering, threads > 1)
-    lower = model._positivity_floor(Y, clip=clip)
+    lower = model._positivity_floor(floor_state, clip=clip)
     work = np.zeros((size, 9), dtype=np.int64)
     failures = np.zeros((size, 8), dtype=np.int64)
     clocks = np.zeros((size, 2))
     rtol, atol, marks = float(model.rtol), model._reaction_atol(), model._reaction_marks(program)
 
     def advance(states, parameters, guard_rows, floor, counters, status, times):
-        args = (states, dt, parameters, guard_rows, rtol, atol, floor, marks,
+        args = (states, dt, max_step, parameters, guard_rows, rtol, atol, floor, marks,
                 model.ode_max_substeps, counters, status, times)
         if threads == 1:
             run(*args)
@@ -634,10 +654,10 @@ def integrate(model, program, Y0, constants, counts, clip=True):
     repeated = {}
     codes = failures[:, 0]
     if _has_ramps(lowering):
-        _repeat_with_ramps(model, program, Y0, Y, constants, counts, (dt, rtol, atol, lower, marks),
+        _repeat_with_ramps(model, program, Y0, Y, constants, counts, (dt, max_step, rtol, atol, lower, marks),
                            (work, failures, clocks))
     if clip and codes.any() and work[:, 6].any():
-        repeat_lower = model._positivity_floor(Y0, clip=False)
+        repeat_lower = model._positivity_floor(model.__dict__.get('_time_event_entry', Y0), clip=False)
         counts.clip_pass_rejected = not np.array_equal(lower, repeat_lower)
         stopped = np.flatnonzero(((codes == 2) | (codes == 3)) & (work[:, 6] > 0))
         if counts.clip_pass_rejected and stopped.size:

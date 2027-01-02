@@ -177,8 +177,8 @@ def test_ros3_repeat_below_attempt_limit(monkeypatch, backend):
         return steps(self, nodes, limit)
 
     monkeypatch.setattr(rosenbrock._Integration, '_steps', too_small)
-    anchor = '        step = min(h, dt - t)\n'
-    replacement = '        step = 0.0 if retries[3] > 0 else min(h, dt - t)\n'
+    anchor = '        step = min(h, dt - t, max_step)\n'
+    replacement = '        step = 0.0 if retries[3] > 0 else min(h, dt - t, max_step)\n'
     assert _ros3_numba.SOURCE.count(anchor) == 1
     monkeypatch.setattr(_ros3_numba, 'SOURCE', _ros3_numba.SOURCE.replace(anchor, replacement))
     model = _batch(backend, FAR_OFF, streaming=True, ode_max_substeps=10)

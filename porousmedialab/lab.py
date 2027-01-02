@@ -20,6 +20,7 @@ import numpy as np
 import porousmedialab.desolver as desolver
 import porousmedialab.equilibriumsolver as equilibriumsolver
 import porousmedialab.phcalc as phcalc
+from porousmedialab import _time_events
 from porousmedialab.diagnostics import (
     CheckItem, MassBalance, NumericalCheck, UnusedNames, _REAL_AXIS_LIMIT, _STABILITY_TOL,
     _flux_totals, _limits, _species_balance, first_exit, stability_function,
@@ -2963,8 +2964,9 @@ class Lab:
         elif self.ode_method == 'scipy_sequential':
             self._legacy_reaction_function('solver', self._compile_sequential_functions)
 
-    def _legacy_reaction_function(self, key, compile_function):
-        texts = self._rate_texts(self._reaction_dcdt())
+    def _legacy_reaction_function(self, key, compile_function, texts=None):
+        if texts is None:
+            texts = self._rate_texts(self._reaction_dcdt())
         marker = (self._negative_policies(), self._species_atol_overrides(),
                   *(tuple(group.items()) for group in texts))
         if marker != self.__dict__.get('_legacy_function_key'):
@@ -3000,8 +3002,8 @@ class Lab:
         self.dynamic_functions['dydt_vectorized'] = self._exec_ode_function(
             vec_func_str, 'f_vectorized')
 
-    def _batched_program_key(self, policies=None):
-        functions, rates, dcdt = self._rate_texts(self._reaction_dcdt())
+    def _batched_program_key(self, policies=None, texts=None):
+        functions, rates, dcdt = self._rate_texts(self._reaction_dcdt()) if texts is None else texts
         if policies is None:
             policies = self._negative_policies()
         key = (
@@ -3054,9 +3056,9 @@ class Lab:
             program, classification = None, (exc.reason, exc.location, str(exc))
         self.dynamic_functions['batched_stiff'] = self._batched_program_key(), program, classification
 
-    def _batched_program(self, policies=None):
+    def _batched_program(self, policies=None, texts=None):
         entry = self._compiled('batched_stiff', self._compile_batched)
-        if entry[0] != self._batched_program_key(policies):
+        if entry[0] != self._batched_program_key(policies, texts):
             self._drop_compiled(_BATCHED_FUNCTION_KEYS)
             entry = self._compiled('batched_stiff', self._compile_batched)
         return entry
@@ -3232,12 +3234,86 @@ class Lab:
             self._refresh_transport_after_reaction(element, i)
         self._warn_clip_run_out_if_needed(i, worst)
 
+    def _start_reaction_clock(self, i):
+        """Start step i at the time of the model: the rounding of earlier steps must not move a switch.
+
+        A caller of integrate_one_timestep who uses a width off the grid keeps the clock.
+        """
+        if 'TIME' not in self.profiles or not _time_events.plan(self, self._rate_texts(self._reaction_dcdt())):
+            return
+        clock = self.profiles['TIME']
+        start, end = self.time[int(i) - 1], self.time[i]
+        rounding = 4 * np.spacing(max(abs(self.time[0]), abs(end)))
+        if self.streaming or abs(end - start - self.dt) <= rounding and np.abs(clock - start).max() <= i * rounding:
+            self.profiles['TIME'] = np.full_like(clock, start)
+
+    def _reaction_pieces(self, texts):
+        comparisons = _time_events.plan(self, texts)
+        return _time_events.prepare(self, comparisons) if comparisons else ()
+
+    def _set_reaction_clock(self, texts, initial, result):
+        """Set TIME exactly, because solver steps add it with rounding and the next call must not start early or late."""
+        if _time_events.plan(self, texts):
+            row = tuple(self.species).index('TIME')
+            clock = slice(row, None, len(self.species)) if np.ndim(result) == 1 else row
+            result[clock] = initial[clock] + self.dt
+
+    def _run_reaction_pieces(self, pieces, initial, solve):
+        width = self.dt
+        initial_notices = self.__dict__.get('_reaction_fallback_warnings', set()).copy()
+        self._time_event_entry = initial
+        self._time_event_step = width / 16
+        state = initial
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                for self.dt, self._time_event_limits in pieces:
+                    state = solve(state)
+        except BaseException as error:
+            # Discard warnings and fallback bookkeeping from the abandoned solve.
+            self._reaction_fallback_warnings = initial_notices
+            if not isinstance(error, Exception):
+                raise
+            return None
+        finally:
+            self.dt = width
+            del self._time_event_limits, self._time_event_entry, self._time_event_step
+        for warning in caught:
+            warnings.warn_explicit(warning.message, warning.category, warning.filename, warning.lineno,
+                                   source=warning.source)
+        return state
+
+    def _reaction_time_rhs(self, rhs, stride):
+        limits = self.__dict__.get('_time_event_limits')
+        if limits is None:
+            return rhs
+        row = tuple(self.species).index('TIME')
+
+        def bounded(t, state):
+            effective = state.copy()
+            time = effective[row::stride]
+            np.clip(time, *limits, out=time)
+            return rhs(t, effective)
+
+        return bounded
+
+    def _scipy_accuracy(self, points):
+        """Return SciPy tolerances and the step limit for the current reaction call.
+
+        Smaller steps help find narrow peaks after a cut. Tighter tolerances
+        compensate for underestimated errors when a species crosses a threshold.
+        """
+        atol, step = self._scipy_atol(points), self.__dict__.get('_time_event_step')
+        if step is None:
+            return dict(rtol=self.rtol, atol=atol, max_step=np.inf)
+        share = .03 if self.scipy_method == 'BDF' else .3
+        return dict(rtol=max(share * self.rtol, min(self.rtol, 1e-12)), atol=share * atol, max_step=step)
+
     def _integrate_cells(self, dydt, initial):
         """Solve a reaction step of all cells, once more with BDF if LSODA fails or stalls."""
         def solve(rhs):
             return desolver.ode_integrate_vectorized(
-                rhs, initial, self.dt, method=self.scipy_method, rtol=self.rtol,
-                atol=self._scipy_atol(self.N), **self._reaction_jacobian_options())
+                rhs, initial, self.dt, method=self.scipy_method, **self._scipy_accuracy(self.N),
+                **self._reaction_jacobian_options())
 
         if self.scipy_method in ('BDF', 'Radau'):
             kinked = [policy != 'allow' for policy in self._negative_policies().values()]
@@ -3263,7 +3339,7 @@ class Lab:
         try:
             result = desolver.ode_integrate_vectorized(
                 desolver._limited(dydt, self.dt), initial, self.dt, method='BDF', rtol=min(self.rtol, 1e-6),
-                atol=np.tile(np.minimum(atol, small), cells),
+                atol=np.tile(np.minimum(atol, small), cells), max_step=self.__dict__.get('_time_event_step', np.inf),
                 jac_sparsity=desolver._pointwise_jac_sparsity(cells, len(self.species)) if cells > 1 else None)
         except (ArithmeticError, RuntimeError, ValueError):  # also an invalid operation or a singular matrix
             raise error
@@ -3282,32 +3358,17 @@ class Lab:
         self._require_step_stage('reactions_integrate_scipy')
         self._reaction_atol()
         species_names = list(self.species)
-        yinit = np.empty(len(species_names))
-        result = np.empty((len(species_names), self.N))
-        solver = self._legacy_reaction_function('solver', self._compile_sequential_functions)
-        constants = self.dynamic_functions['dydt'].__globals__['_pml_constants']
-        expression_constants = self._expression_constants()
-        constants.update(desolver._runtime_constant_values(expression_constants))
-        depth_constants = self.dynamic_functions['depth_constants']
-        depth_constants.clear()
-        depth_constants.update(desolver._depth_constants(expression_constants, self.N))
-
-        # Keep the history column untouched until every depth has succeeded.
-        try:
-            for point in range(self.N):
-                for name, values in depth_constants.items():
-                    constants[name] = values[0 if values.size == 1 else point]
-                for idx, name in enumerate(species_names):
-                    yinit[idx] = self.profiles[name][point]
-                try:
-                    result[:, point] = desolver.ode_integrate_scipy(solver, yinit, self.dt)
-                except desolver.ODESolverError as error:
-                    result[:, point] = self._repeat_with_bdf(
-                        selected(self.dynamic_functions['dydt'], self.dynamic_functions['dydt_str']), yinit, error)
-                except InvalidRate as error:
-                    raise InvalidRate(*(entry + point * len(species_names) for entry in error.args)) from None
-        finally:
-            constants.update(depth_constants)
+        initial = [self.profiles[name] for name in species_names]
+        texts = self._rate_texts(self._reaction_dcdt())
+        pieces = self._reaction_pieces(texts)
+        solver = self._legacy_reaction_function('solver', self._compile_sequential_functions, texts)
+        result = None
+        if pieces:
+            result = self._run_reaction_pieces(pieces, np.asarray(initial),
+                                               lambda state: self._solve_sequential(state, solver))
+        if result is None:
+            result = self._solve_sequential(initial, solver)
+        self._set_reaction_clock(texts, initial, result)
 
         raw = result
         result = self._clip_reaction_concentrations(species_names, raw)
@@ -3321,6 +3382,47 @@ class Lab:
             self._refresh_transport_after_reaction(element, i)
 
         self._warn_clip_run_out_if_needed(i, worst)
+
+    def _solve_sequential(self, initial, solver):
+        species_names = list(self.species)
+        yinit = np.empty(len(species_names))
+        result = np.empty((len(species_names), self.N))
+        dydt = self.dynamic_functions['dydt']
+        rhs = None
+        if '_time_event_limits' in self.__dict__:
+            rhs = self._sequential_time_rhs(dydt, species_names)
+            solver = desolver.create_solver(rhs, **self._scipy_accuracy(1))
+        constants = dydt.__globals__['_pml_constants']
+        expression_constants = self._expression_constants()
+        constants.update(desolver._runtime_constant_values(expression_constants))
+        depth_constants = self.dynamic_functions['depth_constants']
+        depth_constants.clear()
+        depth_constants.update(desolver._depth_constants(expression_constants, self.N))
+
+        # Keep the history column untouched until every depth has succeeded.
+        try:
+            for point in range(self.N):
+                for name, values in depth_constants.items():
+                    constants[name] = values[0 if values.size == 1 else point]
+                for idx, name in enumerate(species_names):
+                    yinit[idx] = initial[idx][point]
+                result[:, point] = self._solve_sequential_point(solver, rhs, yinit, point)
+        finally:
+            constants.update(depth_constants)
+
+        return result
+
+    def _solve_sequential_point(self, solver, rhs, initial, point):
+        try:
+            return desolver.ode_integrate_scipy(solver, initial, self.dt)
+        except desolver.ODESolverError as error:
+            fallback = rhs or selected(self.dynamic_functions['dydt'], self.dynamic_functions['dydt_str'])
+            return self._repeat_with_bdf(fallback, initial, error)
+        except InvalidRate as error:
+            raise InvalidRate(*(entry + point * len(self.species) for entry in error.args)) from None
+
+    def _sequential_time_rhs(self, dydt, names):
+        return self._reaction_time_rhs(selected(dydt, self.dynamic_functions['dydt_str']), len(names))
 
     def reactions_integrate_vectorized(self, i):
         """Integrates ODE of reactions using vectorized solver.
@@ -3336,15 +3438,24 @@ class Lab:
             i (int): Time-step index.
         """
         self._require_step_stage('reactions_integrate_vectorized')
-        dydt = self._legacy_reaction_function('dydt_vectorized', self._compile_vectorized_function)
+        texts = self._rate_texts(self._reaction_dcdt())
+        dydt = self._legacy_reaction_function('dydt_vectorized', self._compile_vectorized_function, texts)
         dydt.__globals__['_pml_constants'].update(
             desolver._runtime_constant_values(self._expression_constants()))
         species_names = list(self.species)
         initial_conc = np.empty((self.N, len(species_names)))
         for idx, name in enumerate(species_names):
             initial_conc[:, idx] = self.profiles[name]
-        result_flat = self._integrate_cells(
-            selected(dydt, self.dynamic_functions['dydt_vectorized_str']), initial_conc.ravel())
+        rhs = selected(dydt, self.dynamic_functions['dydt_vectorized_str'])
+        pieces = self._reaction_pieces(texts)
+        initial = initial_conc.ravel()
+        result_flat = None
+        if pieces:
+            result_flat = self._run_reaction_pieces(pieces, initial, lambda state: self._integrate_cells(
+                self._reaction_time_rhs(rhs, len(species_names)), state))
+        if result_flat is None:
+            result_flat = self._integrate_cells(rhs, initial)
+        self._set_reaction_clock(texts, initial, result_flat)
 
         # (N, S) result viewed as (S, N) for the per-species clip and storage.
         raw = result_flat.reshape(self.N, -1).T
@@ -3371,7 +3482,7 @@ class Lab:
                 f"batched_stiff: {message}. Using scipy/{self.scipy_method}.",
                 desolver.ReactionFallbackWarning, stacklevel=_reaction_warning_stacklevel())
             classifications.add(notice)
-        dydt = self._batched_fallback_rhs(program)
+        dydt = self._reaction_time_rhs(self._batched_fallback_rhs(program), len(self.species))
 
         def counted_rhs(t, y):
             work.rhs_calls += 1
@@ -3471,9 +3582,9 @@ class Lab:
             notices.add(notice)
         return f'{reason} at {location}' if location else reason
 
-    def _try_compiled_reactions(self, initial, key, program, constants, work, clip):
+    def _try_compiled_reactions(self, initial, key, program, constants, work, clip, max_step):
         try:
-            return reaction_backend.integrate(self, program, initial, constants, work, clip), None
+            return reaction_backend.integrate(self, program, initial, constants, work, clip, max_step), None
         except reaction_backend._Unavailable as exc:
             detail = '' if exc.reason == 'backend_not_installed' else f': {exc.detail}'
             reason = self._warn_reaction_backend(key, exc.reason, None,
@@ -3491,11 +3602,11 @@ class Lab:
                 f'found a nonfinite analytical Jacobian at {location} ({exc})')
         return None, reason
 
-    def _solve_batched_reactions(self, initial, key, program, classification):
+    def _solve_batched_reactions(self, initial, key, program, classification, *, max_step=np.inf):
         work = rosenbrock._Work()
         try:
             result, work, route, reason = self._solve_reaction_call(
-                initial, key, program, classification, work, clip=True)
+                initial, key, program, classification, work, clip=True, max_step=max_step)
             repeat = None
             if route == 'ros3' and work.repeated:
                 node = min(work.repeated)
@@ -3510,27 +3621,22 @@ class Lab:
 
         # Carry forward the failed call's restarts and count the restart of every cell.
         replacement = rosenbrock._Work(node_repeated=work.node_repeated + self.N)
-        done = self._solve_reaction_call(initial, key, program, classification, replacement, clip=False)
+        done = self._solve_reaction_call(
+            initial, key, program, classification, replacement, clip=False, max_step=max_step)
         return (*done, (cause, self.N))
 
-    def _solve_reaction_call(self, initial, key, program, classification, work, *, clip):
+    def _solve_reaction_call(self, initial, key, program, classification, work, *, clip, max_step):
         if classification is None:
             try:
                 constants = self._reaction_constants()
                 reaction_ir.validate_constants(constants, self.N)
                 if self.reaction_backend == 'compiled':
                     done, work.last_backend_fallback = self._try_compiled_reactions(
-                        initial, key, program, constants, work, clip)
+                        initial, key, program, constants, work, clip, max_step)
                     if done is not None:
                         work.last_backend = 'compiled'
                         return (*done, 'ros3', None)
-                work.last_backend = 'numpy'
-                legacy_floor = self._positivity_floor(initial, clip=False)
-                result, work = rosenbrock.integrate(
-                    program, initial, self.dt, constants, rtol=self.rtol,
-                    atol=self._reaction_atol(), max_attempts=self.ode_max_substeps, counts=work,
-                    lower=self._positivity_floor(initial) if clip else legacy_floor,
-                    repeat_lower=legacy_floor if clip else None, marks=self._reaction_marks(program))
+                result, work = self._solve_numpy_reactions(program, initial, constants, work, clip, max_step)
                 return result, work, 'ros3', None
             except reaction_ir.UnsupportedReaction as exc:
                 if self.ph_coupling == 'implicit':
@@ -3548,6 +3654,53 @@ class Lab:
         reason, location, _ = classification
         return result, work, f'scipy/{self.scipy_method}', f'{reason} at {location}'
 
+    def _solve_numpy_reactions(self, program, initial, constants, work, clip, max_step):
+        work.last_backend = 'numpy'
+        floor_state = self.__dict__.get('_time_event_entry', initial)
+        legacy_floor = self._positivity_floor(floor_state, clip=False)
+        if '_time_event_limits' in self.__dict__:
+            program = program._limit_time(tuple(self.species).index('TIME'), self._time_event_limits)
+        result, work = rosenbrock.integrate(
+            program, initial, self.dt, constants, rtol=self.rtol,
+            atol=self._reaction_atol(), max_attempts=self.ode_max_substeps, counts=work,
+            lower=self._positivity_floor(floor_state) if clip else legacy_floor,
+            repeat_lower=legacy_floor if clip else None, marks=self._reaction_marks(program), max_step=max_step)
+        return result, work
+
+    def _solve_batched_time_events(self, initial, events, options):
+        works = []
+        repeats = []
+        fallback = None
+
+        def solve(state):
+            nonlocal route, fallback
+            # Keep a symmetric pulse from hiding its error in one large step.
+            max_step = min(self._time_event_step, 0.3 * self.dt)
+            result, work, route, reason, repeat = self._solve_batched_reactions(state, *options, max_step=max_step)
+            works.append(work)
+            if reason is not None:
+                fallback = route, reason
+            if repeat is not None:
+                repeats.append(repeat)
+            return result
+
+        route = None
+        raw = self._run_reaction_pieces(events, initial, solve)
+        if raw is None:
+            return self._solve_batched_reactions(initial, *options)
+        work = works[-1]
+        for prior in works[:-1]:
+            for key, value in vars(prior).items():
+                if key == 'max_node_attempts':
+                    work.max_node_attempts = max(work.max_node_attempts, value)
+                elif type(value) is int:
+                    setattr(work, key, getattr(work, key) + value)
+        if fallback:
+            route, reason = fallback
+        else:
+            reason = None
+        return raw, work, route, reason, repeats[-1] if repeats else None
+
     def reactions_integrate_batched(self, i):
         """Advance all reaction nodes, then clip and commit the complete result."""
         self._require_step_stage('reactions_integrate_batched')
@@ -3555,8 +3708,14 @@ class Lab:
         initial = np.asarray([self.profiles[name] for name in names], dtype=float)
         initial = initial.reshape(len(names), self.N)
         policies = self._negative_policies()
-        raw, work, route, reason, repeat = self._solve_batched_reactions(
-            initial, *self._batched_program(policies))
+        texts = self._rate_texts(self._reaction_dcdt())
+        options = self._batched_program(policies, texts)
+        events = self._reaction_pieces(texts)
+        if not events:
+            raw, work, route, reason, repeat = self._solve_batched_reactions(initial, *options)
+        else:
+            raw, work, route, reason, repeat = self._solve_batched_time_events(initial, events, options)
+        self._set_reaction_clock(texts, initial, raw)
         result = self._clip_reaction_concentrations(names, raw)
         if self.ph_coupling == 'implicit':
             ph_row = names.index('pH')
